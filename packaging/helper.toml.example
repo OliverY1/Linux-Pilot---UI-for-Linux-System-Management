@@ -1,0 +1,12 @@
+# Root-owned mode 0600. postinst writes the actual linuxpilot uid.
+api_uid = 999
+file_root = "/srv/linuxpilot/files"
+# Only explicitly named units may be controlled. Installation allows none.
+services = []
+grants = []
+# To authorize one application identity, remove `grants = []` and add:
+# [[grants]]
+# actor = "COPY-STABLE-UUID-FROM-SETTINGS"
+# permissions = ["users.create", "users.modify", "groups.manage"]
+# To allow service management also grant services.manage and add an explicit
+# unit to services above. Never grant the API control over its helper or policy.

@@ -1,0 +1,10 @@
+import {mkdir,rm,writeFile} from 'node:fs/promises';
+import {resolve} from 'node:path';
+import {spawn} from 'node:child_process';
+const root=resolve(import.meta.dirname,'..'),runtime=resolve(root,'var/e2e');
+await rm(runtime,{recursive:true,force:true});await mkdir(runtime,{recursive:true,mode:0o700});
+const quote=v=>JSON.stringify(v);
+await writeFile(resolve(runtime,'config.toml'),`bind = "127.0.0.1:8085"\npublic_origin = "http://127.0.0.1:8085"\ndata_dir = ${quote(resolve(runtime,'data'))}\nfile_root = ${quote(resolve(runtime,'files'))}\nweb_dir = ${quote(resolve(root,'frontend/dist'))}\nhelper_socket = ${quote(resolve(runtime,'no-helper.sock'))}\nsample_seconds = 2\n`,{mode:0o600});
+const child=spawn(resolve(root,'target/debug/linuxpilot'),['--config',resolve(runtime,'config.toml')],{cwd:root,stdio:'inherit'});
+for(const signal of ['SIGINT','SIGTERM'])process.on(signal,()=>child.kill('SIGINT'));
+child.on('exit',code=>process.exit(code??0));

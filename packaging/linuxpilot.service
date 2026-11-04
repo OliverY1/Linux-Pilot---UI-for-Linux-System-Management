@@ -1,0 +1,33 @@
+[Unit]
+Description=LinuxPilot server administration API
+After=network.target
+
+[Service]
+Type=simple
+User=linuxpilot
+Group=linuxpilot
+ExecStart=/usr/bin/linuxpilot --config /etc/linuxpilot/linuxpilot.toml
+WorkingDirectory=/var/lib/linuxpilot
+StateDirectory=linuxpilot
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/linuxpilot /srv/linuxpilot/files
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,215 @@
+use crate::{app::AppState, database::now};
+use serde::{Deserialize, Serialize};
+use sysinfo::{Components, Disks, Networks, System};
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Metrics {
+    pub timestamp: i64,
+    pub hostname: String,
+    pub os: String,
+    pub kernel: String,
+    pub architecture: String,
+    pub cpu_model: String,
+    pub cpu_percent: f32,
+    pub cores: Vec<f32>,
+    pub memory_used: u64,
+    pub memory_total: u64,
+    pub swap_used: u64,
+    pub swap_total: u64,
+    pub uptime: u64,
+    pub load: [f64; 3],
+    pub process_count: usize,
+    pub disks: Vec<Disk>,
+    pub networks: Vec<Network>,
+    pub temperatures: Vec<Temperature>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Disk {
+    pub name: String,
+    pub mount: String,
+    pub filesystem: String,
+    pub total: u64,
+    pub available: u64,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Network {
+    pub name: String,
+    pub received_per_second: f64,
+    pub transmitted_per_second: f64,
+    pub mac: String,
+    pub received_total: u64,
+    pub transmitted_total: u64,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Temperature {
+    pub label: String,
+    pub celsius: Option<f32>,
+}
+#[derive(Clone, Serialize)]
+pub struct Process {
+    pub pid: u32,
+    pub parent: Option<u32>,
+    pub name: String,
+    pub user: Option<String>,
+    pub cpu: f32,
+    pub memory: u64,
+    pub executable: Option<String>,
+    pub start_time: u64,
+    pub status: String,
+}
+struct Collector {
+    system: System,
+    networks: Networks,
+    disks: Disks,
+    components: Components,
+    last: std::time::Instant,
+}
+impl Collector {
+    fn new() -> Self {
+        Self {
+            system: System::new_all(),
+            networks: Networks::new_with_refreshed_list(),
+            disks: Disks::new_with_refreshed_list(),
+            components: Components::new_with_refreshed_list(),
+            last: std::time::Instant::now(),
+        }
+    }
+    fn sample(&mut self) -> (Metrics, Vec<Process>) {
+        self.system.refresh_all();
+        self.networks.refresh(true);
+        self.disks.refresh(true);
+        self.components.refresh(true);
+        let seconds = self.last.elapsed().as_secs_f64().max(0.001);
+        self.last = std::time::Instant::now();
+        let load = System::load_average();
+        let m = Metrics {
+            timestamp: now(),
+            hostname: System::host_name().unwrap_or_default(),
+            os: System::long_os_version().unwrap_or_default(),
+            kernel: System::kernel_version().unwrap_or_default(),
+            architecture: std::env::consts::ARCH.into(),
+            cpu_model: self
+                .system
+                .cpus()
+                .first()
+                .map(|c| c.brand().to_owned())
+                .unwrap_or_default(),
+            cpu_percent: self.system.global_cpu_usage(),
+            cores: self.system.cpus().iter().map(|c| c.cpu_usage()).collect(),
+            memory_used: self.system.used_memory(),
+            memory_total: self.system.total_memory(),
+            swap_used: self.system.used_swap(),
+            swap_total: self.system.total_swap(),
+            uptime: System::uptime(),
+            load: [load.one, load.five, load.fifteen],
+            process_count: self.system.processes().len(),
+            disks: self
+                .disks
+                .iter()
+                .map(|d| Disk {
+                    name: d.name().to_string_lossy().into(),
+                    mount: d.mount_point().display().to_string(),
+                    filesystem: d.file_system().to_string_lossy().into(),
+                    total: d.total_space(),
+                    available: d.available_space(),
+                })
+                .collect(),
+            networks: self
+                .networks
+                .iter()
+                .map(|(name, n)| Network {
+                    name: name.clone(),
+                    received_per_second: n.received() as f64 / seconds,
+                    transmitted_per_second: n.transmitted() as f64 / seconds,
+                    mac: n.mac_address().to_string(),
+                    received_total: n.total_received(),
+                    transmitted_total: n.total_transmitted(),
+                })
+                .collect(),
+            temperatures: self
+                .components
+                .iter()
+                .map(|c| Temperature {
+                    label: c.label().into(),
+                    celsius: c.temperature(),
+                })
+                .collect(),
+        };
+        let p = self
+            .system
+            .processes()
+            .iter()
+            .map(|(pid, p)| Process {
+                pid: pid.as_u32(),
+                parent: p.parent().map(|v| v.as_u32()),
+                name: p.name().to_string_lossy().into(),
+                user: p.user_id().map(|v| v.to_string()),
+                cpu: p.cpu_usage(),
+                memory: p.memory(),
+                executable: p.exe().map(|p| p.display().to_string()),
+                start_time: p.start_time(),
+                status: format!("{:?}", p.status()),
+            })
+            .collect();
+        (m, p)
+    }
+}
+pub fn start(s: AppState) {
+    tokio::spawn(async move {
+        let mut collector = Collector::new();
+        // CPU and network deltas need an initial sampling interval.
+        tokio::time::sleep(std::time::Duration::from_secs(
+            s.sample_seconds.load(std::sync::atomic::Ordering::Relaxed),
+        ))
+        .await;
+        let mut cleanup = 0;
+        loop {
+            let result = tokio::task::spawn_blocking(move || {
+                let result = collector.sample();
+                (collector, result)
+            })
+            .await;
+            let (next, (m, p)) = match result {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::error!(%e,"collector stopped");
+                    break;
+                }
+            };
+            collector = next;
+            *s.metrics.write().await = Some(m.clone());
+            *s.processes.write().await = p;
+            let _ = s.metrics_tx.send(m.clone());
+            if let Ok(payload) = serde_json::to_string(&m)
+                && let Err(e) = sqlx::query("INSERT OR REPLACE INTO metrics VALUES(?,?)")
+                    .bind(m.timestamp)
+                    .bind(payload)
+                    .execute(&s.db)
+                    .await
+            {
+                tracing::error!(%e,"metrics persistence failed");
+            }
+            cleanup += 1;
+            if cleanup >= 20 {
+                cleanup = 0;
+                let cutoff = now()
+                    - s.retention_days.load(std::sync::atomic::Ordering::Relaxed) as i64 * 86400;
+                let _ = sqlx::query("DELETE FROM metrics WHERE timestamp<?")
+                    .bind(cutoff)
+                    .execute(&s.db)
+                    .await;
+                let _ = sqlx::query("DELETE FROM sessions WHERE expires_at<?")
+                    .bind(now())
+                    .execute(&s.db)
+                    .await;
+                let _ = sqlx::query("DELETE FROM audit WHERE timestamp<?")
+                    .bind(now() - 90 * 86400)
+                    .execute(&s.db)
+                    .await;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(
+                s.sample_seconds.load(std::sync::atomic::Ordering::Relaxed),
+            ))
+            .await;
+        }
+    });
+}

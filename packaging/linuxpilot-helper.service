@@ -1,0 +1,30 @@
+[Unit]
+Description=LinuxPilot narrowly scoped privileged helper
+After=local-fs.target
+
+[Service]
+Type=simple
+User=root
+Group=linuxpilot
+ExecStart=/usr/libexec/linuxpilot/linuxpilot-helper /etc/linuxpilot/helper.toml
+RuntimeDirectory=linuxpilot
+RuntimeDirectoryMode=0750
+UMask=0077
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=false
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+# Account tools need /etc, home directories, PAM and NSS. This service cannot
+# share the API's read-only filesystem sandbox. Independent policy grants are
+# mandatory; do not add a generic command operation.
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_KILL CAP_SETGID CAP_SETUID CAP_AUDIT_WRITE
+
+[Install]
+WantedBy=multi-user.target

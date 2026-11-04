@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+if [ "$1" = configure ]; then
+    if ! getent passwd linuxpilot >/dev/null; then
+        adduser --system --group --home /var/lib/linuxpilot --no-create-home linuxpilot
+    fi
+    install -d -o linuxpilot -g linuxpilot -m 0700 /var/lib/linuxpilot
+    install -d -o root -g root -m 0755 /srv/linuxpilot
+    install -d -o linuxpilot -g linuxpilot -m 0700 /srv/linuxpilot/files
+    install -d -o root -g root -m 0755 /etc/linuxpilot
+    if [ ! -e /etc/linuxpilot/helper.toml ]; then
+        pilot_uid=$(id -u linuxpilot)
+        umask 077
+        sed "s/^api_uid = .*/api_uid = $pilot_uid/" /usr/share/linuxpilot/helper.toml.example > /etc/linuxpilot/helper.toml
+        chown root:root /etc/linuxpilot/helper.toml
+        chmod 0600 /etc/linuxpilot/helper.toml
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        systemctl enable linuxpilot.service >/dev/null
+        systemctl try-restart linuxpilot.service linuxpilot-helper.service
+        # The helper is installed but disabled. An OS administrator must review
+        # the policy before enabling it; package upgrades never expand grants.
+    fi
+fi

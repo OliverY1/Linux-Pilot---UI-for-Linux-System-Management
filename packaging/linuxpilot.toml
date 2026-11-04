@@ -1,0 +1,9 @@
+bind = "127.0.0.1:8080"
+public_origin = "http://127.0.0.1:8080"
+secure_cookies = false
+data_dir = "/var/lib/linuxpilot"
+web_dir = "/usr/share/linuxpilot/web"
+file_root = "/srv/linuxpilot/files"
+helper_socket = "/run/linuxpilot/helper.sock"
+sample_seconds = 3
+retention_days = 7

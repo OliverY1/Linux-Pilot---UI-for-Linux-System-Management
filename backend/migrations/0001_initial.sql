@@ -1,0 +1,11 @@
+CREATE TABLE roles (id TEXT PRIMARY KEY, label TEXT NOT NULL);
+CREATE TABLE role_permissions (role_id TEXT NOT NULL REFERENCES roles(id), permission TEXT NOT NULL, PRIMARY KEY(role_id,permission));
+CREATE TABLE users (id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, role_id TEXT NOT NULL REFERENCES roles(id), created_at INTEGER NOT NULL, disabled INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, csrf TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+CREATE INDEX sessions_expiry ON sessions(expires_at);
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE metrics (timestamp INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+CREATE TABLE audit (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp INTEGER NOT NULL, actor TEXT, action TEXT NOT NULL, target TEXT, outcome TEXT NOT NULL);
+CREATE INDEX audit_time ON audit(timestamp DESC);
+CREATE INDEX audit_actor ON audit(actor, timestamp DESC);
+INSERT INTO roles VALUES ('viewer','Viewer'),('operator','Operator'),('user_manager','User Manager'),('administrator','Administrator');

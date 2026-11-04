@@ -1,0 +1,16 @@
+/target/
+/frontend/node_modules/
+/frontend/dist/
+/frontend/coverage/
+/test-results/
+/playwright-report/
+/var/
+*.db
+*.db-shm
+*.db-wal
+*.deb
+.env
+
+/frontend/test-results/
+/frontend/playwright-report/
+/frontend/*.tsbuildinfo

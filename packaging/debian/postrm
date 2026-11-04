@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+if [ -d /run/systemd/system ]; then systemctl daemon-reload; fi
+# Retain database, managed files, helper policy and service identity, even on
+# purge. They contain administrator data. Explicit cleanup is documented.
