@@ -8,6 +8,11 @@ Browser setup removes only that test directory; do not store other data there.
 - `cargo test --workspace`: account setup/login/logout, migrations, backend RBAC,
   CSRF/Origin, expiry/revocation, login limiting, shared real collector, audit
   redaction, traversal/symlink/FIFO handling, helper policy/argument validation.
+- `python3 -m unittest discover -s tests -p 'test_*.py'`: local authorization CLI
+  role/identity checks, service injection rejection, policy serialization and
+  preservation, privilege dropping for metadata reads, private atomic writes,
+  failed-activation rollback, revocation and unsafe-file rejection. Only temporary
+  fixtures are changed; systemctl calls are mocked.
 - `npm test --prefix frontend`: API error/security contract, navigation, table
   search/sort, form constraints, permission-aware rendering and mode notation.
 - `npm run test:e2e --prefix frontend`: one real-server Chromium workflow covering

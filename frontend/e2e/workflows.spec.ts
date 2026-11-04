@@ -29,6 +29,12 @@ test("setup, live metrics, files, OS inventory, authorization, and logout", asyn
   await page
     .getByLabel("Password", { exact: true })
     .fill("e2e-unique-passphrase");
+  const tokenField = page.getByLabel("Initial setup token", { exact: true });
+  const actualToken = await tokenField.inputValue();
+  await tokenField.fill("wrong-installation-token");
+  await page.getByRole("button", { name: "Create administrator" }).click();
+  await expect(page.getByRole("alert")).toContainText("Invalid setup token");
+  await tokenField.fill(`  ${actualToken}  `);
   await page.getByRole("button", { name: "Create administrator" }).click();
   await expect(
     page.getByRole("heading", { name: "Overview", exact: true }),

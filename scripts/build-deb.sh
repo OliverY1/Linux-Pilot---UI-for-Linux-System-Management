@@ -7,9 +7,10 @@ pilot_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
 pilot_stage=$(mktemp -d)
 trap 'rm -rf "$pilot_stage"' EXIT
 chmod 0755 "$pilot_stage"
-install -d "$pilot_stage/DEBIAN" "$pilot_stage/usr/bin" "$pilot_stage/usr/libexec/linuxpilot" "$pilot_stage/usr/share/linuxpilot/web" "$pilot_stage/usr/share/doc/linuxpilot" "$pilot_stage/etc/linuxpilot" "$pilot_stage/lib/systemd/system"
+install -d "$pilot_stage/DEBIAN" "$pilot_stage/usr/bin" "$pilot_stage/usr/sbin" "$pilot_stage/usr/libexec/linuxpilot" "$pilot_stage/usr/share/linuxpilot/web" "$pilot_stage/usr/share/doc/linuxpilot" "$pilot_stage/etc/linuxpilot" "$pilot_stage/lib/systemd/system"
 install -m 0755 target/release/linuxpilot "$pilot_stage/usr/bin/"
 install -m 0755 target/release/linuxpilot-helper "$pilot_stage/usr/libexec/linuxpilot/"
+install -m 0755 scripts/authorize-admin.py "$pilot_stage/usr/sbin/linuxpilot-authorize"
 cp -r frontend/dist/. "$pilot_stage/usr/share/linuxpilot/web/"
 find "$pilot_stage/usr/share/linuxpilot/web" -type d -exec chmod 0755 {} +
 find "$pilot_stage/usr/share/linuxpilot/web" -type f -exec chmod 0644 {} +
@@ -36,7 +37,7 @@ Section: admin
 Priority: optional
 Architecture: $pilot_arch
 Maintainer: LinuxPilot contributors <linuxpilot@localhost>
-Depends: $pilot_libs, adduser, passwd, systemd (>= 249), iproute2, util-linux
+Depends: $pilot_libs, adduser, passwd, systemd (>= 249), iproute2, util-linux, python3 (>= 3.11)
 Description: Native single-host Linux server administration
  Secure application sessions, live metrics, OS inventory and policy-gated
  administrative operations. See IMPLEMENTATION_STATUS.md for feature limits.

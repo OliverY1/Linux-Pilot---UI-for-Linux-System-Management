@@ -121,8 +121,16 @@ pub async fn setup(
     State(s): State<AppState>,
     ApiJson(c): ApiJson<Credentials>,
 ) -> ApiResult<Response> {
-    if !constant_eq(c.setup_token.as_deref().unwrap_or(""), &s.setup_token) {
-        return Err(ApiError::forbidden());
+    if !constant_eq(
+        c.setup_token.as_deref().unwrap_or("").trim(),
+        &s.setup_token,
+    ) {
+        audit(&s.db, None, "auth.setup", "", "invalid_token").await?;
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "invalid_setup_token",
+            "Invalid setup token. Use the token from this server's active installation, not a development/test token or your Linux password.".into(),
+        ));
     }
     if !linuxpilot_shared::valid_name(&c.username) || !password_valid(&c.password) {
         return Err(ApiError::bad(

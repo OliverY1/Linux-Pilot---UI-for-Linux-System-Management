@@ -63,7 +63,7 @@ impl AppState {
                 Ok(mut f) => {
                     use std::io::Write;
                     let token = auth::random_token();
-                    f.write_all(token.as_bytes())?;
+                    writeln!(f, "{token}")?;
                     token
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {

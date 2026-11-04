@@ -89,11 +89,21 @@ that configuration is not evidence of a completed ARM64 release.
 Review the package and status before installing:
 
 ```sh
-sudo scripts/install.sh target/packages/linuxpilot_0.1.0_amd64.deb
+sudo scripts/install.sh target/packages/linuxpilot_0.1.1_amd64.deb
 ```
 
 The API binds to loopback and runs as `linuxpilot`. The installer never enables
-the privileged helper. See [installation](docs/installation.md),
+the privileged helper. After creating your first application administrator,
+an OS administrator can authorize supported root operations:
+
+```sh
+sudo linuxpilot-authorize
+```
+
+This selects the sole enabled application administrator. Use `--user NAME` when
+there are multiple administrators, `--service nginx.service` to explicitly allow
+a service, `--dry-run` to review, and `--revoke --user NAME` to revoke OS grants.
+Root operations run in the separate helper; the HTTP server stays unprivileged. See [installation](docs/installation.md),
 [configuration](docs/configuration.md) and [upgrades](docs/releasing.md).
 For remote access, use an SSH tunnel, VPN or TLS reverse proxy. Never expose the
 HTTP port directly on an untrusted network.

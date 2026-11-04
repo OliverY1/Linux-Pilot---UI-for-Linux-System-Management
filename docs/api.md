@@ -22,7 +22,9 @@ A successful response sets an HttpOnly SameSite=Strict session cookie.
 `GET /auth/me` returns `id`, `username`, `role`, `permissions`, `csrf`.
 Use that token as `X-CSRF-Token` on subsequent mutations, including logout.
 `POST /auth/logout` revokes the current session and clears its cookie.
-Tokens/passwords must never appear in URLs or application logs.
+Tokens/passwords must never appear in URLs or application logs. An incorrect
+bootstrap token returns `invalid_setup_token` (403), separately from RBAC denial.
+Leading/trailing copied whitespace is ignored for setup tokens only.
 
 ## Read routes
 

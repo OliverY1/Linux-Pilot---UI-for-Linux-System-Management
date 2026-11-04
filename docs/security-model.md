@@ -24,6 +24,14 @@ looks up the supplied stable application actor UUID in a root-owned policy. The
 policy and every parent directory must have safe ownership/modes. The socket
 is root-owned with a dedicated service group and mode 0660.
 
+The local `linuxpilot-authorize` CLI requires an OS root identity, reads account
+metadata under the service uid, selects only an enabled application administrator
+and writes root-owned UUID grants atomically. It validates policy ownership,
+ancestors, managed roots and service names; it grants only existing typed
+operations. There is no web endpoint for calling this tool. Revocation can target
+an account that has since been disabled or demoted. Authentication/setup and
+account passwords remain independent from this local OS authorization.
+
 Application RBAC cannot create helper grants. Installation has an empty grant
 set and does not enable the helper service. A permitted service operation also
 requires the unit to be explicitly allowed by root. Both layers validate typed

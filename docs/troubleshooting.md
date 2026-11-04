@@ -7,6 +7,16 @@
 Read it locally under the correct identity. Successful setup removes it. Restart
 reuses a private existing token when no account exists. Do not print it into logs.
 
+**“You do not have permission for this operation” during initial setup:** older
+builds use this generic error for a mismatched setup token. The installed system
+service uses `/var/lib/linuxpilot/setup-token`, independently of `var/setup-token`
+in a source checkout and `var/e2e/data/setup-token` in tests. Read the installed
+one locally with `sudo awk '1' /var/lib/linuxpilot/setup-token`; the newline helps
+avoid accidentally copying your shell prompt. Paste only the token into the token
+field, and choose an application username/password separately. Do not delete or
+replace the token file; the running service keeps the token loaded in memory.
+New builds report `invalid_setup_token` and trim copied surrounding whitespace.
+
 **CSRF/Origin failures:** use the exact configured `public_origin`, including
 scheme/hostname/port. A frontend dev server needs its own origin in the API
 configuration. Login and setup also require Origin. After session revocation,
@@ -19,6 +29,11 @@ at a trusted reverse proxy, while the API remains on loopback.
 and grants empty after installation. Check `systemctl status linuxpilot-helper`,
 its journal, API uid, socket mode, root-owned policy mode 0600, actor UUID,
 operation permission and exact service allowlist. Web Administrator is insufficient.
+After initial application setup, use `sudo linuxpilot-authorize --dry-run` and
+then `sudo linuxpilot-authorize` (or `sudo python3 scripts/authorize-admin.py`
+from the source checkout). This requires local sudo authentication; do not share
+your sudo password through a browser or chat. If no account exists, finish the
+setup page first. Service targets require explicit `--service NAME.service`.
 Do not add linuxpilot to sudo or docker to bypass the boundary.
 
 **Network/systemd/journal data unavailable:** verify the OS tools/system D-Bus

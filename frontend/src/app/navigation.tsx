@@ -1,4 +1,5 @@
 import { NavLink } from "react-router-dom";
+import { version } from "../../package.json";
 import {
   Activity,
   LayoutDashboard,
@@ -204,7 +205,7 @@ export function Sidebar({ close }: { close?: () => void }) {
       </nav>
       <div className="sidebar-bottom">
         <span className="status-dot" />
-        Single host · Local control<small>LinuxPilot 0.1.0</small>
+        Single host · Local control<small>LinuxPilot {version}</small>
       </div>
     </>
   );

@@ -21,7 +21,9 @@ export function AuthPage({
       await mutate(setup ? "/auth/setup" : "/auth/login", {
         username: form.get("username"),
         password: form.get("password"),
-        ...(setup ? { setup_token: form.get("token") } : {}),
+        ...(setup
+          ? { setup_token: String(form.get("token") ?? "").trim() }
+          : {}),
       });
       onSuccess();
     } catch (e) {
@@ -82,8 +84,10 @@ export function AuthPage({
                   autoComplete="off"
                 />
                 <small>
-                  Read data_dir/setup-token on the server. The token is removed
-                  after setup.
+                  Installed package: /var/lib/linuxpilot/setup-token. Source
+                  run: data_dir/setup-token (default: var/setup-token). Copy
+                  only the token from the running installation; this is not your
+                  Linux password. The token is removed after setup.
                 </small>
               </label>
             )}

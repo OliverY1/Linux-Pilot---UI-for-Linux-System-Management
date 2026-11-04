@@ -11,7 +11,7 @@ Build and inspect a package using README instructions. Inspect with
 an OS administrator; running the web application as root is rejected.
 
 ```sh
-sudo scripts/install.sh /absolute/path/to/linuxpilot_0.1.0_amd64.deb
+sudo scripts/install.sh /absolute/path/to/linuxpilot_0.1.1_amd64.deb
 sudo cat /var/lib/linuxpilot/setup-token
 ```
 
@@ -64,13 +64,51 @@ proxy are shared by its direct peer IP. Configure edge rate limits as needed.
 
 ## Enable administrative operations
 
-Read the security model first. Obtain an application account's stable actor UUID
-from Settings. An OS administrator edits `/etc/linuxpilot/helper.toml`, retaining
-root ownership and mode 0600, grants only required operation permissions, and
-allows exact service unit names. No web interface can change that policy.
+Read the security model first. Create an application administrator through the
+initial setup page, using the installed token at `/var/lib/linuxpilot/setup-token`.
+No OS account needs to be named root. Then run locally on the server:
 
 ```sh
-sudo systemctl enable --now linuxpilot-helper.service
+sudo linuxpilot-authorize --dry-run
+sudo linuxpilot-authorize
+```
+
+The command selects the sole enabled application administrator; with multiple
+administrators, specify `--user NAME`. It grants only the implemented typed helper
+permissions: user creation/password operations, regular groups, file mode changes,
+process signals and service management. Target restrictions continue to apply.
+It cannot enable unimplemented package/firewall/network/terminal functionality.
+
+Service control additionally requires explicit unit names:
+
+```sh
+sudo linuxpilot-authorize --user admin --service nginx.service
+```
+
+Repeat `--service` for each permitted unit. This allowlist is shared by all
+actors granted `services.manage`; adding a unit makes it available to each of
+those actors. The command updates root-owned grants and
+starts/enables only `linuxpilot-helper.service`; it does not start/stop the listed
+application services. Existing grants for other actors are retained. A private
+backup of the previous policy is created; a helper activation failure restores
+the old policy. Account reads run as the unprivileged service identity, so this
+tool does not leave root-owned SQLite WAL/SHM files behind.
+
+To revoke an account's OS permissions, including a disabled/demoted account:
+
+```sh
+sudo linuxpilot-authorize --user admin --revoke
+```
+
+The helper reloads the policy for every request; no restart is required to revoke.
+Only an OS administrator can run this command. The browser cannot grant itself
+OS permissions. Python 3.11+ is required and declared by the package.
+
+When working directly from this source checkout against an existing installation,
+the same tool is available without installing the new package:
+
+```sh
+sudo python3 scripts/authorize-admin.py
 ```
 
 Policy is reloaded before every request. Removing grants denies subsequent

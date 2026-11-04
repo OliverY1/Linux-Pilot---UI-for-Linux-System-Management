@@ -1,6 +1,6 @@
 # Implementation status
 
-LinuxPilot 0.1.0 is an **incomplete, security-sensitive development release**.
+LinuxPilot 0.1.1 is an **incomplete, security-sensitive development release**.
 It does not yet satisfy the full product definition of done. Updated 2026-11-04.
 
 ## Completed and verified
@@ -34,6 +34,22 @@ It does not yet satisfy the full product definition of done. Updated 2026-11-04.
   links rejected. pidfd signal worker tested only against its own fixture child.
 - MIT license, architecture/API/security/developer/install/configuration/testing/
   troubleshooting/release/dependency documentation; systemd/deb/CI sources.
+
+## Local OS authorization tooling added
+
+- `scripts/authorize-admin.py`, packaged as `/usr/sbin/linuxpilot-authorize`, lets
+  an OS administrator grant/revoke supported helper operations for an application
+  administrator. It does not change login usernames or run the HTTP server as root.
+- Root-only policy updates validate identity/role, ownership, file-root ancestors,
+  service allowlists and typed permission names. Other actors' grants are retained;
+  private recovery copies and rollback on failed helper activation are provided.
+- SQLite metadata reads run in a separate process under the service uid/gid with
+  no supplementary groups. Password hashes, sessions and setup tokens are not read.
+- Ten safe Python tests passed using temporary files/DBs and mocked systemctl;
+  real root activation still requires local sudo authentication and an existing
+  application administrator. Neither condition was available for agent activation.
+- The earlier suggested `root` login-name change was reverted after clarification:
+  the requested behavior is privileged system administration, not an account rename.
 
 ## Partially implemented / not root-integration verified
 
@@ -76,7 +92,7 @@ It does not yet satisfy the full product definition of done. Updated 2026-11-04.
 - `cargo test --workspace --locked`: **18 passed** (9 API/integration, 9 unit).
 - `cargo build --workspace --locked` and release workspace build: passed.
 - Frontend strict TypeScript/Vite build: passed, lazy chart chunk, no size warning.
-- Vitest 5.1: **7 passed** across component/form/navigation/API contract tests.
+- Vitest 5.1: **8 passed** across component/form/navigation/API contract tests.
 - Prettier check and TypeScript lint: passed.
 - Playwright Chromium: real-server workflow passed, including setup/login/logout,
   real metrics WebSocket frames, file write/read, mode editor, OS inventory,
@@ -89,6 +105,20 @@ It does not yet satisfy the full product definition of done. Updated 2026-11-04.
   `docs/dependency-review.md`. The unfiltered lockfile scan is not claimed clean.
 - No real host users/groups/firewall/SSH/disks/services were modified. Tests signal
   only a spawned owned sleep fixture and change modes only in temporary file roots.
+
+## Initial-setup diagnostic improvement
+
+- Confirmed that the old development token is rejected by the installed system
+  service with the reported generic permission error; the two installations have
+  separate bootstrap tokens. No real account was created by that diagnostic.
+- Version 0.1.1 contains the setup diagnostic/whitespace fix and local root-grant
+  tooling. It has a new package version so package managers recognize the update.
+- Setup failures now use `invalid_setup_token`, record a secret-free audit event,
+  and trim only the bootstrap token's surrounding copied whitespace. Password
+  whitespace is preserved. Newly created token files include a terminal newline.
+- The setup form distinguishes package/source token locations and Linux passwords.
+  Backend and component regression coverage checks these behaviors. Deployment of
+  the installed root-owned binaries/assets still requires local sudo authentication.
 
 ## Known limitations and security assumptions
 

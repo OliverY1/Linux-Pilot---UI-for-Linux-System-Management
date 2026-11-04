@@ -104,8 +104,14 @@ async fn setup_login_logout_and_migration() {
             json!({"username":"admin","password":"a-long-password","setup_token":"wrong"}),
         )
         .await;
-    assert_eq!(bad["error"]["code"], "permission_denied");
-    let data = json!({"username":"admin","password":"a-long-password","setup_token":f.state.setup_token.as_ref()});
+    assert_eq!(bad["error"]["code"], "invalid_setup_token");
+    assert!(!bad.to_string().contains(f.state.setup_token.as_ref()));
+    let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&f.state.db)
+        .await
+        .unwrap();
+    assert_eq!(users, 0);
+    let data = json!({"username":"admin","password":"a-long-password","setup_token":format!(" \n{}\t ",f.state.setup_token.as_ref())});
     let request = Request::builder()
         .method("POST")
         .uri("/api/v1/auth/setup")

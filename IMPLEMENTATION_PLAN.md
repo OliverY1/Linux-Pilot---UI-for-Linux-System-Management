@@ -12,6 +12,7 @@ limitations are in IMPLEMENTATION_STATUS.md.
 - [x] Local users/groups/processes/systemd/journal/network/storage/package inventory.
 - [x] Confined file text workflows and graphical permission inspection/editor.
 - [x] Helper IPC, independent root-owned grants, safe target validation and tests.
+- [x] Local root-only grant/revoke CLI with role validation, policy locking and rollback tests.
 - [x] Application accounts, sessions, monitoring preferences and security guidance.
 - [x] Component/API/security/browser tests and native amd64 package build.
 - [x] systemd definitions, installation/upgrade scripts, documentation and CI sources.

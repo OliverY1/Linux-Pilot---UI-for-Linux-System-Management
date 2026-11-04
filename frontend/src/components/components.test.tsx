@@ -1,10 +1,11 @@
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { DataTable } from "./common";
 import { Sidebar } from "../app/navigation";
 import { SessionContext, Allowed } from "../app/context";
 import { AuthPage } from "../features/auth";
+import * as apiClient from "../services/api";
 import { symbolic } from "../features/files";
 import type { Auth } from "../types/api";
 describe("connected interface components", () => {
@@ -72,6 +73,36 @@ describe("connected interface components", () => {
     expect(
       screen.getByRole("button", { name: "Create administrator" }),
     ).toHaveAttribute("type", "submit");
+  });
+  it("trims a copied setup token without altering the password", async () => {
+    const request = vi.spyOn(apiClient, "mutate").mockResolvedValue({});
+    const success = vi.fn();
+    try {
+      render(<AuthPage setup onSuccess={success} />);
+      fireEvent.change(screen.getByLabelText("Initial setup token"), {
+        target: { value: "  copied-token  " },
+      });
+      fireEvent.change(screen.getByLabelText("Username"), {
+        target: { value: "admin" },
+      });
+      fireEvent.change(screen.getByLabelText("Password"), {
+        target: { value: "  keep these spaces  " },
+      });
+      const form = screen
+        .getByRole("button", { name: "Create administrator" })
+        .closest("form")!;
+      fireEvent.submit(form);
+      await waitFor(() =>
+        expect(request).toHaveBeenCalledWith("/auth/setup", {
+          username: "admin",
+          password: "  keep these spaces  ",
+          setup_token: "copied-token",
+        }),
+      );
+      await waitFor(() => expect(success).toHaveBeenCalledOnce());
+    } finally {
+      request.mockRestore();
+    }
   });
   it("renders Unix permission bits accurately", () => {
     expect(symbolic("0640")).toBe("rw-r-----");
