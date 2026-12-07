@@ -5,14 +5,17 @@ mutations. App fixtures use fresh temporary SQLite databases and isolated file
 roots. Runtime data from Playwright is confined to the ignored `var/e2e` directory.
 Browser setup removes only that test directory; do not store other data there.
 
-- `cargo test --workspace`: account setup/login/logout, migrations, backend RBAC,
-  CSRF/Origin, expiry/revocation, login limiting, shared real collector, audit
-  redaction, traversal/symlink/FIFO handling, helper policy/argument validation.
+- `cargo test --workspace`: account setup/login/logout/password rotation, migrations,
+  backend RBAC, CSRF/Origin, expiry/revocation, login limiting, shared real collector,
+  audit redaction, durable `operation_jobs` recording, traversal/symlink/FIFO handling,
+  file conflict detection/copy/move/delete/upload/download, helper policy/argument
+  validation, and Unix socket IPC round-trips.
 - `python3 -m unittest discover -s tests -p 'test_*.py'`: local authorization CLI
   role/identity checks, service injection rejection, policy serialization and
   preservation, privilege dropping for metadata reads, private atomic writes,
-  failed-activation rollback, revocation and unsafe-file rejection. Only temporary
-  fixtures are changed; systemctl calls are mocked.
+  failed-activation rollback, revocation, unsafe-file rejection, plus Rust/TypeScript/
+  helper-CLI/docs API contract parity verification. Only temporary fixtures are
+  changed; systemctl calls are mocked.
 - `npm test --prefix frontend`: API error/security contract, navigation, table
   search/sort, form constraints, permission-aware rendering and mode notation.
 - `npm run test:e2e --prefix frontend`: one real-server Chromium workflow covering
@@ -47,5 +50,7 @@ an installed deployment. The following are release blockers, not passing tests:
    and arm64, including Raspberry Pi OS where system services are compatible.
 
 Do not run these against a real host or existing OS identities. No environment
-flag in the current suite silently enables host mutation. New destructive test
-harnesses must explicitly require a disposable environment and opt-in.
+flag in the current suite silently enables host mutation. `scripts/disposable-privileged-test.sh`
+provides an explicit opt-in harness that refuses execution unless run as root inside
+a disposable VM with `LINUXPILOT_DISPOSABLE_VM_TEST=YES_DISPOSABLE` and
+`--confirm-disposable-host`.

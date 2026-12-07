@@ -1,7 +1,7 @@
 # Implementation status
 
 LinuxPilot 0.1.1 is an **incomplete, security-sensitive development release**.
-It does not yet satisfy the full product definition of done. Updated 2026-11-04.
+It does not yet satisfy the full product definition of done. Updated 2026-12-07.
 
 ## Completed and verified
 
@@ -12,26 +12,42 @@ It does not yet satisfy the full product definition of done. Updated 2026-11-04.
 - Backend granular role checks, Origin and CSRF checks, HttpOnly SameSite cookies,
   configurable Secure cookies, rate limits, security headers, session revocation.
 - Application account creation/access changes with self-modification and last
-  administrator protection. Account changes revoke target sessions.
+  administrator protection, plus self-service password change (`PUT /auth/password`)
+  requiring current-password verification. Account/password changes revoke prior sessions.
 - One shared real sysinfo collector, bounded metrics broadcast, authenticated
-  WebSocket, permission/session revalidation, historical SQLite samples/retention.
+  WebSocket, permission/session revalidation, historical SQLite samples/retention,
+  and `/etc/passwd` UID-to-username mapping on process snapshots.
 - CPU/core, RAM, swap, network throughput, disk, uptime, load, processes and
   available hardware temperatures; actual historical charts, no synthetic points.
 - Responsive React shell, all 19 destinations, accessible dialogs, theme,
   typed API client, permission-aware actions, searchable/sortable/paginated tables,
   clear empty/error/unavailable states, success notifications and real screenshots.
-- Local passwd/group inspection; D-Bus loaded service/timer inventory and
-  dependencies; bounded journal filters/export; iproute2 network, lsblk storage,
-  installed dpkg package search and selected main-file SSH directives.
+- Local passwd/group inspection; D-Bus loaded service/timer inventory, structured
+  unit dependency views, and deep-links to unit logs; journal cursor pagination
+  (`next_cursor`) and bounded live `/ws/logs` streaming; iproute2 network, lsblk
+  storage, installed dpkg package search/metadata (`dpkg-query -s`), unprivileged
+  `apt-get -s` update classification and transaction previews, and selected
+  main-file SSH directives.
 - Capability-confined file listing, regular UTF-8 reading/atomic writing up to
-  1 MiB, directory creation, text download, mode/UID/GID inspection and mode editor.
-- Persistent monitoring settings, own session inventory/revocation, audit events,
-  deterministic explained security guidance and privileged-account inventory.
+  1 MiB with SHA-256 edit conflict detection, directory creation, rename/move,
+  copy, delete (files/symlinks/empty dirs), raw upload/download, `getfacl` ACL
+  inspection, mode/UID/GID inspection, and mode/ownership/ACL editors.
+- Persistent monitoring settings, sanitized configuration/roles/accounts JSON
+  export (`GET /settings/export`), own session inventory (`current` indicator) and
+  revocation, audit events, durable `operation_jobs` ledger (`GET /jobs`,
+  `GET /jobs/{id}`) with bounded background worker (`POST /operations/async`) and
+  startup crash recovery, deterministic explained security guidance and
+  privileged-account inventory.
 - Independent helper authorization/validation: peer uid, root-owned per-actor
   grants, safe policy ancestors, root-parented managed root, exact service allowlist,
-  bounded messages and serialized operations. Installation grants nothing.
-- Helper chmod tested against owned temporary files; symlinks and multiple hard
-  links rejected. pidfd signal worker tested only against its own fixture child.
+  bounded messages, serialized operations, and Unix socket IPC integration tests.
+  Installation grants nothing.
+- Helper `chmod`, `chown`, `set_acl` (via pinned `/proc/self/fd` descriptors), and
+  regular-user `.ssh/authorized_keys` lifecycle tested against owned temporary
+  fixtures; symlinks and multiple hard links rejected. pidfd signal worker tested
+  against its own fixture child. Explicit opt-in disposable VM integration harness
+  added at `scripts/disposable-privileged-test.sh` (refuses execution without
+  explicit opt-in and root).
 - MIT license, architecture/API/security/developer/install/configuration/testing/
   troubleshooting/release/dependency documentation; systemd/deb/CI sources.
 
@@ -53,9 +69,14 @@ It does not yet satisfy the full product definition of done. Updated 2026-11-04.
 
 ## Partially implemented / not root-integration verified
 
-- Account creation, password lock/unlock/reset, regular group creation/membership,
-  service lifecycle and chmod are connected from UI through typed IPC to fixed
-  OS adapters. Privileged external commands have **not** been executed in tests.
+- Account creation, shell/description update (`modify_user`), expiration
+  (`set_user_expiry`), deletion (`delete_user` under `users.delete`), password
+  lock/unlock/reset, regular-user SSH authorized key management, regular group
+  creation/rename/deletion/membership, service lifecycle, `chmod`, `chown`, and
+  `set_acl` are connected from UI through typed IPC to fixed OS adapters. Privileged
+  external commands (`usermod`, `userdel`, `groupadd`, `groupmod`, `groupdel`,
+  `gpasswd`, `systemctl`, `chpasswd`) have **not** been executed in unit/CI tests
+  (requires running the opt-in harness inside a disposable VM).
 - Process signal dispatch pins PID/start time and drops to target uid for delivery;
   root helper uid-dropping path still needs disposable integration verification.
 - File permission UI is connected, but a helper grant is required for actual
@@ -71,14 +92,14 @@ It does not yet satisfy the full product definition of done. Updated 2026-11-04.
 
 ## Missing functionality
 
-- OS user deletion/profile/home/shell/expiration changes and authorized keys;
-  group deletion/rename; editable/custom roles; application password recovery,
-  password-change UI, MFA and step-up authorization.
-- File move/copy/delete, binary upload/download, ownership and POSIX ACL mutation,
-  recursive changes, validated sudo policies, versioning/edit conflict detection.
-- Journal cursor pagination/live WebSocket; asynchronous operation jobs/progress.
-- Network configuration and connection rollback; firewall and SSH changes.
-- Available/security update classification; previewed/recoverable APT mutations.
+- OS user home-directory migration; editable/custom roles; application password
+  recovery, MFA and per-operation step-up re-auth.
+- Recursive file/permission/ACL changes, validated sudo policies, and file
+  revision history.
+- Job-progress WebSocket streaming (queued jobs use polling via `/jobs/{id}`).
+- Network configuration and connection rollback; firewall and SSH daemon config changes.
+- Privileged APT install/upgrade execution and rollback (read-only simulation
+  classification and transaction previews are implemented).
 - SMART, mounts/fsck/LVM/RAID administration; Docker lifecycle/resources/logs/images.
 - Scheduled-job CRUD/history/next execution; restricted PTY web terminal.
 - Backup/restore UI and automation; signed releases/automatic updater.
@@ -89,19 +110,23 @@ It does not yet satisfy the full product definition of done. Updated 2026-11-04.
 
 - `cargo fmt --all --check`: passed.
 - `cargo clippy --workspace --all-targets -- -D warnings`: passed.
-- `cargo test --workspace --locked`: **18 passed** (9 API/integration, 9 unit).
-- `cargo build --workspace --locked` and release workspace build: passed.
+- `cargo test --workspace --locked`: **34 passed** (15 API/integration, 4 backend unit, 12 helper unit/IPC, 3 shared unit).
+- `python3 -m unittest discover -s tests -p 'test_*.py'`: **13 passed** (10 CLI tests, 3 contract parity tests).
+- `cargo build --workspace --locked`: passed.
 - Frontend strict TypeScript/Vite build: passed, lazy chart chunk, no size warning.
-- Vitest 5.1: **8 passed** across component/form/navigation/API contract tests.
+- Vitest 5.1: **9 passed** across component/form/navigation/API contract tests.
 - Prettier check and TypeScript lint: passed.
 - Playwright Chromium: real-server workflow passed, including setup/login/logout,
-  real metrics WebSocket frames, file write/read, mode editor, OS inventory,
-  application account creation, settings, viewer 403, denied helper and mobile UI.
+  password rotation, real metrics WebSocket frames, file write/read/copy/delete,
+  mode editor, OS inventory, application account creation, settings, viewer 403,
+  denied helper and mobile UI.
 - Shell syntax validation passed; real-host systemd service actions were not run.
-- Full `npm audit`: zero known reported vulnerabilities at check time.
-- Dependency review upgraded Vitest and zbus. Raw `cargo audit` retains one finding
-  in **unused, uncompiled SQLx optional MySQL RSA dependency**. Guarded audit policy
-  passes only while RSA/MySQL remain absent from all active target trees; see
+- Dependency review upgraded Vitest and zbus, and updated `serde_json` (1.0.157)
+  and `pin-project-lite` (0.2.19) for `RUSTSEC-2026-0649`/`0650`. Raw `cargo audit`
+  still flags `libsqlite3-sys 0.30.1` (`RUSTSEC-2026-0459`, pinned by `sqlx 0.8`),
+  `url 2.5.8` (`RUSTSEC-2026-0592`), and **unused, uncompiled SQLx optional MySQL
+  RSA dependency** (`RUSTSEC-2023-0071`). Guarded active-tree check passes only
+  while RSA/MySQL remain absent from all active target trees; see
   `docs/dependency-review.md`. The unfiltered lockfile scan is not claimed clean.
 - No real host users/groups/firewall/SSH/disks/services were modified. Tests signal
   only a spawned owned sleep fixture and change modes only in temporary file roots.
@@ -129,8 +154,9 @@ It does not yet satisfy the full product definition of done. Updated 2026-11-04.
   policy analysis. Custom privilege arrangements require OS-administrator review.
 - OS tools/PAM/NSS are trusted dependencies. Password memory is not guaranteed
   zeroized. Passwords/tokens/file contents are excluded from audit logs.
-- File writes replace ownership/mode with private API-owned files; no rollback or
-  optimistic concurrency check. Managed roots must exclude secrets and executables.
+- File writes replace ownership/mode with private API-owned files; SHA-256
+  conflict detection catches concurrent edits, though no file revision rollback
+  exists. Managed roots must exclude secrets and executables.
 - Journal/process visibility is OS-limited. Some hardware data are unavailable.
 - Rate limiting uses direct peer IP; reverse proxy users share its bucket.
 - Audit lives in the mutable application DB and expires after 90 days. It is not
@@ -144,12 +170,12 @@ It does not yet satisfy the full product definition of done. Updated 2026-11-04.
 
 1. Run disposable amd64/arm64 Debian/Ubuntu VM install/upgrade/remove/purge tests;
    verify dedicated identities, sandbox, setup token, data preservation and backups.
-2. Add an explicit opt-in disposable privileged integration harness. Exercise
-   authorized/denied helper accounts, known privileged memberships, service allowlist,
-   uid-dropped process signals, filesystem race guards and OS command failures.
-3. Complete authorized keys/account lifecycle, ownership and ACL adapters with
-   target restrictions, typed preview/confirmation and tests before enabling them.
-4. Add durable operation jobs and APT transaction previews/recovery.
+2. Execute `scripts/disposable-privileged-test.sh` inside a disposable VM snapshot
+   to verify root helper mutations, uid-dropped signals, and service allowlists.
+3. Complete home-directory migration adapters and full configuration restore
+   validation with tests before enabling them.
+4. Add privileged APT execution with snapshot/recovery adapters after preview/job
+   workflows are VM-validated.
 5. Implement timed rollback and recovery confirmation for firewall/network/SSH.
 6. Finish typed user scheduling and Docker capability policy; implement terminal
    only after restricted OS identity mapping and session lifecycle tests exist.

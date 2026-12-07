@@ -1,4 +1,24 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AclSubjectType {
+    User,
+    Group,
+    Mask,
+    Other,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AclEntry {
+    pub subject_type: AclSubjectType,
+    #[serde(default)]
+    pub subject: Option<String>,
+    pub read: bool,
+    pub write: bool,
+    pub execute: bool,
+}
 
 /// The only operations accepted by the privileged boundary. No shell input.
 #[derive(Clone, Serialize, Deserialize)]
@@ -11,11 +31,46 @@ pub enum Operation {
         username: String,
         locked: bool,
     },
+    ModifyUser {
+        username: String,
+        #[serde(default)]
+        shell: Option<String>,
+        #[serde(default)]
+        comment: Option<String>,
+    },
+    SetUserExpiry {
+        username: String,
+        #[serde(default)]
+        expire_date: Option<String>,
+    },
+    DeleteUser {
+        username: String,
+        #[serde(default)]
+        remove_home: bool,
+    },
     SetPassword {
         username: String,
         password: String,
     },
+    ListSshKeys {
+        username: String,
+    },
+    AddSshKey {
+        username: String,
+        public_key: String,
+    },
+    RemoveSshKey {
+        username: String,
+        public_key: String,
+    },
     CreateGroup {
+        name: String,
+    },
+    RenameGroup {
+        name: String,
+        new_name: String,
+    },
+    DeleteGroup {
         name: String,
     },
     GroupMember {
@@ -36,8 +91,17 @@ pub enum Operation {
         path: String,
         mode: u32,
     },
+    Chown {
+        path: String,
+        uid: u32,
+        gid: u32,
+    },
+    SetAcl {
+        path: String,
+        entries: Vec<AclEntry>,
+    },
 }
-// Password-bearing variants must stay safe even if a caller uses debug tracing.
+// Password-bearing and key-bearing variants must stay safe in debug tracing.
 impl std::fmt::Debug for Operation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Operation")
@@ -63,17 +127,223 @@ pub enum ProcessSignal {
     Kill,
     Hangup,
 }
+pub fn valid_confined_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 4096
+        && !path.contains('\0')
+        && !path.starts_with('/')
+        && path
+            .split('/')
+            .all(|p| !p.is_empty() && p != "." && p != "..")
+}
+pub fn valid_shell_path(shell: &str) -> bool {
+    !shell.is_empty()
+        && shell.len() <= 128
+        && shell.starts_with('/')
+        && !shell.contains("..")
+        && shell
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/_.-".contains(&b))
+}
+pub fn valid_gecos(comment: &str) -> bool {
+    comment.len() <= 128 && !comment.bytes().any(|b| b < 0x20 || b == 0x7f || b == b':')
+}
+pub fn valid_iso_date(date: &str) -> bool {
+    let b = date.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let Ok(year) = date[0..4].parse::<u32>() else {
+        return false;
+    };
+    let Ok(month) = date[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(day) = date[8..10].parse::<u32>() else {
+        return false;
+    };
+    if !(1970..=2099).contains(&year) || !(1..=12).contains(&month) {
+        return false;
+    }
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=max_day).contains(&day)
+}
+pub fn normalize_ssh_key(key: &str) -> Option<(String, String, Option<String>)> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() || trimmed.len() > 8192 || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let key_type = parts.next()?;
+    if ![
+        "ssh-ed25519",
+        "sk-ssh-ed25519@openssh.com",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "sk-ecdsa-sha2-nistp256@openssh.com",
+        "ssh-rsa",
+    ]
+    .contains(&key_type)
+    {
+        return None;
+    }
+    let blob = parts.next()?;
+    if blob.len() < 16 || blob.len() > 4096 || !blob.len().is_multiple_of(4) {
+        return None;
+    }
+    let trimmed_pad = blob.trim_end_matches('=');
+    let pad = blob.len() - trimmed_pad.len();
+    if pad > 2
+        || !trimmed_pad
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+    {
+        return None;
+    }
+    let comment_parts: Vec<&str> = parts.collect();
+    let comment = if comment_parts.is_empty() {
+        None
+    } else {
+        let joined = comment_parts.join(" ");
+        if joined.len() > 256 || !joined.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+            return None;
+        }
+        Some(joined)
+    };
+    Some((key_type.to_string(), blob.to_string(), comment))
+}
+pub fn valid_ssh_public_key(key: &str) -> bool {
+    normalize_ssh_key(key).is_some()
+}
+pub fn valid_acl_entries(entries: &[AclEntry]) -> bool {
+    if entries.is_empty() || entries.len() > 32 {
+        return false;
+    }
+    let mut seen = HashSet::new();
+    let mut has_base_user = false;
+    let mut has_base_group = false;
+    let mut has_other = false;
+    let mut has_mask = false;
+    let mut has_named = false;
+    for entry in entries {
+        match entry.subject_type {
+            AclSubjectType::User => match &entry.subject {
+                None => has_base_user = true,
+                Some(s) if valid_name(s) => has_named = true,
+                Some(_) => return false,
+            },
+            AclSubjectType::Group => match &entry.subject {
+                None => has_base_group = true,
+                Some(s) if valid_name(s) => has_named = true,
+                Some(_) => return false,
+            },
+            AclSubjectType::Mask => {
+                if entry.subject.is_some() {
+                    return false;
+                }
+                has_mask = true;
+            }
+            AclSubjectType::Other => {
+                if entry.subject.is_some() || entry.write {
+                    return false;
+                }
+                has_other = true;
+            }
+        }
+        let key = (
+            match entry.subject_type {
+                AclSubjectType::User => 0u8,
+                AclSubjectType::Group => 1,
+                AclSubjectType::Mask => 2,
+                AclSubjectType::Other => 3,
+            },
+            entry.subject.as_deref().unwrap_or(""),
+        );
+        if !seen.insert(key) {
+            return false;
+        }
+    }
+    has_base_user && has_base_group && has_other && (!has_named || has_mask)
+}
 impl Operation {
     pub fn validate_input(&self) -> Result<(), &'static str> {
         match self {
             Self::CreateUser { username }
             | Self::LockUser { username, .. }
+            | Self::DeleteUser { username, .. }
             | Self::SetPassword { username, .. }
+            | Self::ListSshKeys { username }
                 if !valid_name(username) =>
             {
                 return Err("Invalid account name");
             }
-            Self::CreateGroup { name } if !valid_name(name) => return Err("Invalid group name"),
+            Self::SetUserExpiry {
+                username,
+                expire_date,
+            } => {
+                if !valid_name(username) {
+                    return Err("Invalid account name");
+                }
+                if let Some(d) = expire_date
+                    && !valid_iso_date(d)
+                {
+                    return Err("Expiration date must be YYYY-MM-DD (1970–2099)");
+                }
+            }
+            Self::AddSshKey {
+                username,
+                public_key,
+            }
+            | Self::RemoveSshKey {
+                username,
+                public_key,
+            } => {
+                if !valid_name(username) {
+                    return Err("Invalid account name");
+                }
+                if !valid_ssh_public_key(public_key) {
+                    return Err("Invalid OpenSSH public key (options are prohibited)");
+                }
+            }
+            Self::ModifyUser {
+                username,
+                shell,
+                comment,
+            } => {
+                if !valid_name(username) {
+                    return Err("Invalid account name");
+                }
+                if shell.is_none() && comment.is_none() {
+                    return Err("Specify a shell or comment to update");
+                }
+                if let Some(s) = shell
+                    && !valid_shell_path(s)
+                {
+                    return Err("Invalid shell path");
+                }
+                if let Some(c) = comment
+                    && !valid_gecos(c)
+                {
+                    return Err("Invalid account description");
+                }
+            }
+            Self::CreateGroup { name } | Self::DeleteGroup { name } if !valid_name(name) => {
+                return Err("Invalid group name");
+            }
+            Self::RenameGroup { name, new_name }
+                if !valid_name(name) || !valid_name(new_name) || name == new_name =>
+            {
+                return Err("Provide distinct valid group names");
+            }
             Self::GroupMember {
                 group, username, ..
             } if !valid_name(group) || !valid_name(username) => {
@@ -88,17 +358,23 @@ impl Operation {
                 return Err("Invalid process identity");
             }
             Self::Chmod { path, mode }
-                if path.is_empty()
-                    || path.len() > 4096
-                    || path.contains('\0')
-                    || path.starts_with('/')
-                    || path
-                        .split('/')
-                        .any(|p| p.is_empty() || p == "." || p == "..")
-                    || *mode > 0o777
-                    || mode & 0o002 != 0 =>
+                if !valid_confined_path(path) || *mode > 0o777 || mode & 0o002 != 0 =>
             {
                 return Err("Invalid confined path or prohibited file mode");
+            }
+            Self::Chown { path, uid, gid }
+                if !valid_confined_path(path)
+                    || *uid == 0
+                    || *gid == 0
+                    || *uid >= 65534
+                    || *gid >= 65534 =>
+            {
+                return Err("Invalid confined path or prohibited owner identity");
+            }
+            Self::SetAcl { path, entries }
+                if !valid_confined_path(path) || !valid_acl_entries(entries) =>
+            {
+                return Err("Invalid confined path or prohibited POSIX ACL specification");
             }
             _ => {}
         }
@@ -114,11 +390,43 @@ impl Operation {
     pub fn permission(&self) -> &'static str {
         match self {
             Self::CreateUser { .. } => "users.create",
-            Self::LockUser { .. } | Self::SetPassword { .. } => "users.modify",
-            Self::CreateGroup { .. } | Self::GroupMember { .. } => "groups.manage",
+            Self::LockUser { .. }
+            | Self::ModifyUser { .. }
+            | Self::SetUserExpiry { .. }
+            | Self::SetPassword { .. }
+            | Self::ListSshKeys { .. }
+            | Self::AddSshKey { .. }
+            | Self::RemoveSshKey { .. } => "users.modify",
+            Self::DeleteUser { .. } => "users.delete",
+            Self::CreateGroup { .. }
+            | Self::RenameGroup { .. }
+            | Self::DeleteGroup { .. }
+            | Self::GroupMember { .. } => "groups.manage",
             Self::Service { .. } => "services.manage",
             Self::Signal { .. } => "processes.manage",
-            Self::Chmod { .. } => "permissions.manage",
+            Self::Chmod { .. } | Self::Chown { .. } | Self::SetAcl { .. } => "permissions.manage",
+        }
+    }
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::CreateUser { .. } => "create_user",
+            Self::LockUser { .. } => "lock_user",
+            Self::ModifyUser { .. } => "modify_user",
+            Self::SetUserExpiry { .. } => "set_user_expiry",
+            Self::DeleteUser { .. } => "delete_user",
+            Self::SetPassword { .. } => "set_password",
+            Self::ListSshKeys { .. } => "list_ssh_keys",
+            Self::AddSshKey { .. } => "add_ssh_key",
+            Self::RemoveSshKey { .. } => "remove_ssh_key",
+            Self::CreateGroup { .. } => "create_group",
+            Self::RenameGroup { .. } => "rename_group",
+            Self::DeleteGroup { .. } => "delete_group",
+            Self::GroupMember { .. } => "group_member",
+            Self::Service { .. } => "service",
+            Self::Signal { .. } => "signal",
+            Self::Chmod { .. } => "chmod",
+            Self::Chown { .. } => "chown",
+            Self::SetAcl { .. } => "set_acl",
         }
     }
     /// Safe audit summary: never include passwords, file contents, or tokens.
@@ -126,13 +434,24 @@ impl Operation {
         match self {
             Self::CreateUser { username }
             | Self::LockUser { username, .. }
-            | Self::SetPassword { username, .. } => username.clone(),
-            Self::CreateGroup { name } | Self::Service { name, .. } => name.clone(),
+            | Self::ModifyUser { username, .. }
+            | Self::SetUserExpiry { username, .. }
+            | Self::DeleteUser { username, .. }
+            | Self::SetPassword { username, .. }
+            | Self::ListSshKeys { username }
+            | Self::AddSshKey { username, .. }
+            | Self::RemoveSshKey { username, .. } => username.clone(),
+            Self::CreateGroup { name }
+            | Self::DeleteGroup { name }
+            | Self::Service { name, .. } => name.clone(),
+            Self::RenameGroup { name, new_name } => format!("{name}->{new_name}"),
             Self::GroupMember {
                 group, username, ..
             } => format!("{group}:{username}"),
             Self::Signal { pid, .. } => pid.to_string(),
-            Self::Chmod { path, .. } => path.clone(),
+            Self::Chmod { path, .. } | Self::Chown { path, .. } | Self::SetAcl { path, .. } => {
+                path.clone()
+            }
         }
     }
 }
@@ -147,6 +466,8 @@ pub struct HelperResponse {
     pub ok: bool,
     pub code: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
 }
 
 pub fn valid_name(name: &str) -> bool {
@@ -177,5 +498,129 @@ mod tests {
         assert!(!valid_service("--help.service"));
         assert!(!valid_service("../../ssh.service"));
         assert!(valid_service("ssh.service"));
+    }
+    #[test]
+    fn extended_operations_validate_strictly() {
+        assert!(
+            Operation::ModifyUser {
+                username: "alice".into(),
+                shell: None,
+                comment: None
+            }
+            .validate_input()
+            .is_err()
+        );
+        assert!(
+            Operation::ModifyUser {
+                username: "alice".into(),
+                shell: Some("/bin/sh;id".into()),
+                comment: None
+            }
+            .validate_input()
+            .is_err()
+        );
+        assert!(
+            Operation::ModifyUser {
+                username: "alice".into(),
+                shell: Some("/usr/sbin/nologin".into()),
+                comment: Some("bad:colon".into())
+            }
+            .validate_input()
+            .is_err()
+        );
+        assert!(
+            Operation::ModifyUser {
+                username: "alice".into(),
+                shell: Some("/usr/sbin/nologin".into()),
+                comment: Some("Operator account".into())
+            }
+            .validate_input()
+            .is_ok()
+        );
+        assert!(
+            Operation::Chown {
+                path: "notes.txt".into(),
+                uid: 0,
+                gid: 1000
+            }
+            .validate_input()
+            .is_err()
+        );
+        assert!(
+            Operation::Chown {
+                path: "../secret".into(),
+                uid: 1000,
+                gid: 1000
+            }
+            .validate_input()
+            .is_err()
+        );
+        assert_eq!(
+            Operation::DeleteUser {
+                username: "alice".into(),
+                remove_home: false
+            }
+            .permission(),
+            "users.delete"
+        );
+    }
+    #[test]
+    fn expiry_ssh_keys_and_acl_validate_strictly() {
+        assert!(valid_iso_date("2026-12-31"));
+        assert!(valid_iso_date("2024-02-29"));
+        assert!(!valid_iso_date("2025-02-29"));
+        assert!(!valid_iso_date("2026-13-01"));
+        assert!(!valid_iso_date("-flag"));
+
+        let ed_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl alice@host";
+        assert!(valid_ssh_public_key(ed_key));
+        assert!(!valid_ssh_public_key(&format!(
+            "command=\"/bin/sh\" {ed_key}"
+        )));
+        assert!(!valid_ssh_public_key(
+            "ssh-ed25519 not-valid\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+        ));
+
+        let valid_acl = vec![
+            AclEntry {
+                subject_type: AclSubjectType::User,
+                subject: None,
+                read: true,
+                write: true,
+                execute: false,
+            },
+            AclEntry {
+                subject_type: AclSubjectType::User,
+                subject: Some("alice".into()),
+                read: true,
+                write: false,
+                execute: false,
+            },
+            AclEntry {
+                subject_type: AclSubjectType::Group,
+                subject: None,
+                read: true,
+                write: false,
+                execute: false,
+            },
+            AclEntry {
+                subject_type: AclSubjectType::Mask,
+                subject: None,
+                read: true,
+                write: false,
+                execute: false,
+            },
+            AclEntry {
+                subject_type: AclSubjectType::Other,
+                subject: None,
+                read: false,
+                write: false,
+                execute: false,
+            },
+        ];
+        assert!(valid_acl_entries(&valid_acl));
+        let mut world_write = valid_acl.clone();
+        world_write[4].write = true;
+        assert!(!valid_acl_entries(&world_write));
     }
 }

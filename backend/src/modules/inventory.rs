@@ -95,12 +95,204 @@ pub async fn packages(search: &str) -> ApiResult<Value> {
         json!({"packages":all.into_iter().take(500).collect::<Vec<_>>(),"total":count,"limit":500,"mutation":{"supported":false,"reason":"APT transaction previews and job recovery are not implemented"}}),
     )
 }
-pub async fn logs(
+pub fn parse_apt_sim_updates(data: &str) -> Vec<Value> {
+    data.lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("Inst ")?;
+            let mut parts = rest.splitn(2, ' ');
+            let name = parts.next()?.trim();
+            let tail = parts.next().unwrap_or("");
+            let current = tail
+                .split('[')
+                .nth(1)
+                .and_then(|s| s.split(']').next())
+                .unwrap_or("")
+                .trim();
+            let paren = tail
+                .split('(')
+                .nth(1)
+                .and_then(|s| s.rsplit_once(')').map(|(inner, _)| inner))
+                .unwrap_or("");
+            let mut paren_parts = paren.splitn(2, ' ');
+            let candidate = paren_parts.next().unwrap_or("").trim();
+            let origin = paren_parts.next().unwrap_or("").trim();
+            let security = origin.to_lowercase().contains("-security");
+            Some(json!({
+                "name": name,
+                "current": current,
+                "candidate": candidate,
+                "origin": origin,
+                "security": security,
+            }))
+        })
+        .collect()
+}
+pub fn valid_package_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+.-".contains(&b))
+}
+pub fn parse_dpkg_status(raw: &str) -> Value {
+    let mut map = serde_json::Map::new();
+    let mut description = Vec::new();
+    let mut in_desc = false;
+    for line in raw.lines() {
+        if in_desc {
+            if line.starts_with(' ') {
+                description.push(line.trim());
+                continue;
+            }
+            in_desc = false;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_lowercase().replace('-', "_");
+            let val = v.trim();
+            if key == "description" {
+                description.push(val);
+                in_desc = true;
+            } else if matches!(
+                key.as_str(),
+                "package"
+                    | "version"
+                    | "status"
+                    | "architecture"
+                    | "section"
+                    | "installed_size"
+                    | "maintainer"
+                    | "depends"
+                    | "homepage"
+            ) {
+                map.insert(key, Value::String(val.to_string()));
+            }
+        }
+    }
+    if !description.is_empty() {
+        map.insert("description".into(), Value::String(description.join("\n")));
+    }
+    Value::Object(map)
+}
+pub async fn package_detail(name: &str) -> ApiResult<Value> {
+    if !valid_package_name(name) {
+        return Err(ApiError::bad("Invalid Debian package name"));
+    }
+    let data = command("/usr/bin/dpkg-query", &["-s", "--", name]).await?;
+    Ok(parse_dpkg_status(&data))
+}
+pub fn parse_apt_sim_removals(data: &str) -> Vec<Value> {
+    data.lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("Remv ")?;
+            let mut parts = rest.splitn(2, ' ');
+            let name = parts.next()?.trim();
+            let tail = parts.next().unwrap_or("");
+            let current = tail
+                .split('[')
+                .nth(1)
+                .and_then(|s| s.split(']').next())
+                .unwrap_or("")
+                .trim();
+            Some(json!({
+                "name": name,
+                "current": current,
+            }))
+        })
+        .collect()
+}
+pub async fn package_preview(action: &str, packages: &[String]) -> ApiResult<Value> {
+    let mut args = vec![
+        "-s".to_string(),
+        "-q".to_string(),
+        "-o".to_string(),
+        "Debug::NoLocking=true".to_string(),
+    ];
+    match action {
+        "upgrade" => {
+            if !packages.is_empty() {
+                return Err(ApiError::bad(
+                    "System upgrade preview does not take individual package names",
+                ));
+            }
+            args.push("upgrade".into());
+        }
+        "install" => {
+            if packages.is_empty() || packages.len() > 20 {
+                return Err(ApiError::bad(
+                    "Specify 1 to 20 package names for an install preview",
+                ));
+            }
+            for pkg in packages {
+                if !valid_package_name(pkg) {
+                    return Err(ApiError::bad("Invalid package name in preview request"));
+                }
+            }
+            args.push("install".into());
+            args.push("--".into());
+            args.extend(packages.iter().cloned());
+        }
+        _ => {
+            return Err(ApiError::bad(
+                "Preview action must be 'upgrade' or 'install'",
+            ));
+        }
+    }
+    let refs: Vec<_> = args.iter().map(String::as_str).collect();
+    let data = command("/usr/bin/apt-get", &refs).await?;
+    let install_or_upgrade = parse_apt_sim_updates(&data);
+    let remove = parse_apt_sim_removals(&data);
+    let security_count = install_or_upgrade
+        .iter()
+        .filter(|u| u["security"] == true)
+        .count();
+    let summary = data
+        .lines()
+        .rev()
+        .find(|l| l.contains("upgraded,"))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Ok(json!({
+        "action": action,
+        "packages": packages,
+        "install_or_upgrade": install_or_upgrade,
+        "remove": remove,
+        "security_count": security_count,
+        "summary": summary,
+        "output": data,
+        "mutation": {
+            "supported": false,
+            "reason": "Privileged APT execution and transaction recovery remain disabled"
+        }
+    }))
+}
+pub async fn package_updates() -> ApiResult<Value> {
+    let data = command(
+        "/usr/bin/apt-get",
+        &["-s", "-q", "-o", "Debug::NoLocking=true", "upgrade"],
+    )
+    .await?;
+    let updates = parse_apt_sim_updates(&data);
+    let security_count = updates.iter().filter(|u| u["security"] == true).count();
+    let total = updates.len();
+    Ok(json!({
+        "updates": updates,
+        "total": total,
+        "security_count": security_count,
+        "source": "apt-get simulation (cached local APT lists)",
+        "mutation": {
+            "supported": false,
+            "reason": "APT transaction execution and rollback are not enabled"
+        }
+    }))
+}
+pub fn validate_log_filters(
     unit: Option<&str>,
     priority: Option<u8>,
     since: Option<&str>,
-    boot: bool,
-) -> ApiResult<Value> {
+    cursor: Option<&str>,
+) -> ApiResult<()> {
     if let Some(u) = unit
         && !linuxpilot_shared::valid_service(u)
     {
@@ -117,13 +309,25 @@ pub async fn logs(
     }) {
         return Err(ApiError::bad("Use a numeric date for since"));
     }
-    let mut args = vec![
-        "--no-pager".into(),
-        "-o".into(),
-        "json".into(),
-        "-n".into(),
-        "200".into(),
-    ];
+    if cursor.is_some_and(|c| {
+        c.is_empty()
+            || c.len() > 256
+            || c.starts_with('-')
+            || !c
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"=;:-_,".contains(&b))
+    }) {
+        return Err(ApiError::bad("Invalid journal cursor"));
+    }
+    Ok(())
+}
+pub fn journalctl_filter_args(
+    unit: Option<&str>,
+    priority: Option<u8>,
+    since: Option<&str>,
+    boot: bool,
+) -> Vec<String> {
+    let mut args = Vec::new();
     if let Some(u) = unit {
         args.extend(["--unit".into(), u.into()]);
     }
@@ -136,12 +340,63 @@ pub async fn logs(
     if boot {
         args.push("--boot".into());
     }
+    args
+}
+pub fn parse_journal_entry(r: &Value) -> Value {
+    json!({
+        "timestamp": r["__REALTIME_TIMESTAMP"],
+        "unit": r["_SYSTEMD_UNIT"],
+        "priority": r["PRIORITY"],
+        "message": r["MESSAGE"],
+        "cursor": r["__CURSOR"],
+    })
+}
+pub async fn logs(
+    unit: Option<&str>,
+    priority: Option<u8>,
+    since: Option<&str>,
+    boot: bool,
+    cursor: Option<&str>,
+) -> ApiResult<Value> {
+    validate_log_filters(unit, priority, since, cursor)?;
+    let mut args = vec![
+        "--no-pager".into(),
+        "-o".into(),
+        "json".into(),
+        "--reverse".into(),
+        "-n".into(),
+        "201".into(),
+    ];
+    if let Some(c) = cursor {
+        args.extend(["--cursor".into(), c.into()]);
+    }
+    args.extend(journalctl_filter_args(unit, priority, since, boot));
     let refs: Vec<_> = args.iter().map(String::as_str).collect();
     let data = command("/usr/bin/journalctl", &refs).await?;
-    let rows:Vec<_>=data.lines().filter_map(|l|serde_json::from_str::<Value>(l).ok()).map(|r|json!({"timestamp":r["__REALTIME_TIMESTAMP"],"unit":r["_SYSTEMD_UNIT"],"priority":r["PRIORITY"],"message":r["MESSAGE"]})).collect();
-    Ok(
-        json!({"entries":rows,"limit":200,"scope":"Only journal entries visible to the API's OS identity"}),
-    )
+    let mut rows: Vec<Value> = data
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|r| cursor.is_none_or(|c| r["__CURSOR"].as_str() != Some(c)))
+        .map(|r| parse_journal_entry(&r))
+        .collect();
+    let has_more = rows.len() > 200;
+    rows.truncate(200);
+    let newest_cursor = rows
+        .first()
+        .and_then(|r| r["cursor"].as_str())
+        .map(str::to_string);
+    let next_cursor = rows
+        .last()
+        .and_then(|r| r["cursor"].as_str())
+        .map(str::to_string);
+    Ok(json!({
+        "entries": rows,
+        "limit": 200,
+        "has_more": has_more,
+        "next_cursor": next_cursor,
+        "newest_cursor": newest_cursor,
+        "scope": "Only journal entries visible to the API's OS identity"
+    }))
 }
 pub async fn firewall() -> ApiResult<Value> {
     let status = command("/usr/sbin/ufw", &["status", "numbered"]).await?;
@@ -177,7 +432,7 @@ pub async fn ssh() -> ApiResult<Value> {
         .map(str::to_string)
         .collect();
     Ok(
-        json!({"source":"/etc/ssh/sshd_config","directives":directives,"warning":"These are main-file directives, not effective settings; includes and Match blocks require sshd validation.","mutation":{"supported":false,"reason":"SSH validation, recovery and authorized-key adapters are pending"}}),
+        json!({"source":"/etc/ssh/sshd_config","directives":directives,"warning":"These are main-file directives, not effective settings; includes and Match blocks require sshd validation.","mutation":{"supported":false,"reason":"SSH daemon configuration validation and rollback adapters are pending (per-user authorized keys are managed under Users)"}}),
     )
 }
 pub async fn docker() -> ApiResult<Value> {
@@ -203,4 +458,40 @@ pub async fn scheduler() -> ApiResult<Value> {
     Ok(
         json!({"timers":units.as_array().into_iter().flatten().filter(|v|v["name"].as_str().unwrap_or("").ends_with(".timer")).collect::<Vec<_>>(),"mutation":{"supported":false,"reason":"A typed user-job adapter is not implemented"}}),
     )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parses_apt_simulation_updates_and_security_classification() {
+        let sample = "\
+Reading package lists...
+Inst openssl [3.0.13-0ubuntu3.4] (3.0.13-0ubuntu3.5 Ubuntu:24.04/noble-security [amd64])
+Inst curl [8.5.0-2ubuntu10.4] (8.5.0-2ubuntu10.5 Ubuntu:24.04/noble-updates [amd64])
+Conf openssl (3.0.13-0ubuntu3.5 Ubuntu:24.04/noble-security [amd64])
+";
+        let rows = parse_apt_sim_updates(sample);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["name"], "openssl");
+        assert_eq!(rows[0]["current"], "3.0.13-0ubuntu3.4");
+        assert_eq!(rows[0]["candidate"], "3.0.13-0ubuntu3.5");
+        assert_eq!(rows[0]["security"], true);
+        assert_eq!(rows[1]["name"], "curl");
+        assert_eq!(rows[1]["security"], false);
+    }
+    #[test]
+    fn parses_dpkg_status_and_apt_removals() {
+        assert!(valid_package_name("libssl3t64"));
+        assert!(!valid_package_name("-bad"));
+        assert!(!valid_package_name("pkg;id"));
+        let status = "Package: curl\nStatus: install ok installed\nArchitecture: amd64\nVersion: 8.5.0\nDescription: transfer data\n more details\n";
+        let parsed = parse_dpkg_status(status);
+        assert_eq!(parsed["package"], "curl");
+        assert_eq!(parsed["architecture"], "amd64");
+        assert_eq!(parsed["description"], "transfer data\nmore details");
+        let remv = parse_apt_sim_removals("Remv oldpkg [1.0]\nInst newpkg [1.0] (2.0 repo)\n");
+        assert_eq!(remv.len(), 1);
+        assert_eq!(remv[0]["name"], "oldpkg");
+        assert_eq!(remv[0]["current"], "1.0");
+    }
 }

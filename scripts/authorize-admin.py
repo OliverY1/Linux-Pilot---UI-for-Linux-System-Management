@@ -25,7 +25,7 @@ CONFIG = Path('/etc/linuxpilot/linuxpilot.toml')
 POLICY = Path('/etc/linuxpilot/helper.toml')
 HELPER_UNIT = 'linuxpilot-helper.service'
 PERMISSIONS = (
-    'users.create', 'users.modify', 'groups.manage',
+    'users.create', 'users.modify', 'users.delete', 'groups.manage',
     'permissions.manage', 'processes.manage', 'services.manage',
 )
 PROTECTED_UNITS = {'dbus.service', 'systemd-logind.service'}

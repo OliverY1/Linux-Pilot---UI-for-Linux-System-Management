@@ -1,59 +1,56 @@
 use crate::authorization::Policy;
-use linuxpilot_shared::{Operation, ProcessSignal, ServiceAction, valid_name, valid_service};
+use linuxpilot_shared::{
+    AclEntry, AclSubjectType, Operation, ProcessSignal, ServiceAction, normalize_ssh_key,
+    valid_acl_entries, valid_confined_path, valid_gecos, valid_iso_date, valid_name, valid_service,
+    valid_shell_path,
+};
 use std::{
-    io::Read,
+    io::{Read, Write},
     os::fd::{AsRawFd, FromRawFd},
+    path::{Path, PathBuf},
     process::Stdio,
 };
 use tokio::{io::AsyncWriteExt, process::Command};
+const PRIVILEGED_GROUPS: [&str; 11] = [
+    "root",
+    "sudo",
+    "wheel",
+    "docker",
+    "lxd",
+    "incus-admin",
+    "adm",
+    "shadow",
+    "disk",
+    "systemd-journal",
+    "linuxpilot",
+];
 fn check_name(n: &str) -> anyhow::Result<()> {
     anyhow::ensure!(valid_name(n), "Invalid account or group name");
     Ok(())
 }
-fn regular_user(n: &str) -> anyhow::Result<()> {
+fn regular_user_uid(n: &str) -> anyhow::Result<u32> {
     check_name(n)?;
     let p = std::fs::read_to_string("/etc/passwd")?;
-    let uid = p.lines().find_map(|l| {
+    let mut uid = None;
+    let mut primary = None;
+    for l in p.lines() {
         let f: Vec<_> = l.split(':').collect();
         if f.len() == 7 && f[0] == n {
-            f[2].parse::<u32>().ok()
-        } else {
-            None
+            uid = f[2].parse::<u32>().ok();
+            primary = f[3].parse::<u32>().ok();
+            break;
         }
-    });
-    anyhow::ensure!(
-        uid.is_some_and(|v| (1000..65534).contains(&v)),
-        "Only existing regular users may be changed"
-    );
+    }
+    let uid = uid
+        .filter(|v| (1000..65534).contains(v))
+        .ok_or_else(|| anyhow::anyhow!("Only existing regular users may be changed"))?;
     anyhow::ensure!(n != "linuxpilot", "The service account is protected");
     // Resetting a sudoer password or modifying a privileged account would defeat
     // the regular-account boundary. Fail closed for known privileged memberships.
     let groups = std::fs::read_to_string("/etc/group")?;
-    let primary = p.lines().find_map(|l| {
-        let f: Vec<_> = l.split(':').collect();
-        if f.len() == 7 && f[0] == n {
-            f[3].parse::<u32>().ok()
-        } else {
-            None
-        }
-    });
     for line in groups.lines() {
         let f: Vec<_> = line.split(':').collect();
-        if f.len() == 4
-            && [
-                "root",
-                "sudo",
-                "wheel",
-                "docker",
-                "lxd",
-                "incus-admin",
-                "adm",
-                "shadow",
-                "disk",
-                "systemd-journal",
-            ]
-            .contains(&f[0])
-        {
+        if f.len() == 4 && PRIVILEGED_GROUPS.contains(&f[0]) {
             let gid = f[2].parse::<u32>().ok();
             anyhow::ensure!(
                 !(gid.is_some() && gid == primary) && !f[3].split(',').any(|u| u == n),
@@ -61,25 +58,32 @@ fn regular_user(n: &str) -> anyhow::Result<()> {
             );
         }
     }
-    Ok(())
+    Ok(uid)
 }
-fn regular_group(n: &str) -> anyhow::Result<()> {
+fn regular_user_by_uid(uid: u32) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        (1000..65534).contains(&uid),
+        "Only regular user UIDs are permitted"
+    );
+    let p = std::fs::read_to_string("/etc/passwd")?;
+    let name = p
+        .lines()
+        .find_map(|l| {
+            let f: Vec<_> = l.split(':').collect();
+            if f.len() == 7 && f[2].parse::<u32>().ok() == Some(uid) {
+                Some(f[0].to_string())
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| anyhow::anyhow!("Target UID does not exist"))?;
+    regular_user_uid(&name)?;
+    Ok(name)
+}
+fn regular_group_gid(n: &str) -> anyhow::Result<u32> {
     check_name(n)?;
     anyhow::ensure!(
-        ![
-            "root",
-            "sudo",
-            "wheel",
-            "docker",
-            "lxd",
-            "incus-admin",
-            "adm",
-            "shadow",
-            "disk",
-            "systemd-journal",
-            "linuxpilot"
-        ]
-        .contains(&n),
+        !PRIVILEGED_GROUPS.contains(&n),
         "Privileged groups are protected"
     );
     let p = std::fs::read_to_string("/etc/group")?;
@@ -91,11 +95,319 @@ fn regular_group(n: &str) -> anyhow::Result<()> {
             None
         }
     });
+    gid.filter(|v| (1000..65534).contains(v))
+        .ok_or_else(|| anyhow::anyhow!("Only regular groups may be changed"))
+}
+fn regular_group_by_gid(gid: u32) -> anyhow::Result<String> {
     anyhow::ensure!(
-        gid.is_some_and(|v| (1000..65534).contains(&v)),
-        "Only regular groups may be changed"
+        (1000..65534).contains(&gid),
+        "Only regular group GIDs are permitted"
     );
+    let p = std::fs::read_to_string("/etc/group")?;
+    let name = p
+        .lines()
+        .find_map(|l| {
+            let f: Vec<_> = l.split(':').collect();
+            if f.len() == 4 && f[2].parse::<u32>().ok() == Some(gid) {
+                Some(f[0].to_string())
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| anyhow::anyhow!("Target GID does not exist"))?;
+    regular_group_gid(&name)?;
+    Ok(name)
+}
+fn api_primary_gid(api_uid: u32) -> Option<u32> {
+    let p = std::fs::read_to_string("/etc/passwd").ok()?;
+    p.lines().find_map(|l| {
+        let f: Vec<_> = l.split(':').collect();
+        if f.len() == 7 && f[2].parse::<u32>().ok() == Some(api_uid) {
+            f[3].parse::<u32>().ok()
+        } else {
+            None
+        }
+    })
+}
+fn api_username(api_uid: u32) -> Option<String> {
+    let p = std::fs::read_to_string("/etc/passwd").ok()?;
+    p.lines().find_map(|l| {
+        let f: Vec<_> = l.split(':').collect();
+        if f.len() == 7 && f[2].parse::<u32>().ok() == Some(api_uid) {
+            Some(f[0].to_string())
+        } else {
+            None
+        }
+    })
+}
+fn regular_user_identity(n: &str) -> anyhow::Result<(u32, u32, PathBuf)> {
+    let uid = regular_user_uid(n)?;
+    let p = std::fs::read_to_string("/etc/passwd")?;
+    let (gid, home) = p
+        .lines()
+        .find_map(|l| {
+            let f: Vec<_> = l.split(':').collect();
+            if f.len() == 7 && f[0] == n {
+                Some((f[3].parse::<u32>().ok()?, PathBuf::from(f[5])))
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| anyhow::anyhow!("User identity incomplete"))?;
+    anyhow::ensure!(
+        home.is_absolute()
+            && !matches!(
+                home.to_str(),
+                Some("/" | "/root" | "/etc" | "/var" | "/srv" | "/usr" | "/bin" | "/sbin")
+            ),
+        "Refusing SSH key operations for unsafe home directory"
+    );
+    let m = std::fs::symlink_metadata(&home)?;
+    use std::os::unix::fs::MetadataExt;
+    anyhow::ensure!(
+        m.is_dir() && (m.uid() == uid || unsafe { libc::geteuid() } != 0),
+        "User home directory must be a non-symlink owned by the user"
+    );
+    Ok((uid, gid, home))
+}
+enum SshKeyAction<'a> {
+    List,
+    Add(&'a str),
+    Remove(&'a str),
+}
+fn manage_ssh_keys_in_home(
+    home: &Path,
+    uid: u32,
+    gid: u32,
+    action: SshKeyAction<'_>,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    use cap_std::fs::{MetadataExt, OpenOptions, OpenOptionsExt};
+    let home_dir = cap_std::fs::Dir::open_ambient_dir(home, cap_std::ambient_authority())?;
+    let is_root = unsafe { libc::geteuid() } == 0;
+    if home_dir.symlink_metadata(".ssh").is_err() {
+        match action {
+            SshKeyAction::List => return Ok(Some(serde_json::json!({"keys": []}))),
+            SshKeyAction::Remove(_) => {
+                anyhow::bail!("No authorized_keys file exists for this user")
+            }
+            SshKeyAction::Add(_) => {
+                home_dir.create_dir(".ssh")?;
+                let dir = home_dir.open_dir(".ssh")?;
+                use cap_std::fs::PermissionsExt;
+                home_dir.set_permissions(".ssh", cap_std::fs::Permissions::from_mode(0o700))?;
+                if is_root {
+                    anyhow::ensure!(
+                        unsafe { libc::fchown(dir.as_raw_fd(), uid, gid) } == 0,
+                        "Cannot assign .ssh ownership"
+                    );
+                }
+            }
+        }
+    }
+    let ssh_meta = home_dir.symlink_metadata(".ssh")?;
+    anyhow::ensure!(
+        ssh_meta.is_dir() && (!is_root || ssh_meta.uid() == uid),
+        ".ssh must be a directory owned by the target user"
+    );
+    let ssh_dir = home_dir.open_dir(".ssh")?;
+    let existing = match ssh_dir.open_with(
+        "authorized_keys",
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW),
+    ) {
+        Ok(mut f) => {
+            let m = f.metadata()?;
+            anyhow::ensure!(
+                m.is_file() && m.nlink() == 1 && (!is_root || m.uid() == uid),
+                "authorized_keys must be a single-link regular file owned by the user"
+            );
+            let mut bytes = Vec::new();
+            std::io::Read::by_ref(&mut f)
+                .take(256 * 1024 + 1)
+                .read_to_end(&mut bytes)?;
+            anyhow::ensure!(bytes.len() <= 256 * 1024, "authorized_keys exceeds 256 KiB");
+            String::from_utf8(bytes)
+                .map_err(|_| anyhow::anyhow!("authorized_keys is not valid UTF-8"))?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+
+    match action {
+        SshKeyAction::List => {
+            let keys: Vec<_> = existing
+                .lines()
+                .filter_map(|line| {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        return None;
+                    }
+                    if let Some((key_type, blob, comment)) = normalize_ssh_key(trimmed) {
+                        let preview = if blob.len() > 20 {
+                            format!("{}…{}", &blob[..10], &blob[blob.len() - 8..])
+                        } else {
+                            blob
+                        };
+                        Some(serde_json::json!({
+                            "key_type": key_type,
+                            "preview": preview,
+                            "comment": comment,
+                            "line": trimmed,
+                        }))
+                    } else {
+                        Some(serde_json::json!({
+                            "key_type": "custom",
+                            "preview": "restricted-or-unparsed",
+                            "comment": serde_json::Value::Null,
+                            "line": trimmed,
+                        }))
+                    }
+                })
+                .collect();
+            Ok(Some(serde_json::json!({ "keys": keys })))
+        }
+        SshKeyAction::Add(raw_key) => {
+            let (kt, blob, comment) = normalize_ssh_key(raw_key)
+                .ok_or_else(|| anyhow::anyhow!("Invalid OpenSSH public key"))?;
+            let normalized = match &comment {
+                Some(c) => format!("{kt} {blob} {c}"),
+                None => format!("{kt} {blob}"),
+            };
+            let duplicate = existing
+                .lines()
+                .any(|l| normalize_ssh_key(l).is_some_and(|(et, eb, _)| et == kt && eb == blob));
+            anyhow::ensure!(!duplicate, "This SSH public key is already authorized");
+            let mut out = existing;
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&normalized);
+            out.push('\n');
+            write_authorized_keys(&ssh_dir, out.as_bytes(), uid, gid, is_root)?;
+            Ok(None)
+        }
+        SshKeyAction::Remove(raw_key) => {
+            let (kt, blob, _) = normalize_ssh_key(raw_key)
+                .ok_or_else(|| anyhow::anyhow!("Invalid OpenSSH public key"))?;
+            let mut kept = Vec::new();
+            let mut removed = false;
+            for line in existing.lines() {
+                if !removed
+                    && normalize_ssh_key(line).is_some_and(|(et, eb, _)| et == kt && eb == blob)
+                {
+                    removed = true;
+                    continue;
+                }
+                kept.push(line);
+            }
+            anyhow::ensure!(removed, "Matching SSH public key was not found");
+            let mut out = kept.join("\n");
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            write_authorized_keys(&ssh_dir, out.as_bytes(), uid, gid, is_root)?;
+            Ok(None)
+        }
+    }
+}
+fn write_authorized_keys(
+    ssh_dir: &cap_std::fs::Dir,
+    data: &[u8],
+    uid: u32,
+    gid: u32,
+    is_root: bool,
+) -> anyhow::Result<()> {
+    use cap_std::fs::{OpenOptions, OpenOptionsExt};
+    let temp = format!(".linuxpilot-keys-{}", std::process::id());
+    let _ = ssh_dir.remove_file(&temp);
+    let mut f = ssh_dir.open_with(
+        &temp,
+        OpenOptions::new().write(true).create_new(true).mode(0o600),
+    )?;
+    let res = (|| -> anyhow::Result<()> {
+        f.write_all(data)?;
+        f.sync_all()?;
+        if is_root {
+            anyhow::ensure!(
+                unsafe { libc::fchown(f.as_raw_fd(), uid, gid) } == 0,
+                "Cannot assign authorized_keys ownership"
+            );
+        }
+        ssh_dir.rename(&temp, ssh_dir, "authorized_keys")?;
+        ssh_dir
+            .open_with(
+                ".",
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY),
+            )?
+            .sync_all()?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = ssh_dir.remove_file(&temp);
+    }
+    res
+}
+fn format_acl_spec(entries: &[AclEntry]) -> String {
+    entries
+        .iter()
+        .map(|e| {
+            let perms = format!(
+                "{}{}{}",
+                if e.read { 'r' } else { '-' },
+                if e.write { 'w' } else { '-' },
+                if e.execute { 'x' } else { '-' }
+            );
+            match (&e.subject_type, &e.subject) {
+                (AclSubjectType::User, None) => format!("u::{perms}"),
+                (AclSubjectType::User, Some(s)) => format!("u:{s}:{perms}"),
+                (AclSubjectType::Group, None) => format!("g::{perms}"),
+                (AclSubjectType::Group, Some(s)) => format!("g:{s}:{perms}"),
+                (AclSubjectType::Mask, _) => format!("m::{perms}"),
+                (AclSubjectType::Other, _) => format!("o::{perms}"),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+fn validate_login_shell(shell: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(valid_shell_path(shell), "Invalid shell path");
+    let non_login = [
+        "/usr/sbin/nologin",
+        "/sbin/nologin",
+        "/bin/false",
+        "/usr/bin/false",
+    ];
+    let allowed_in_etc = std::fs::read_to_string("/etc/shells")
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .any(|l| !l.is_empty() && !l.starts_with('#') && l == shell);
+    anyhow::ensure!(
+        allowed_in_etc || non_login.contains(&shell),
+        "Shell is not listed in /etc/shells or standard nologin shells"
+    );
+    let meta = std::fs::metadata(shell)?;
+    anyhow::ensure!(meta.is_file(), "Shell target must be an existing binary");
     Ok(())
+}
+fn open_confined_regular_file(file_root: &Path, path: &str) -> anyhow::Result<cap_std::fs::File> {
+    let dir = cap_std::fs::Dir::open_ambient_dir(file_root, cap_std::ambient_authority())?;
+    use cap_std::fs::{MetadataExt, OpenOptionsExt};
+    let file = dir.open_with(
+        path,
+        cap_std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW),
+    )?;
+    let m = file.metadata()?;
+    anyhow::ensure!(
+        m.is_file() && m.nlink() == 1 && (m.mode() & 0o6000) == 0,
+        "Only regular non-special files with one link can be changed"
+    );
+    Ok(file)
 }
 pub fn validate(op: &Operation, policy: &Policy) -> anyhow::Result<()> {
     op.validate_input().map_err(|e| anyhow::anyhow!(e))?;
@@ -104,9 +416,49 @@ pub fn validate(op: &Operation, policy: &Policy) -> anyhow::Result<()> {
             check_name(username)?;
             anyhow::ensure!(username != "linuxpilot", "Service account is protected");
         }
-        Operation::LockUser { username, .. } => regular_user(username)?,
+        Operation::LockUser { username, .. } => {
+            regular_user_uid(username)?;
+        }
+        Operation::ModifyUser {
+            username,
+            shell,
+            comment,
+        } => {
+            regular_user_uid(username)?;
+            anyhow::ensure!(
+                shell.is_some() || comment.is_some(),
+                "Specify a shell or comment to update"
+            );
+            if let Some(s) = shell {
+                validate_login_shell(s)?;
+            }
+            if let Some(c) = comment {
+                anyhow::ensure!(valid_gecos(c), "Invalid account description");
+            }
+        }
+        Operation::SetUserExpiry {
+            username,
+            expire_date,
+        } => {
+            regular_user_uid(username)?;
+            if let Some(d) = expire_date {
+                anyhow::ensure!(valid_iso_date(d), "Invalid expiration date");
+            }
+        }
+        Operation::ListSshKeys { username }
+        | Operation::AddSshKey { username, .. }
+        | Operation::RemoveSshKey { username, .. } => {
+            regular_user_identity(username)?;
+        }
+        Operation::DeleteUser { username, .. } => {
+            let uid = regular_user_uid(username)?;
+            anyhow::ensure!(
+                uid != policy.api_uid && uid != unsafe { libc::geteuid() },
+                "Service and helper accounts cannot be deleted"
+            );
+        }
         Operation::SetPassword { username, password } => {
-            regular_user(username)?;
+            regular_user_uid(username)?;
             anyhow::ensure!(
                 password.len() >= 12
                     && password.len() <= 256
@@ -117,15 +469,40 @@ pub fn validate(op: &Operation, policy: &Policy) -> anyhow::Result<()> {
         Operation::CreateGroup { name } => {
             check_name(name)?;
             anyhow::ensure!(
-                !["sudo", "wheel", "docker", "lxd", "linuxpilot"].contains(&name.as_str()),
+                !PRIVILEGED_GROUPS.contains(&name.as_str()),
                 "Protected group"
+            );
+        }
+        Operation::RenameGroup { name, new_name } => {
+            regular_group_gid(name)?;
+            check_name(new_name)?;
+            anyhow::ensure!(
+                !PRIVILEGED_GROUPS.contains(&new_name.as_str()),
+                "Protected target group"
+            );
+            let groups = std::fs::read_to_string("/etc/group")?;
+            let exists = groups
+                .lines()
+                .any(|l| l.split(':').next() == Some(new_name.as_str()));
+            anyhow::ensure!(!exists, "Target group name already exists");
+        }
+        Operation::DeleteGroup { name } => {
+            let gid = regular_group_gid(name)?;
+            let passwd = std::fs::read_to_string("/etc/passwd")?;
+            let in_use = passwd.lines().any(|l| {
+                let f: Vec<_> = l.split(':').collect();
+                f.len() == 7 && f[3].parse::<u32>().ok() == Some(gid)
+            });
+            anyhow::ensure!(
+                !in_use,
+                "Group is still the primary group of an existing user"
             );
         }
         Operation::GroupMember {
             group, username, ..
         } => {
-            regular_user(username)?;
-            regular_group(group)?;
+            regular_user_uid(username)?;
+            regular_group_gid(group)?;
         }
         Operation::Service { name, .. } => {
             anyhow::ensure!(
@@ -146,9 +523,8 @@ pub fn validate(op: &Operation, policy: &Policy) -> anyhow::Result<()> {
         }
         Operation::Chmod { path, mode } => {
             anyhow::ensure!(
-                !path.is_empty()
-                    && path.len() <= 4096
-                    && std::path::Path::new(path)
+                valid_confined_path(path)
+                    && Path::new(path)
                         .components()
                         .all(|c| matches!(c, std::path::Component::Normal(_))),
                 "Use a relative file path without traversal"
@@ -157,6 +533,67 @@ pub fn validate(op: &Operation, policy: &Policy) -> anyhow::Result<()> {
                 *mode <= 0o777 && mode & 0o002 == 0,
                 "setuid, setgid, special and world-writable modes are prohibited"
             );
+        }
+        Operation::Chown { path, uid, gid } => {
+            anyhow::ensure!(
+                valid_confined_path(path)
+                    && Path::new(path)
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_))),
+                "Use a relative file path without traversal"
+            );
+            if *uid != policy.api_uid {
+                regular_user_by_uid(*uid)?;
+            }
+            if Some(*gid) != api_primary_gid(policy.api_uid) {
+                regular_group_by_gid(*gid)?;
+            }
+        }
+        Operation::SetAcl { path, entries } => {
+            anyhow::ensure!(
+                valid_confined_path(path)
+                    && Path::new(path)
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_))),
+                "Use a relative file path without traversal"
+            );
+            anyhow::ensure!(
+                valid_acl_entries(entries),
+                "Invalid or prohibited POSIX ACL specification"
+            );
+            let api_user = api_username(policy.api_uid);
+            let api_group = api_primary_gid(policy.api_uid).and_then(|gid| {
+                std::fs::read_to_string("/etc/group")
+                    .ok()?
+                    .lines()
+                    .find_map(|l| {
+                        let f: Vec<_> = l.split(':').collect();
+                        if f.len() == 4 && f[2].parse::<u32>().ok() == Some(gid) {
+                            Some(f[0].to_string())
+                        } else {
+                            None
+                        }
+                    })
+            });
+            for entry in entries {
+                if let Some(subject) = &entry.subject {
+                    match entry.subject_type {
+                        AclSubjectType::User => {
+                            if api_user.as_deref() != Some(subject.as_str()) {
+                                regular_user_uid(subject)?;
+                            }
+                        }
+                        AclSubjectType::Group => {
+                            if api_group.as_deref() != Some(subject.as_str()) {
+                                regular_group_gid(subject)?;
+                            }
+                        }
+                        AclSubjectType::Mask | AclSubjectType::Other => {
+                            anyhow::bail!("Mask and other ACL entries cannot specify a subject")
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -182,9 +619,59 @@ pub fn command_spec(op: &Operation) -> Option<(&'static str, Vec<String>)> {
                 username.clone(),
             ],
         )),
+        Operation::ModifyUser {
+            username,
+            shell,
+            comment,
+        } => {
+            let mut args = Vec::new();
+            if let Some(s) = shell {
+                args.extend(["--shell".into(), s.clone()]);
+            }
+            if let Some(c) = comment {
+                args.extend(["--comment".into(), c.clone()]);
+            }
+            args.extend(["--".into(), username.clone()]);
+            Some(("/usr/sbin/usermod", args))
+        }
+        Operation::SetUserExpiry {
+            username,
+            expire_date,
+        } => Some((
+            "/usr/sbin/usermod",
+            vec![
+                "--expiredate".into(),
+                expire_date.clone().unwrap_or_default(),
+                "--".into(),
+                username.clone(),
+            ],
+        )),
+        Operation::DeleteUser {
+            username,
+            remove_home,
+        } => {
+            let mut args = Vec::new();
+            if *remove_home {
+                args.push("--remove".into());
+            }
+            args.extend(["--".into(), username.clone()]);
+            Some(("/usr/sbin/userdel", args))
+        }
         Operation::SetPassword { .. } => Some(("/usr/sbin/chpasswd", vec![])),
         Operation::CreateGroup { name } => {
             Some(("/usr/sbin/groupadd", vec!["--".into(), name.clone()]))
+        }
+        Operation::RenameGroup { name, new_name } => Some((
+            "/usr/sbin/groupmod",
+            vec![
+                "--new-name".into(),
+                new_name.clone(),
+                "--".into(),
+                name.clone(),
+            ],
+        )),
+        Operation::DeleteGroup { name } => {
+            Some(("/usr/sbin/groupdel", vec!["--".into(), name.clone()]))
         }
         Operation::GroupMember {
             group,
@@ -218,30 +705,69 @@ pub fn command_spec(op: &Operation) -> Option<(&'static str, Vec<String>)> {
         _ => None,
     }
 }
-pub async fn execute(op: Operation, policy: &Policy) -> anyhow::Result<()> {
+pub async fn execute(op: Operation, policy: &Policy) -> anyhow::Result<Option<serde_json::Value>> {
     validate(&op, policy)?;
     match &op {
+        Operation::ListSshKeys { username } => {
+            let (uid, gid, home) = regular_user_identity(username)?;
+            return manage_ssh_keys_in_home(&home, uid, gid, SshKeyAction::List);
+        }
+        Operation::AddSshKey {
+            username,
+            public_key,
+        } => {
+            let (uid, gid, home) = regular_user_identity(username)?;
+            return manage_ssh_keys_in_home(&home, uid, gid, SshKeyAction::Add(public_key));
+        }
+        Operation::RemoveSshKey {
+            username,
+            public_key,
+        } => {
+            let (uid, gid, home) = regular_user_identity(username)?;
+            return manage_ssh_keys_in_home(&home, uid, gid, SshKeyAction::Remove(public_key));
+        }
         Operation::Chmod { path, mode } => {
-            let dir = cap_std::fs::Dir::open_ambient_dir(
-                &policy.file_root,
-                cap_std::ambient_authority(),
-            )?;
-            use cap_std::fs::OpenOptionsExt;
-            let file = dir.open_with(
-                path,
-                cap_std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW),
-            )?;
-            let m = file.metadata()?;
-            use cap_std::fs::{MetadataExt, PermissionsExt};
-            anyhow::ensure!(
-                m.is_file() && m.nlink() == 1,
-                "Only regular files with one link can be changed"
-            );
+            let file = open_confined_regular_file(&policy.file_root, path)?;
+            use cap_std::fs::PermissionsExt;
             // The root-owned policy root must exclude the API database and configuration.
             file.set_permissions(cap_std::fs::Permissions::from_mode(*mode))?;
-            return Ok(());
+            return Ok(None);
+        }
+        Operation::Chown { path, uid, gid } => {
+            let file = open_confined_regular_file(&policy.file_root, path)?;
+            anyhow::ensure!(
+                unsafe { libc::fchown(file.as_raw_fd(), *uid, *gid) } == 0,
+                "Ownership update denied: {}",
+                std::io::Error::last_os_error()
+            );
+            return Ok(None);
+        }
+        Operation::SetAcl { path, entries } => {
+            let file = open_confined_regular_file(&policy.file_root, path)?;
+            let raw_fd = file.as_raw_fd();
+            let spec = format_acl_spec(entries);
+            let mut cmd = Command::new("/usr/bin/setfacl");
+            cmd.args([&format!("--set={spec}"), &format!("/proc/self/fd/{raw_fd}")])
+                .env_clear()
+                .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                cmd.as_std_mut().pre_exec(move || {
+                    if libc::fcntl(raw_fd, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let status =
+                tokio::time::timeout(std::time::Duration::from_secs(10), cmd.status()).await??;
+            anyhow::ensure!(status.success(), "setfacl could not update the ACL");
+            return Ok(None);
         }
         Operation::Signal {
             pid,
@@ -316,7 +842,7 @@ pub async fn execute(op: Operation, policy: &Policy) -> anyhow::Result<()> {
                 status.success(),
                 "The kernel rejected the signal under the target uid"
             );
-            return Ok(());
+            return Ok(None);
         }
         _ => {}
     }
@@ -347,7 +873,7 @@ pub async fn execute(op: Operation, policy: &Policy) -> anyhow::Result<()> {
         status.success(),
         "OS command failed; consult the system journal"
     );
-    Ok(())
+    Ok(None)
 }
 /// Used only by a child after setuid. A caller can never gain signal authority
 /// through this mode: pidfd_send_signal always applies that caller's OS creds.
@@ -519,5 +1045,228 @@ mod tests {
         let status = child.wait().unwrap();
         result.unwrap();
         assert!(!status.success());
+    }
+    #[test]
+    fn extended_command_specs_and_boundaries() {
+        let mut p = policy();
+        p.api_uid = 991;
+        for op in [
+            Operation::DeleteUser {
+                username: "root".into(),
+                remove_home: true,
+            },
+            Operation::DeleteUser {
+                username: "linuxpilot".into(),
+                remove_home: false,
+            },
+            Operation::DeleteGroup {
+                name: "sudo".into(),
+            },
+            Operation::ModifyUser {
+                username: "root".into(),
+                shell: Some("/usr/sbin/nologin".into()),
+                comment: None,
+            },
+            Operation::Chown {
+                path: "notes.txt".into(),
+                uid: 0,
+                gid: 1000,
+            },
+            Operation::Chown {
+                path: "../etc/shadow".into(),
+                uid: 1000,
+                gid: 1000,
+            },
+        ] {
+            assert!(validate(&op, &p).is_err());
+        }
+
+        let (bin, args) = command_spec(&Operation::ModifyUser {
+            username: "fixture".into(),
+            shell: Some("/usr/sbin/nologin".into()),
+            comment: Some("Service User".into()),
+        })
+        .unwrap();
+        assert_eq!(bin, "/usr/sbin/usermod");
+        assert_eq!(
+            args,
+            vec![
+                "--shell",
+                "/usr/sbin/nologin",
+                "--comment",
+                "Service User",
+                "--",
+                "fixture"
+            ]
+        );
+
+        let (bin, args) = command_spec(&Operation::DeleteUser {
+            username: "fixture".into(),
+            remove_home: true,
+        })
+        .unwrap();
+        assert_eq!(bin, "/usr/sbin/userdel");
+        assert_eq!(args, vec!["--remove", "--", "fixture"]);
+
+        let (bin, args) = command_spec(&Operation::DeleteGroup {
+            name: "fixture".into(),
+        })
+        .unwrap();
+        assert_eq!(bin, "/usr/sbin/groupdel");
+        assert_eq!(args, vec!["--", "fixture"]);
+
+        let (bin, args) = command_spec(&Operation::SetUserExpiry {
+            username: "fixture".into(),
+            expire_date: Some("2027-01-15".into()),
+        })
+        .unwrap();
+        assert_eq!(bin, "/usr/sbin/usermod");
+        assert_eq!(args, vec!["--expiredate", "2027-01-15", "--", "fixture"]);
+
+        let (bin, args) = command_spec(&Operation::RenameGroup {
+            name: "oldgrp".into(),
+            new_name: "newgrp".into(),
+        })
+        .unwrap();
+        assert_eq!(bin, "/usr/sbin/groupmod");
+        assert_eq!(args, vec!["--new-name", "newgrp", "--", "oldgrp"]);
+    }
+    #[test]
+    fn ssh_keys_lifecycle_is_confined_and_rejects_links_and_duplicates() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("alice");
+        std::fs::create_dir(&home).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl alice@host";
+
+        let empty = manage_ssh_keys_in_home(&home, uid, gid, SshKeyAction::List)
+            .unwrap()
+            .unwrap();
+        assert_eq!(empty["keys"].as_array().unwrap().len(), 0);
+
+        manage_ssh_keys_in_home(&home, uid, gid, SshKeyAction::Add(key)).unwrap();
+        assert!(manage_ssh_keys_in_home(&home, uid, gid, SshKeyAction::Add(key)).is_err());
+
+        let listed = manage_ssh_keys_in_home(&home, uid, gid, SshKeyAction::List)
+            .unwrap()
+            .unwrap();
+        assert_eq!(listed["keys"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["keys"][0]["key_type"], "ssh-ed25519");
+
+        manage_ssh_keys_in_home(&home, uid, gid, SshKeyAction::Remove(key)).unwrap();
+        let after = manage_ssh_keys_in_home(&home, uid, gid, SshKeyAction::List)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after["keys"].as_array().unwrap().len(), 0);
+
+        let keys_path = home.join(".ssh/authorized_keys");
+        std::fs::remove_file(&keys_path).unwrap();
+        symlink(temp.path().join("outside"), &keys_path).unwrap();
+        assert!(manage_ssh_keys_in_home(&home, uid, gid, SshKeyAction::Add(key)).is_err());
+    }
+    #[tokio::test]
+    async fn set_acl_applies_to_confined_file_and_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+        if !Path::new("/usr/bin/setfacl").is_file() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let target = root.join("acl.txt");
+        std::fs::write(&target, "acl").unwrap();
+        symlink("acl.txt", root.join("link")).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let mut p = policy();
+        p.api_uid = uid;
+        p.file_root = root;
+        let entries = vec![
+            AclEntry {
+                subject_type: AclSubjectType::User,
+                subject: None,
+                read: true,
+                write: true,
+                execute: false,
+            },
+            AclEntry {
+                subject_type: AclSubjectType::Group,
+                subject: None,
+                read: true,
+                write: false,
+                execute: false,
+            },
+            AclEntry {
+                subject_type: AclSubjectType::Other,
+                subject: None,
+                read: false,
+                write: false,
+                execute: false,
+            },
+        ];
+        execute(
+            Operation::SetAcl {
+                path: "acl.txt".into(),
+                entries: entries.clone(),
+            },
+            &p,
+        )
+        .await
+        .unwrap();
+        assert!(
+            execute(
+                Operation::SetAcl {
+                    path: "link".into(),
+                    entries,
+                },
+                &p,
+            )
+            .await
+            .is_err()
+        );
+    }
+    #[tokio::test]
+    async fn chown_rejects_links_and_allows_confined_api_owner() {
+        use std::os::unix::fs::symlink;
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        if uid == 0 || gid == 0 || api_primary_gid(uid) != Some(gid) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let target = root.join("owned.txt");
+        std::fs::write(&target, "data").unwrap();
+        symlink("owned.txt", root.join("link")).unwrap();
+        let p = Policy {
+            api_uid: uid,
+            file_root: root,
+            grants: vec![],
+            services: vec![],
+        };
+        execute(
+            Operation::Chown {
+                path: "owned.txt".into(),
+                uid,
+                gid,
+            },
+            &p,
+        )
+        .await
+        .unwrap();
+        assert!(
+            execute(
+                Operation::Chown {
+                    path: "link".into(),
+                    uid,
+                    gid,
+                },
+                &p,
+            )
+            .await
+            .is_err()
+        );
     }
 }

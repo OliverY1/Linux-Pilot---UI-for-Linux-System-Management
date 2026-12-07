@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
 import {
   Plus,
   LockKeyhole,
@@ -9,6 +10,10 @@ import {
   Square,
   KeyRound,
   Info,
+  Pencil,
+  Trash2,
+  CalendarClock,
+  KeySquare,
 } from "lucide-react";
 import { api } from "../services/api";
 import type {
@@ -16,7 +21,7 @@ import type {
   LinuxUser,
   Group,
   Service,
-  JsonValue,
+  SshKeyEntry,
 } from "../types/api";
 import { useAllowed, Allowed } from "../app/context";
 import { useActions, Modal } from "../components/dialog";
@@ -61,7 +66,15 @@ export function Processes() {
               </button>
             ),
           },
-          { key: "user", label: "UID" },
+          {
+            key: "user",
+            label: "User",
+            value: (p) => p.uid ?? p.user ?? "",
+            render: (p) =>
+              p.username && p.uid !== null && p.uid !== undefined
+                ? `${p.username} (${p.uid})`
+                : (p.user ?? "—"),
+          },
           {
             key: "cpu",
             label: "CPU",
@@ -82,50 +95,55 @@ export function Processes() {
           {
             key: "actions",
             label: "Actions",
-            render: (p) => (
-              <div className="row-actions">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={!allowed || p.pid <= 1 || Number(p.user) < 1000}
-                  onClick={() =>
-                    confirm({
-                      operation: {
-                        operation: "signal",
-                        pid: p.pid,
-                        start_time: p.start_time,
-                        signal: "terminate",
-                      },
-                      title: "Terminate process",
-                      target: String(p.pid),
-                      consequences: `Send SIGTERM to ${p.name}. Unsaved work or active requests may be lost.`,
-                    })
-                  }
-                >
-                  Terminate
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  disabled={!allowed || p.pid <= 1 || Number(p.user) < 1000}
-                  onClick={() =>
-                    confirm({
-                      operation: {
-                        operation: "signal",
-                        pid: p.pid,
-                        start_time: p.start_time,
-                        signal: "kill",
-                      },
-                      title: "Force terminate process",
-                      target: String(p.pid),
-                      consequences: `Send SIGKILL to ${p.name}. The process cannot clean up; data may be lost.`,
-                    })
-                  }
-                >
-                  Kill
-                </Button>
-              </div>
-            ),
+            render: (p) => {
+              const uid = p.uid ?? Number(p.user);
+              const protectedProc =
+                p.pid <= 1 || !Number.isFinite(uid) || uid < 1000;
+              return (
+                <div className="row-actions">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={!allowed || protectedProc}
+                    onClick={() =>
+                      confirm({
+                        operation: {
+                          operation: "signal",
+                          pid: p.pid,
+                          start_time: p.start_time,
+                          signal: "terminate",
+                        },
+                        title: "Terminate process",
+                        target: String(p.pid),
+                        consequences: `Send SIGTERM to ${p.name}. Unsaved work or active requests may be lost.`,
+                      })
+                    }
+                  >
+                    Terminate
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={!allowed || protectedProc}
+                    onClick={() =>
+                      confirm({
+                        operation: {
+                          operation: "signal",
+                          pid: p.pid,
+                          start_time: p.start_time,
+                          signal: "kill",
+                        },
+                        title: "Force terminate process",
+                        target: String(p.pid),
+                        consequences: `Send SIGKILL to ${p.name}. The process cannot clean up; data may be lost.`,
+                      })
+                    }
+                  >
+                    Kill
+                  </Button>
+                </div>
+              );
+            },
           },
         ]}
       />
@@ -158,8 +176,25 @@ export function Users() {
   });
   const { confirm } = useActions();
   const [create, setCreate] = useState(false),
-    [password, setPassword] = useState<string | null>(null);
-  const canModify = useAllowed("users.modify");
+    [password, setPassword] = useState<string | null>(null),
+    [editUser, setEditUser] = useState<LinuxUser | null>(null),
+    [expiryUser, setExpiryUser] = useState<string | null>(null),
+    [expiryDate, setExpiryDate] = useState(""),
+    [sshUser, setSshUser] = useState<string | null>(null),
+    [newSshKey, setNewSshKey] = useState(""),
+    [deleteUser, setDeleteUser] = useState<string | null>(null),
+    [removeHome, setRemoveHome] = useState(false);
+  const canModify = useAllowed("users.modify"),
+    canDelete = useAllowed("users.delete");
+  const sshKeys = useQuery({
+    queryKey: ["ssh-keys", sshUser],
+    queryFn: () =>
+      api<{ keys: SshKeyEntry[] }>(
+        `/users/${encodeURIComponent(sshUser!)}/ssh-keys`,
+      ),
+    enabled: !!sshUser,
+    retry: false,
+  });
   if (q.isPending) return <Loading />;
   if (q.error) return <Failure error={q.error} />;
   function createUser(e: FormEvent<HTMLFormElement>) {
@@ -172,6 +207,27 @@ export function Users() {
       target: username,
       consequences:
         "Create a regular account and home directory with the nologin shell. This does not create a LinuxPilot application account.",
+    });
+  }
+  function modifyUser(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!editUser) return;
+    const f = new FormData(e.currentTarget);
+    const shell = String(f.get("shell") ?? "").trim();
+    const comment = String(f.get("comment") ?? "").trim();
+    const target = editUser.name;
+    setEditUser(null);
+    confirm({
+      operation: {
+        operation: "modify_user",
+        username: target,
+        ...(shell ? { shell } : {}),
+        ...(comment !== editUser.description ? { comment } : {}),
+      },
+      title: "Modify Linux account",
+      target,
+      consequences:
+        "Update the account shell and/or description in /etc/passwd via usermod.",
     });
   }
   function reset(e: FormEvent<HTMLFormElement>) {
@@ -292,6 +348,55 @@ export function Users() {
                 >
                   <KeyRound size={15} />
                 </Button>
+                <Button
+                  aria-label={`Edit profile for ${u.name}`}
+                  title="Edit shell or description"
+                  variant="ghost"
+                  size="sm"
+                  disabled={!canModify || u.system}
+                  onClick={() => setEditUser(u)}
+                >
+                  <Pencil size={15} />
+                </Button>
+                <Button
+                  aria-label={`Set expiration for ${u.name}`}
+                  title="Set or clear account expiration"
+                  variant="ghost"
+                  size="sm"
+                  disabled={!canModify || u.system}
+                  onClick={() => {
+                    setExpiryDate("");
+                    setExpiryUser(u.name);
+                  }}
+                >
+                  <CalendarClock size={15} />
+                </Button>
+                <Button
+                  aria-label={`SSH keys for ${u.name}`}
+                  title="Manage SSH authorized keys"
+                  variant="ghost"
+                  size="sm"
+                  disabled={!canModify || u.system}
+                  onClick={() => {
+                    setNewSshKey("");
+                    setSshUser(u.name);
+                  }}
+                >
+                  <KeySquare size={15} />
+                </Button>
+                <Button
+                  aria-label={`Delete user ${u.name}`}
+                  title="Delete regular Linux user"
+                  variant="ghost"
+                  size="sm"
+                  disabled={!canDelete || u.system || u.name === "linuxpilot"}
+                  onClick={() => {
+                    setRemoveHome(false);
+                    setDeleteUser(u.name);
+                  }}
+                >
+                  <Trash2 size={15} />
+                </Button>
               </div>
             ),
           },
@@ -315,6 +420,244 @@ export function Users() {
           </label>
           <Button>Review change</Button>
         </form>
+      </Modal>
+      <Modal
+        open={expiryUser !== null}
+        onOpenChange={(v) => {
+          if (!v) setExpiryUser(null);
+        }}
+        title={
+          expiryUser
+            ? `Account expiration: ${expiryUser}`
+            : "Account expiration"
+        }
+        description="Set a YYYY-MM-DD account expiration date or leave blank to clear expiration."
+      >
+        {expiryUser && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const username = expiryUser;
+              const date = expiryDate.trim();
+              setExpiryUser(null);
+              confirm({
+                operation: {
+                  operation: "set_user_expiry",
+                  username,
+                  ...(date ? { expire_date: date } : {}),
+                },
+                title: date
+                  ? "Set account expiration"
+                  : "Clear account expiration",
+                target: username,
+                consequences: date
+                  ? `Expire ${username} on ${date} via usermod --expiredate.`
+                  : `Remove any account expiration date for ${username}.`,
+              });
+            }}
+          >
+            <label>
+              Expiration date (YYYY-MM-DD)
+              <input
+                type="date"
+                value={expiryDate}
+                onChange={(e) => setExpiryDate(e.target.value)}
+              />
+              <small>Leave empty to clear account expiration.</small>
+            </label>
+            <div className="form-actions">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setExpiryDate("")}
+              >
+                Clear date
+              </Button>
+              <Button type="submit">Review change</Button>
+            </div>
+          </form>
+        )}
+      </Modal>
+      <Modal
+        open={sshUser !== null}
+        onOpenChange={(v) => {
+          if (!v) setSshUser(null);
+        }}
+        title={
+          sshUser ? `SSH authorized keys: ${sshUser}` : "SSH authorized keys"
+        }
+        description="Managed directly through the privileged helper for regular, non-privileged users. Options like command= are rejected."
+      >
+        {sshUser && (
+          <>
+            {sshKeys.isPending ? (
+              <Loading />
+            ) : sshKeys.error ? (
+              <Failure
+                error={sshKeys.error}
+                retry={() => void sshKeys.refetch()}
+              />
+            ) : sshKeys.data.keys.length === 0 ? (
+              <Notice>
+                No SSH keys found in {sshUser}&apos;s authorized_keys.
+              </Notice>
+            ) : (
+              <DataTable
+                rows={sshKeys.data.keys}
+                label="SSH keys"
+                columns={[
+                  { key: "key_type", label: "Type" },
+                  {
+                    key: "preview",
+                    label: "Key",
+                    render: (k) => <code>{k.preview}</code>,
+                  },
+                  {
+                    key: "comment",
+                    label: "Comment",
+                    render: (k) => k.comment ?? "—",
+                  },
+                  {
+                    key: "actions",
+                    label: "Actions",
+                    render: (k) => (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        aria-label={`Remove SSH key ${k.preview}`}
+                        onClick={() => {
+                          const targetUser = sshUser;
+                          setSshUser(null);
+                          confirm({
+                            operation: {
+                              operation: "remove_ssh_key",
+                              username: targetUser,
+                              public_key: k.line,
+                            },
+                            title: "Remove SSH public key",
+                            target: targetUser,
+                            consequences: `Remove ${k.key_type} (${k.comment ?? k.preview}) from ${targetUser}'s authorized_keys.`,
+                          });
+                        }}
+                      >
+                        <Trash2 size={15} />
+                      </Button>
+                    ),
+                  },
+                ]}
+              />
+            )}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const targetUser = sshUser;
+                const key = newSshKey.trim();
+                if (!key) return;
+                setSshUser(null);
+                confirm({
+                  operation: {
+                    operation: "add_ssh_key",
+                    username: targetUser,
+                    public_key: key,
+                  },
+                  title: "Add SSH public key",
+                  target: targetUser,
+                  consequences: `Authorize this OpenSSH public key in ${targetUser}'s ~/.ssh/authorized_keys.`,
+                });
+              }}
+            >
+              <label>
+                New OpenSSH public key
+                <textarea
+                  rows={3}
+                  required
+                  spellCheck={false}
+                  placeholder="ssh-ed25519 AAAA... comment"
+                  value={newSshKey}
+                  onChange={(e) => setNewSshKey(e.target.value)}
+                />
+              </label>
+              <Button type="submit">Review key addition</Button>
+            </form>
+          </>
+        )}
+      </Modal>
+      <Modal
+        open={editUser !== null}
+        onOpenChange={(v) => {
+          if (!v) setEditUser(null);
+        }}
+        title={editUser ? `Edit ${editUser.name}` : "Edit Linux account"}
+        description="Update login shell or GECOS description for a regular, non-privileged Linux account."
+      >
+        {editUser && (
+          <form onSubmit={modifyUser}>
+            <label>
+              Login shell
+              <input
+                name="shell"
+                defaultValue={editUser.shell}
+                required
+                maxLength={128}
+                pattern="/[A-Za-z0-9/_.\-]+"
+              />
+              <small>
+                Must be listed in /etc/shells or be /usr/sbin/nologin or
+                /bin/false.
+              </small>
+            </label>
+            <label>
+              Description (GECOS)
+              <input
+                name="comment"
+                defaultValue={editUser.description}
+                maxLength={128}
+              />
+            </label>
+            <Button>Review change</Button>
+          </form>
+        )}
+      </Modal>
+      <Modal
+        open={deleteUser !== null}
+        onOpenChange={(v) => {
+          if (!v) setDeleteUser(null);
+        }}
+        title={deleteUser ? `Delete ${deleteUser}` : "Delete Linux user"}
+        description="Removes a regular non-privileged OS account using userdel."
+      >
+        {deleteUser && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const username = deleteUser;
+              setDeleteUser(null);
+              confirm({
+                operation: {
+                  operation: "delete_user",
+                  username,
+                  remove_home: removeHome,
+                },
+                title: "Delete Linux user",
+                target: username,
+                consequences: removeHome
+                  ? "Delete this Linux user and remove their home directory permanently."
+                  : "Delete this Linux user while leaving files in their home directory.",
+              });
+            }}
+          >
+            <label className="checkbox">
+              <input
+                type="checkbox"
+                checked={removeHome}
+                onChange={(e) => setRemoveHome(e.target.checked)}
+              />
+              Also remove home directory and mail spool (--remove)
+            </label>
+            <Button variant="destructive">Review change</Button>
+          </form>
+        )}
       </Modal>
       <Modal
         open={password !== null}
@@ -349,7 +692,9 @@ export function Groups() {
   });
   const { confirm } = useActions();
   const [create, setCreate] = useState(false),
-    [group, setGroup] = useState<Group | null>(null);
+    [group, setGroup] = useState<Group | null>(null),
+    [renameTarget, setRenameTarget] = useState<Group | null>(null),
+    [newGroupName, setNewGroupName] = useState("");
   if (q.isPending) return <Loading />;
   if (q.error) return <Failure error={q.error} />;
   function submit(e: FormEvent<HTMLFormElement>) {
@@ -415,19 +760,94 @@ export function Groups() {
             label: "Actions",
             render: (g) => (
               <Allowed permission="groups.manage">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={g.gid < 1000 || g.gid >= 65534}
-                  onClick={() => setGroup(g)}
-                >
-                  Membership
-                </Button>
+                <div className="row-actions">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={g.gid < 1000 || g.gid >= 65534}
+                    onClick={() => setGroup(g)}
+                  >
+                    Membership
+                  </Button>
+                  <Button
+                    aria-label={`Rename group ${g.name}`}
+                    title="Rename regular Linux group"
+                    size="sm"
+                    variant="ghost"
+                    disabled={g.gid < 1000 || g.gid >= 65534}
+                    onClick={() => {
+                      setNewGroupName(g.name);
+                      setRenameTarget(g);
+                    }}
+                  >
+                    <Pencil size={15} />
+                  </Button>
+                  <Button
+                    aria-label={`Delete group ${g.name}`}
+                    title="Delete regular Linux group"
+                    size="sm"
+                    variant="ghost"
+                    disabled={g.gid < 1000 || g.gid >= 65534}
+                    onClick={() =>
+                      confirm({
+                        operation: { operation: "delete_group", name: g.name },
+                        title: "Delete Linux group",
+                        target: g.name,
+                        consequences:
+                          "Remove this Linux group via groupdel. Groups used as a user's primary group are rejected.",
+                      })
+                    }
+                  >
+                    <Trash2 size={15} />
+                  </Button>
+                </div>
               </Allowed>
             ),
           },
         ]}
       />
+      <Modal
+        open={renameTarget !== null}
+        onOpenChange={(v) => {
+          if (!v) setRenameTarget(null);
+        }}
+        title={
+          renameTarget ? `Rename group: ${renameTarget.name}` : "Rename group"
+        }
+        description="Renames a regular non-privileged Linux group via groupmod."
+      >
+        {renameTarget && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const oldName = renameTarget.name;
+              const nextName = newGroupName.trim();
+              setRenameTarget(null);
+              confirm({
+                operation: {
+                  operation: "rename_group",
+                  name: oldName,
+                  new_name: nextName,
+                },
+                title: "Rename Linux group",
+                target: `${oldName}->${nextName}`,
+                consequences: `Rename group ${oldName} to ${nextName}. Existing group GID ${renameTarget.gid} stays unchanged.`,
+              });
+            }}
+          >
+            <label>
+              New group name
+              <input
+                value={newGroupName}
+                onChange={(e) => setNewGroupName(e.target.value)}
+                required
+                pattern="[a-z][a-z0-9_\-]{0,31}"
+              />
+            </label>
+            <Button type="submit">Review change</Button>
+          </form>
+        )}
+      </Modal>
       <Modal
         open={create || group !== null}
         onOpenChange={(v) => {
@@ -481,7 +901,13 @@ export function Services() {
   const [unit, setUnit] = useState("");
   const details = useQuery({
     queryKey: ["service", unit],
-    queryFn: () => api<JsonValue>(`/services/${encodeURIComponent(unit)}`),
+    queryFn: () =>
+      api<{
+        name: string;
+        requires: string[];
+        after: string[];
+        unit_file_state: string;
+      }>(`/services/${encodeURIComponent(unit)}`),
     enabled: !!unit,
   });
   if (q.isPending) return <Loading />;
@@ -578,28 +1004,43 @@ export function Services() {
         ) : details.error ? (
           <Failure error={details.error} />
         ) : (
-          <pre>{JSON.stringify(details.data, null, 2)}</pre>
+          <dl className="details-list">
+            <dt>Unit file state</dt>
+            <dd>{details.data.unit_file_state || "Unknown"}</dd>
+            <dt>Requires</dt>
+            <dd>{details.data.requires.join(", ") || "None"}</dd>
+            <dt>After</dt>
+            <dd>{details.data.after.join(", ") || "None"}</dd>
+          </dl>
         )}
-        {unit && canManage && (
+        {unit && (
           <div className="row-actions">
-            {(["reload", "enable", "disable"] as const).map((action) => (
-              <Button
-                key={action}
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  setUnit("");
-                  confirm({
-                    operation: { operation: "service", name: unit, action },
-                    title: `${action} service`,
-                    target: unit,
-                    consequences: `${action} this service. Boot behavior or service configuration may change.`,
-                  });
-                }}
-              >
-                {action}
-              </Button>
-            ))}
+            <Link
+              className="btn btn-outline btn-sm"
+              to={`/logs?unit=${encodeURIComponent(unit)}`}
+              onClick={() => setUnit("")}
+            >
+              View unit logs
+            </Link>
+            {canManage &&
+              (["reload", "enable", "disable"] as const).map((action) => (
+                <Button
+                  key={action}
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setUnit("");
+                    confirm({
+                      operation: { operation: "service", name: unit, action },
+                      title: `${action} service`,
+                      target: unit,
+                      consequences: `${action} this service. Boot behavior or service configuration may change.`,
+                    });
+                  }}
+                >
+                  {action}
+                </Button>
+              ))}
           </div>
         )}
       </Modal>

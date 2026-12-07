@@ -5,14 +5,27 @@ use crate::{
     database,
     error::{ApiError, ApiResult},
 };
-use axum::{Json, extract::State};
+use axum::{
+    Json,
+    body::Bytes,
+    extract::State,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
 use cap_std::fs::{OpenOptions, OpenOptionsExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
+    ffi::OsStr,
     io::{Read, Write},
+    os::fd::AsRawFd,
     path::{Component, Path},
+    process::Stdio,
 };
+use tokio::{io::AsyncReadExt, process::Command};
+const MAX_TEXT_BYTES: usize = 1024 * 1024;
+const MAX_BINARY_BYTES: usize = 4 * 1024 * 1024;
 pub fn validate(path: &str) -> ApiResult<()> {
     if path.len() > 4096
         || path.contains('\0')
@@ -25,6 +38,80 @@ pub fn validate(path: &str) -> ApiResult<()> {
         ));
     }
     Ok(())
+}
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+fn conflict(code: &'static str, message: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::CONFLICT, code, message.into())
+}
+fn split_parent_and_name<'a>(
+    s: &AppState,
+    rel: &'a str,
+) -> ApiResult<(cap_std::fs::Dir, &'a OsStr)> {
+    validate(rel)?;
+    let path = Path::new(rel);
+    let name = path
+        .file_name()
+        .ok_or_else(|| ApiError::bad("A file or directory name is required"))?;
+    let parent = s.files.open_dir(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?;
+    Ok((parent, name))
+}
+fn open_regular_bytes(
+    dir: &cap_std::fs::Dir,
+    name: &OsStr,
+    max_bytes: usize,
+    nofollow: bool,
+) -> ApiResult<Vec<u8>> {
+    // Nonblocking open prevents FIFOs and device nodes from hanging a request.
+    let mut flags = libc::O_NONBLOCK;
+    if nofollow {
+        flags |= libc::O_NOFOLLOW;
+    }
+    let f = dir.open_with(name, OpenOptions::new().read(true).custom_flags(flags))?;
+    if !f.metadata()?.is_file() {
+        return Err(ApiError::bad("Only regular files are supported"));
+    }
+    let mut data = Vec::new();
+    f.take(max_bytes as u64 + 1).read_to_end(&mut data)?;
+    if data.len() > max_bytes {
+        return Err(ApiError::bad(format!(
+            "File exceeds the {} MiB limit",
+            max_bytes / (1024 * 1024)
+        )));
+    }
+    Ok(data)
+}
+fn atomic_write_bytes(parent: &cap_std::fs::Dir, name: &OsStr, data: &[u8]) -> std::io::Result<()> {
+    // Resolve parent once. Create a new inode and rename within that same capability.
+    // Replacing a symlink replaces the link itself; it cannot follow it out of root.
+    let temp = format!(".linuxpilot-{}", uuid::Uuid::new_v4());
+    let mut file = parent.open_with(
+        &temp,
+        OpenOptions::new().write(true).create_new(true).mode(0o600),
+    )?;
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(data)?;
+        file.sync_all()?;
+        parent.rename(&temp, parent, name)?;
+        parent
+            .open_with(
+                ".",
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY),
+            )?
+            .sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = parent.remove_file(&temp);
+    }
+    result
 }
 #[derive(Deserialize)]
 pub struct PathQuery {
@@ -67,23 +154,11 @@ pub async fn read(
     ApiQuery(q): ApiQuery<PathQuery>,
 ) -> ApiResult<Json<Value>> {
     a.require("files.read")?;
-    validate(&q.path)?;
-    // Nonblocking open prevents FIFOs and device nodes from hanging a request.
-    use cap_std::fs::OpenOptionsExt;
-    let f = s.files.open_with(
-        &q.path,
-        OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK),
-    )?;
-    if !f.metadata()?.is_file() {
-        return Err(ApiError::bad("Only regular text files can be read"));
-    }
-    let mut data = Vec::new();
-    f.take(1024 * 1024 + 1).read_to_end(&mut data)?;
-    if data.len() > 1024 * 1024 {
-        return Err(ApiError::bad("Text files are limited to 1 MiB"));
-    }
+    let (parent, name) = split_parent_and_name(&s, &q.path)?;
+    let data = open_regular_bytes(&parent, name, MAX_TEXT_BYTES, false)?;
+    let sha256 = sha256_hex(&data);
     let text = String::from_utf8(data).map_err(|_| ApiError::bad("This file is not UTF-8 text"))?;
-    Ok(Json(json!({"path":q.path,"content":text})))
+    Ok(Json(json!({"path":q.path,"content":text,"sha256":sha256})))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -91,6 +166,10 @@ pub struct WriteFile {
     pub path: String,
     pub content: String,
     pub confirmed: bool,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub create_only: bool,
 }
 pub async fn write(
     State(s): State<AppState>,
@@ -98,46 +177,35 @@ pub async fn write(
     ApiJson(body): ApiJson<WriteFile>,
 ) -> ApiResult<Json<Value>> {
     a.require("files.write")?;
-    validate(&body.path)?;
-    if !body.confirmed || body.content.len() > 1024 * 1024 {
+    if !body.confirmed || body.content.len() > MAX_TEXT_BYTES {
         return Err(ApiError::bad("Confirm the write; maximum size is 1 MiB"));
     }
-    let path = Path::new(&body.path);
-    let name = path
-        .file_name()
-        .ok_or_else(|| ApiError::bad("A file name is required"))?;
-    let parent = s.files.open_dir(
-        path.parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )?;
-    // Resolve parent once. Create a new inode and rename within that same capability.
-    // Replacing a symlink replaces the link itself; it cannot follow it out of root.
-    let temp = format!(".linuxpilot-{}", uuid::Uuid::new_v4());
-    let mut file = parent.open_with(
-        &temp,
-        OpenOptions::new().write(true).create_new(true).mode(0o600),
-    )?;
-    let result = (|| -> std::io::Result<()> {
-        file.write_all(body.content.as_bytes())?;
-        file.sync_all()?;
-        parent.rename(&temp, &parent, name)?;
-        parent
-            .open_with(
-                ".",
-                OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_DIRECTORY),
-            )?
-            .sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = parent.remove_file(&temp);
+    let (parent, name) = split_parent_and_name(&s, &body.path)?;
+    if body.create_only && parent.symlink_metadata(name).is_ok() {
+        return Err(conflict(
+            "file_exists",
+            "A file or directory already exists at this path",
+        ));
     }
-    result?;
+    if let Some(expected) = &body.expected_sha256 {
+        let current = open_regular_bytes(&parent, name, MAX_TEXT_BYTES, false).map_err(|_| {
+            conflict(
+                "edit_conflict",
+                "The target changed or was removed on disk. Reload before saving.",
+            )
+        })?;
+        if sha256_hex(&current) != *expected {
+            return Err(conflict(
+                "edit_conflict",
+                "The file was modified on disk since you opened it. Reload before saving.",
+            ));
+        }
+    }
+    atomic_write_bytes(&parent, name, body.content.as_bytes())?;
     database::audit(&s.db, Some(&a.id), "files.write", &body.path, "success").await?;
-    Ok(Json(json!({"ok":true})))
+    Ok(Json(
+        json!({"ok":true,"sha256":sha256_hex(body.content.as_bytes())}),
+    ))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -155,6 +223,268 @@ pub async fn mkdir(
     database::audit(&s.db, Some(&a.id), "files.mkdir", &body.path, "success").await?;
     Ok(Json(json!({"ok":true})))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveOrCopy {
+    pub from: String,
+    pub to: String,
+    pub confirmed: bool,
+}
+pub async fn rename_entry(
+    State(s): State<AppState>,
+    a: Auth,
+    ApiJson(body): ApiJson<MoveOrCopy>,
+) -> ApiResult<Json<Value>> {
+    a.require("files.write")?;
+    if !body.confirmed || body.from == body.to {
+        return Err(ApiError::bad(
+            "Confirm the rename or move with distinct source and target paths",
+        ));
+    }
+    let (from_parent, from_name) = split_parent_and_name(&s, &body.from)?;
+    let (to_parent, to_name) = split_parent_and_name(&s, &body.to)?;
+    from_parent.symlink_metadata(from_name)?;
+    if to_parent.symlink_metadata(to_name).is_ok() {
+        return Err(conflict(
+            "file_exists",
+            "Destination already exists inside the file root",
+        ));
+    }
+    from_parent.rename(from_name, &to_parent, to_name)?;
+    database::audit(
+        &s.db,
+        Some(&a.id),
+        "files.rename",
+        &format!("{} -> {}", body.from, body.to),
+        "success",
+    )
+    .await?;
+    Ok(Json(json!({"ok":true})))
+}
+pub async fn copy_entry(
+    State(s): State<AppState>,
+    a: Auth,
+    ApiJson(body): ApiJson<MoveOrCopy>,
+) -> ApiResult<Json<Value>> {
+    a.require("files.write")?;
+    if !body.confirmed || body.from == body.to {
+        return Err(ApiError::bad(
+            "Confirm the copy with distinct source and target paths",
+        ));
+    }
+    let (from_parent, from_name) = split_parent_and_name(&s, &body.from)?;
+    let (to_parent, to_name) = split_parent_and_name(&s, &body.to)?;
+    if to_parent.symlink_metadata(to_name).is_ok() {
+        return Err(conflict(
+            "file_exists",
+            "Destination already exists inside the file root",
+        ));
+    }
+    let data = open_regular_bytes(&from_parent, from_name, MAX_BINARY_BYTES, true)?;
+    atomic_write_bytes(&to_parent, to_name, &data)?;
+    database::audit(
+        &s.db,
+        Some(&a.id),
+        "files.copy",
+        &format!("{} -> {}", body.from, body.to),
+        "success",
+    )
+    .await?;
+    Ok(Json(json!({"ok":true})))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteEntry {
+    pub path: String,
+    pub confirmed: bool,
+}
+pub async fn delete_entry(
+    State(s): State<AppState>,
+    a: Auth,
+    ApiJson(body): ApiJson<DeleteEntry>,
+) -> ApiResult<Json<Value>> {
+    a.require("files.write")?;
+    if !body.confirmed {
+        return Err(ApiError::bad("Explicit confirmation is required"));
+    }
+    let (parent, name) = split_parent_and_name(&s, &body.path)?;
+    let meta = parent.symlink_metadata(name)?;
+    if meta.is_dir() {
+        parent.remove_dir(name)?;
+    } else {
+        parent.remove_file(name)?;
+    }
+    database::audit(&s.db, Some(&a.id), "files.delete", &body.path, "success").await?;
+    Ok(Json(json!({"ok":true})))
+}
+pub async fn download(
+    State(s): State<AppState>,
+    a: Auth,
+    ApiQuery(q): ApiQuery<PathQuery>,
+) -> ApiResult<Response> {
+    a.require("files.read")?;
+    let (parent, name) = split_parent_and_name(&s, &q.path)?;
+    let data = open_regular_bytes(&parent, name, MAX_BINARY_BYTES, true)?;
+    let safe_name: String = name
+        .to_string_lossy()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let filename = if safe_name.is_empty() {
+        "download".to_string()
+    } else {
+        safe_name
+    };
+    let mut response = data.into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        "application/octet-stream".parse().unwrap(),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        format!("attachment; filename=\"{filename}\"")
+            .parse()
+            .unwrap(),
+    );
+    Ok(response)
+}
+#[derive(Deserialize)]
+pub struct UploadQuery {
+    pub path: String,
+    #[serde(default)]
+    pub confirmed: bool,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+pub async fn upload(
+    State(s): State<AppState>,
+    a: Auth,
+    ApiQuery(q): ApiQuery<UploadQuery>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    a.require("files.write")?;
+    if !q.confirmed || body.len() > MAX_TEXT_BYTES {
+        return Err(ApiError::bad("Confirm the upload; maximum size is 1 MiB"));
+    }
+    let (parent, name) = split_parent_and_name(&s, &q.path)?;
+    if !q.overwrite && parent.symlink_metadata(name).is_ok() {
+        return Err(conflict(
+            "file_exists",
+            "Destination already exists; confirm overwrite to replace it",
+        ));
+    }
+    atomic_write_bytes(&parent, name, &body)?;
+    database::audit(&s.db, Some(&a.id), "files.upload", &q.path, "success").await?;
+    Ok(Json(
+        json!({"ok":true,"size":body.len(),"sha256":sha256_hex(&body)}),
+    ))
+}
+pub fn parse_getfacl_output(raw: &str) -> Vec<Value> {
+    raw.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let parts: Vec<&str> = line.split(':').collect();
+            if parts.len() != 3 {
+                return None;
+            }
+            let subject_type = match parts[0] {
+                "user" => "user",
+                "group" => "group",
+                "mask" => "mask",
+                "other" => "other",
+                _ => return None,
+            };
+            let subject = if parts[1].is_empty() {
+                Value::Null
+            } else {
+                Value::String(parts[1].to_string())
+            };
+            let perm = parts[2].as_bytes();
+            if perm.len() < 3 {
+                return None;
+            }
+            Some(json!({
+                "subject_type": subject_type,
+                "subject": subject,
+                "read": perm[0] == b'r',
+                "write": perm[1] == b'w',
+                "execute": perm[2] == b'x',
+            }))
+        })
+        .collect()
+}
+pub async fn acl(
+    State(s): State<AppState>,
+    a: Auth,
+    ApiQuery(q): ApiQuery<PathQuery>,
+) -> ApiResult<Json<Value>> {
+    a.require("files.read")?;
+    if !Path::new("/usr/bin/getfacl").is_file() {
+        return Err(ApiError::unsupported(
+            "Required OS tool /usr/bin/getfacl is not installed",
+        ));
+    }
+    let (parent, name) = split_parent_and_name(&s, &q.path)?;
+    let file = parent.open_with(
+        name,
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW),
+    )?;
+    use cap_std::fs::MetadataExt;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(ApiError::bad(
+            "Only regular single-link files support ACL inspection",
+        ));
+    }
+    let raw_fd = file.as_raw_fd();
+    let mut cmd = Command::new("/usr/bin/getfacl");
+    cmd.args(["-c", &format!("/proc/self/fd/{raw_fd}")])
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.as_std_mut().pre_exec(move || {
+            if libc::fcntl(raw_fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    let out = child.stdout.take().unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut bytes = Vec::new();
+        out.take(64 * 1024 + 1).read_to_end(&mut bytes).await?;
+        let status = child.wait().await?;
+        if !status.success() {
+            return Err(ApiError::unsupported("getfacl could not read file ACL"));
+        }
+        Ok(String::from_utf8_lossy(&bytes).to_string())
+    })
+    .await
+    .unwrap_or_else(|_| Err(ApiError::unsupported("ACL query timed out")))?;
+    Ok(Json(json!({
+        "path": q.path,
+        "entries": parse_getfacl_output(&result),
+    })))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,5 +494,19 @@ mod tests {
             assert!(validate(p).is_err());
         }
         assert!(validate("a/b").is_ok());
+    }
+    #[test]
+    fn parses_getfacl_entries() {
+        let sample =
+            "# file: sample.txt\nuser::rw-\nuser:alice:r--\ngroup::r--\nmask::r--\nother::r--\n";
+        let entries = parse_getfacl_output(sample);
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0]["subject_type"], "user");
+        assert_eq!(entries[0]["subject"], Value::Null);
+        assert_eq!(entries[0]["write"], true);
+        assert_eq!(entries[1]["subject_type"], "user");
+        assert_eq!(entries[1]["subject"], "alice");
+        assert_eq!(entries[1]["read"], true);
+        assert_eq!(entries[1]["write"], false);
     }
 }

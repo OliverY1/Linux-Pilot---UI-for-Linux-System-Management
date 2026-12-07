@@ -91,11 +91,30 @@ test("setup, live metrics, files, OS inventory, authorization, and logout", asyn
     "real content from browser test",
   );
   await page.getByRole("button", { name: "Close", exact: true }).click();
+  await page.getByRole("button", { name: "Copy check.txt" }).click();
+  await page
+    .getByRole("checkbox", { name: /I confirm this file operation/ })
+    .check();
+  await page.getByRole("button", { name: "Copy file" }).click();
+  await expect(
+    page.getByRole("button", { name: "check.txt.copy", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Delete check.txt.copy" }).click();
+  await page
+    .getByRole("checkbox", { name: /I confirm deleting this entry/ })
+    .check();
+  await page.getByRole("button", { name: "Delete", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "check.txt.copy", exact: true }),
+  ).toHaveCount(0);
   await page.getByRole("link", { name: "Permissions", exact: true }).click();
   await page
     .getByRole("button", { name: "Edit permissions for check.txt" })
     .click();
   await expect(page.getByRole("dialog")).toContainText("0600");
+  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await page.getByRole("button", { name: "Edit ACL for check.txt" }).click();
+  await expect(page.getByRole("dialog")).toContainText("owner user");
   await page.getByRole("button", { name: "Close", exact: true }).click();
   for (const [label, title] of [
     ["Groups", "Groups"],
@@ -114,7 +133,21 @@ test("setup, live metrics, files, OS inventory, authorization, and logout", asyn
       timeout: 20000,
     });
   }
+  await page.getByRole("link", { name: "Packages", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Packages", exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Preview upgrade transaction" })
+    .click();
+  await expect(page.getByRole("dialog")).toContainText(
+    "APT transaction preview (simulation only)",
+  );
+  await page.getByRole("button", { name: "Close", exact: true }).click();
   await page.getByRole("link", { name: "Settings", exact: true }).click();
+  await expect(
+    page.getByRole("link", { name: "Export sanitized configuration" }),
+  ).toHaveAttribute("href", "/api/v1/settings/export");
   await page
     .getByRole("spinbutton", { name: "Sampling interval (seconds)" })
     .fill("4");
@@ -123,6 +156,21 @@ test("setup, live metrics, files, OS inventory, authorization, and logout", asyn
     page
       .getByRole("status")
       .filter({ hasText: "Monitoring preferences saved." }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Change password" }).click();
+  await page
+    .getByRole("dialog")
+    .getByLabel("Current password", { exact: true })
+    .fill("e2e-unique-passphrase");
+  await page
+    .getByRole("dialog")
+    .getByLabel("New password", { exact: true })
+    .fill("e2e-rotated-passphrase");
+  await page.getByRole("button", { name: "Update password" }).click();
+  await expect(
+    page
+      .getByRole("status")
+      .filter({ hasText: "Password updated and previous sessions revoked." }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Add account" }).click();
   await page
@@ -204,7 +252,7 @@ test("setup, live metrics, files, OS inventory, authorization, and logout", asyn
   await page.getByLabel("Username", { exact: true }).fill("admin");
   await page
     .getByLabel("Password", { exact: true })
-    .fill("e2e-unique-passphrase");
+    .fill("e2e-rotated-passphrase");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "Monitoring", exact: true }),

@@ -34,4 +34,21 @@ describe("API security contract", () => {
       message: "OS grant required",
     } satisfies Partial<ApiError>);
   });
+  it("preserves binary upload content-type while sending CSRF", async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValue(new Response('{"ok":true}', { status: 200 }));
+    vi.stubGlobal("fetch", fetcher);
+    setCsrf("binary-csrf");
+    await api("/files/upload?path=data.bin&confirmed=true", {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: new Uint8Array([1, 2, 3]),
+    });
+    const [, options] = fetcher.mock.calls[0] as [string, RequestInit];
+    const headers = new Headers(options.headers);
+    expect(headers.get("Content-Type")).toBe("application/octet-stream");
+    expect(headers.get("X-CSRF-Token")).toBe("binary-csrf");
+    expect(options.credentials).toBe("same-origin");
+  });
 });

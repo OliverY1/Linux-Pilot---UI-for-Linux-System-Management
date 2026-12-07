@@ -14,13 +14,13 @@ limitations are in IMPLEMENTATION_STATUS.md.
 - [x] Helper IPC, independent root-owned grants, safe target validation and tests.
 - [x] Local root-only grant/revoke CLI with role validation, policy locking and rollback tests.
 - [x] Application accounts, sessions, monitoring preferences and security guidance.
-- [x] Component/API/security/browser tests and native amd64 package build.
+- [x] Component/API/security/browser tests, helper IPC tests, and native amd64 package build.
 - [x] systemd definitions, installation/upgrade scripts, documentation and CI sources.
-- [ ] Disposable privileged mutation and fresh-package integration tests.
+- [ ] Disposable privileged mutation and fresh-package integration tests (opt-in harness added; VM execution pending).
 - [ ] Native ARM64/Raspberry Pi OS verification and supported-distribution matrix.
-- [ ] Complete Linux account/key/group lifecycle and ACL/ownership operations.
-- [ ] Async jobs, live logs/cursor pagination and OpenAPI/type generation.
-- [ ] APT transaction previews, recovery and package administration.
+- [ ] Complete Linux account/key/group lifecycle and ACL/ownership operations (modify/expiry/delete/SSH keys, group rename/delete, and per-file `chown`/`set_acl` added; home-dir move and recursive ACLs pending).
+- [x] Durable operation job ledger, background worker recovery, live journal logs, cursor pagination, and APT simulation preview/classification.
+- [ ] OpenAPI schema generation and privileged APT transaction execution/recovery.
 - [ ] Rollback-based firewall, network and SSH configuration.
 - [ ] Storage administration, complete Docker and typed scheduled jobs.
 - [ ] Restricted OS identity and PTY terminal lifecycle.

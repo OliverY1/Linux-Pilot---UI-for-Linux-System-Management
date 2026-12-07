@@ -37,6 +37,8 @@ pub struct AppState {
     limits: Arc<Mutex<HashMap<String, (Instant, u32)>>>,
     pub privileged_lock: Arc<Mutex<()>>,
     pub websocket_slots: Arc<tokio::sync::Semaphore>,
+    pub log_websocket_slots: Arc<tokio::sync::Semaphore>,
+    pub job_tx: tokio::sync::mpsc::Sender<crate::api::QueuedJob>,
 }
 impl AppState {
     pub async fn initialize(config: Config) -> anyhow::Result<Self> {
@@ -101,7 +103,14 @@ impl AppState {
         let dummy_hash = auth::hash_password(auth::random_token())
             .await
             .map_err(|_| anyhow::anyhow!("password initialization failed"))?;
-        Ok(Self {
+        let _ = sqlx::query(
+            "UPDATE operation_jobs SET status='failed',code='interrupted',message='Server restarted before job completed',finished_at=? WHERE status IN ('queued','running')",
+        )
+        .bind(database::now())
+        .execute(&db)
+        .await;
+        let (job_tx, job_rx) = tokio::sync::mpsc::channel(32);
+        let state = Self {
             db,
             config: Arc::new(config),
             setup_token: setup_token.into(),
@@ -115,7 +124,11 @@ impl AppState {
             limits: Arc::new(Mutex::new(HashMap::new())),
             privileged_lock: Arc::new(Mutex::new(())),
             websocket_slots: Arc::new(tokio::sync::Semaphore::new(32)),
-        })
+            log_websocket_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            job_tx,
+        };
+        tokio::spawn(crate::api::run_job_worker(state.clone(), job_rx));
+        Ok(state)
     }
 }
 pub fn router(s: AppState) -> Router {
@@ -124,12 +137,14 @@ pub fn router(s: AppState) -> Router {
         .route("/auth/setup", post(auth::setup))
         .route("/auth/login", post(auth::login))
         .route("/auth/me", get(auth::me))
+        .route("/auth/password", put(auth::change_password))
         .route("/auth/logout", post(auth::logout))
         .route("/system", get(crate::api::system))
         .route("/metrics", get(crate::api::metrics))
         .route("/metrics/history", get(crate::api::history))
         .route("/processes", get(crate::api::processes))
         .route("/users", get(crate::api::users))
+        .route("/users/{username}/ssh-keys", get(crate::api::user_ssh_keys))
         .route("/groups", get(crate::api::groups))
         .route("/services", get(crate::api::services))
         .route("/services/{name}", get(crate::api::service_detail))
@@ -138,6 +153,9 @@ pub fn router(s: AppState) -> Router {
         .route("/firewall", get(crate::api::firewall))
         .route("/storage", get(crate::api::storage))
         .route("/packages", get(crate::api::packages))
+        .route("/packages/updates", get(crate::api::package_updates))
+        .route("/packages/preview", post(crate::api::package_preview))
+        .route("/packages/{name}", get(crate::api::package_detail))
         .route("/ssh", get(crate::api::ssh))
         .route("/docker", get(crate::api::docker))
         .route("/scheduler", get(crate::api::scheduler))
@@ -148,12 +166,26 @@ pub fn router(s: AppState) -> Router {
             get(crate::modules::filesystem::read).put(crate::modules::filesystem::write),
         )
         .route("/files/directory", post(crate::modules::filesystem::mkdir))
+        .route(
+            "/files/rename",
+            post(crate::modules::filesystem::rename_entry),
+        )
+        .route("/files/copy", post(crate::modules::filesystem::copy_entry))
+        .route(
+            "/files/delete",
+            post(crate::modules::filesystem::delete_entry),
+        )
+        .route("/files/download", get(crate::modules::filesystem::download))
+        .route("/files/upload", post(crate::modules::filesystem::upload))
+        .route("/files/acl", get(crate::modules::filesystem::acl))
         .route("/operations", post(crate::api::operate))
+        .route("/operations/async", post(crate::api::operate_async))
         .route("/capabilities", get(crate::api::capabilities))
         .route(
             "/settings",
             get(crate::api::settings).put(crate::api::update_settings),
         )
+        .route("/settings/export", get(crate::api::export_settings))
         .route(
             "/accounts",
             get(crate::api::accounts).post(crate::api::create_account),
@@ -164,7 +196,10 @@ pub fn router(s: AppState) -> Router {
             get(crate::api::sessions).delete(crate::api::revoke_sessions),
         )
         .route("/audit", get(crate::api::audit_log))
+        .route("/jobs", get(crate::api::jobs))
+        .route("/jobs/{id}", get(crate::api::job_detail))
         .route("/ws/metrics", get(crate::websocket::metrics))
+        .route("/ws/logs", get(crate::websocket::logs))
         .fallback(|| async {
             ApiError(
                 StatusCode::NOT_FOUND,

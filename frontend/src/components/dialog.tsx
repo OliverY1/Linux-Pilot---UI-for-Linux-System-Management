@@ -63,24 +63,34 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
     [toast, setToast] = useState("");
   const client = useQueryClient(),
     { auth } = useSession();
-  async function submit(e: FormEvent) {
-    e.preventDefault();
+  async function submitMode(asyncMode: boolean) {
     if (!pending || text !== pending.target) return;
     setBusy(true);
     setError("");
     try {
-      await mutate("/operations", {
-        operation: pending.operation,
-        confirmed: true,
-      });
+      const response = await mutate<{ job_id?: string }>(
+        asyncMode ? "/operations/async" : "/operations",
+        {
+          operation: pending.operation,
+          confirmed: true,
+        },
+      );
       setPending(null);
-      setToast("Operation completed. Refreshing server data.");
+      setToast(
+        asyncMode
+          ? `Operation queued (job ${response.job_id?.slice(0, 8) ?? "started"}). Check Security for progress.`
+          : "Operation completed. Refreshing server data.",
+      );
       await client.invalidateQueries();
     } catch (e) {
       setError((e as Error).message);
     } finally {
       setBusy(false);
     }
+  }
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    await submitMode(false);
   }
   return (
     <Actions.Provider
@@ -150,6 +160,15 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
                 Cancel
               </Button>
               <Button
+                type="button"
+                variant="outline"
+                disabled={busy || text !== pending.target}
+                onClick={() => void submitMode(true)}
+              >
+                Queue background job
+              </Button>
+              <Button
+                type="submit"
                 variant="destructive"
                 disabled={busy || text !== pending.target}
               >

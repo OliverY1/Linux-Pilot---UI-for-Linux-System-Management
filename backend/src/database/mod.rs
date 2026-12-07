@@ -48,6 +48,7 @@ pub async fn open(path: &Path) -> anyhow::Result<SqlitePool> {
         "processes.manage",
         "users.create",
         "users.modify",
+        "users.delete",
         "groups.manage",
         "permissions.manage",
         "files.write",
@@ -69,7 +70,13 @@ pub async fn open(path: &Path) -> anyhow::Result<SqlitePool> {
                 || role == "operator"
                     && ["services.manage", "processes.manage", "files.write"].contains(&permission)
                 || role == "user_manager"
-                    && ["users.create", "users.modify", "groups.manage"].contains(&permission);
+                    && [
+                        "users.create",
+                        "users.modify",
+                        "users.delete",
+                        "groups.manage",
+                    ]
+                    .contains(&permission);
             if allowed {
                 sqlx::query("INSERT OR IGNORE INTO role_permissions VALUES (?,?)")
                     .bind(role)

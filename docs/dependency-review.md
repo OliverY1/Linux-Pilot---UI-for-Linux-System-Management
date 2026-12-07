@@ -1,9 +1,17 @@
-# Dependency review (2026-11-04)
+# Dependency review (2026-12-07)
 
 `npm audit` reported vulnerable development-test dependencies in the initial
 Vitest 3 tree. Upgrading to Vitest 5.1.0 removed those findings; all component tests
-and the strict production build passed after that upgrade. Full npm audit now
-reports zero known vulnerabilities at the time of this check.
+and the strict production build passed after that upgrade.
+
+In the 2026-12-07 Cargo review, `serde_json` (`1.0.154` -> `1.0.157`) and
+`pin-project-lite` (`0.2.17` -> `0.2.19`) were updated in `Cargo.lock` to resolve
+`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, and the yanked `pin-project-lite` warning.
+`cargo audit --ignore RUSTSEC-2023-0071` still flags:
+
+- `RUSTSEC-2026-0459` in `libsqlite3-sys 0.30.1` (pinned by `sqlx 0.8.6`).
+- `RUSTSEC-2026-0592` in `url 2.5.8` (requiring `>=2.5.9`, not yet resolved by
+  compatible lockfile updates).
 
 RustSec reported unmaintained zvariant/zbus_names crates in the original zbus 5
 tree. The code now uses zbus 6.2.1, its integrated wire types and only required

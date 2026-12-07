@@ -1,11 +1,21 @@
-import { useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Plus, Save, ShieldCheck, UserRound } from "lucide-react";
-import { api, mutate } from "../services/api";
+import {
+  Download,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Plus,
+  Save,
+  ShieldCheck,
+  UserRound,
+} from "lucide-react";
+import { api, mutate, setCsrf } from "../services/api";
 import type {
   Settings as AppSettings,
   Account,
   Audit,
+  OperationJob,
   JsonValue,
   Capabilities,
 } from "../types/api";
@@ -30,14 +40,23 @@ export function Settings() {
   });
   const { auth, refresh } = useSession(),
     { notify } = useActions();
+  const client = useQueryClient();
+  const passwordFormId = useId();
   const [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
-    [revoke, setRevoke] = useState(false);
-  const canManage = useAllowed("settings.manage");
+    [revoke, setRevoke] = useState(false),
+    [pwOpen, setPwOpen] = useState(false),
+    [pwError, setPwError] = useState(""),
+    [showCurrent, setShowCurrent] = useState(false),
+    [showNew, setShowNew] = useState(false);
+  const canManage = useAllowed("settings.manage"),
+    canExport = useAllowed("accounts.manage") && useAllowed("audit.read");
   const sessions = useQuery({
     queryKey: ["sessions"],
     queryFn: () =>
-      api<{ created_at: number; expires_at: number }[]>("/sessions"),
+      api<{ created_at: number; expires_at: number; current: boolean }[]>(
+        "/sessions",
+      ),
   });
   if (q.isPending) return <Loading />;
   if (q.error) return <Failure error={q.error} />;
@@ -70,6 +89,33 @@ export function Settings() {
       refresh();
     } catch (e) {
       setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function updatePassword(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    setBusy(true);
+    setPwError("");
+    const f = new FormData(e.currentTarget);
+    try {
+      const res = await mutate<{ csrf: string }>(
+        "/auth/password",
+        {
+          current_password: String(f.get("current_password") ?? ""),
+          new_password: String(f.get("new_password") ?? ""),
+        },
+        "PUT",
+      );
+      setCsrf(res.csrf);
+      setPwOpen(false);
+      setShowCurrent(false);
+      setShowNew(false);
+      notify("Password updated and previous sessions revoked.");
+      await client.invalidateQueries({ queryKey: ["sessions"] });
+      await client.invalidateQueries({ queryKey: ["me"] });
+    } catch (err) {
+      setPwError((err as Error).message);
     } finally {
       setBusy(false);
     }
@@ -134,6 +180,16 @@ export function Settings() {
             Binding and file roots are changed in the server's TOML
             configuration and require a restart.
           </p>
+          {canExport && (
+            <a
+              className="btn btn-outline btn-sm"
+              href="/api/v1/settings/export"
+              download="linuxpilot-config-export.json"
+            >
+              <Download size={15} />
+              Export sanitized configuration
+            </a>
+          )}
         </section>
       </div>
       <section className="panel settings-panel">
@@ -149,13 +205,32 @@ export function Settings() {
         </p>
         <p>
           {sessions.data
-            ? `${sessions.data.length} active application sessions`
+            ? `${sessions.data.length} active application session${sessions.data.length === 1 ? "" : "s"}${sessions.data.some((s) => s.current) ? " (including this browser)" : ""}`
             : "Session inventory unavailable"}
           . Sessions expire after 12 hours.
         </p>
-        <Button variant="outline" onClick={() => setRevoke(true)}>
-          Revoke all my sessions
-        </Button>
+        <div className="row-actions">
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => {
+              setPwError("");
+              setShowCurrent(false);
+              setShowNew(false);
+              setPwOpen(true);
+            }}
+          >
+            <KeyRound size={15} />
+            Change password
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => setRevoke(true)}
+          >
+            Revoke all my sessions
+          </Button>
+        </div>
       </section>
       <Allowed permission="accounts.manage">
         <Accounts />
@@ -176,6 +251,94 @@ export function Settings() {
           </dl>
         )}
       </section>
+      <Modal
+        open={pwOpen}
+        onOpenChange={(open) => {
+          if (!open && !busy) {
+            setPwOpen(false);
+            setPwError("");
+          }
+        }}
+        title="Change application password"
+        description="Verify your current password to set a new LinuxPilot password. All prior sessions are revoked."
+      >
+        <form onSubmit={updatePassword}>
+          {pwError && <Notice kind="error">{pwError}</Notice>}
+          <div className="field-group">
+            <label htmlFor={`${passwordFormId}-current`}>
+              Current password
+            </label>
+            <div className="password-row">
+              <input
+                id={`${passwordFormId}-current`}
+                name="current_password"
+                type={showCurrent ? "text" : "password"}
+                required
+                maxLength={256}
+                autoComplete="current-password"
+                enterKeyHint="next"
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                aria-pressed={showCurrent}
+                aria-label={
+                  showCurrent
+                    ? "Hide current password"
+                    : "Show current password"
+                }
+                onClick={() => setShowCurrent((v) => !v)}
+              >
+                {showCurrent ? <EyeOff size={15} /> : <Eye size={15} />}
+              </Button>
+            </div>
+          </div>
+          <div className="field-group">
+            <label htmlFor={`${passwordFormId}-new`}>New password</label>
+            <small id={`${passwordFormId}-hint`} className="muted">
+              Use 12 to 256 bytes with a unique passphrase.
+            </small>
+            <div className="password-row">
+              <input
+                id={`${passwordFormId}-new`}
+                name="new_password"
+                type={showNew ? "text" : "password"}
+                required
+                minLength={12}
+                maxLength={256}
+                autoComplete="new-password"
+                enterKeyHint="done"
+                aria-describedby={`${passwordFormId}-hint`}
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                aria-pressed={showNew}
+                aria-label={showNew ? "Hide new password" : "Show new password"}
+                onClick={() => setShowNew((v) => !v)}
+              >
+                {showNew ? <EyeOff size={15} /> : <Eye size={15} />}
+              </Button>
+            </div>
+          </div>
+          <div className="form-actions">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={busy}
+              onClick={() => setPwOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button type="submit" disabled={busy}>
+              <KeyRound size={15} />
+              {busy ? "Updating…" : "Update password"}
+            </Button>
+          </div>
+        </form>
+      </Modal>
       <Modal
         open={revoke}
         onOpenChange={setRevoke}
@@ -378,10 +541,28 @@ export function Security() {
       }>("/security/overview"),
   });
   const showAudit = useAllowed("audit.read");
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const audit = useQuery({
     queryKey: ["audit"],
     queryFn: () => api<Audit[]>("/audit"),
     enabled: showAudit,
+  });
+  const jobs = useQuery({
+    queryKey: ["jobs"],
+    queryFn: () => api<OperationJob[]>("/jobs"),
+    enabled: showAudit,
+    refetchInterval: (query) =>
+      query.state.data?.some(
+        (j) => j.status === "queued" || j.status === "running",
+      )
+        ? 2000
+        : false,
+  });
+  const jobDetail = useQuery({
+    queryKey: ["job-detail", selectedJobId],
+    queryFn: () =>
+      api<OperationJob>(`/jobs/${encodeURIComponent(selectedJobId!)}`),
+    enabled: !!selectedJobId,
   });
   if (q.isPending) return <Loading />;
   if (q.error) return <Failure error={q.error} />;
@@ -421,6 +602,61 @@ export function Security() {
       </section>
       {showAudit && (
         <>
+          <h3>Privileged operation jobs</h3>
+          {jobs.isPending ? (
+            <Loading />
+          ) : jobs.error ? (
+            <Failure error={jobs.error} />
+          ) : (
+            <DataTable
+              rows={jobs.data ?? []}
+              label="operation jobs"
+              columns={[
+                {
+                  key: "created_at",
+                  label: "Created",
+                  value: (j) => j.created_at,
+                  render: (j) => new Date(j.created_at * 1000).toLocaleString(),
+                },
+                { key: "operation", label: "Operation" },
+                {
+                  key: "target",
+                  label: "Target",
+                  render: (j) => (
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={() => setSelectedJobId(j.id)}
+                    >
+                      {j.target}
+                    </button>
+                  ),
+                },
+                {
+                  key: "status",
+                  label: "Status",
+                  render: (j) => (
+                    <Badge
+                      tone={
+                        j.status === "succeeded"
+                          ? "good"
+                          : j.status === "failed"
+                            ? "warn"
+                            : "neutral"
+                      }
+                    >
+                      {j.status}
+                    </Badge>
+                  ),
+                },
+                {
+                  key: "message",
+                  label: "Details",
+                  render: (j) => j.message ?? j.code ?? "—",
+                },
+              ]}
+            />
+          )}
           <h3>Audit events</h3>
           {audit.isPending ? (
             <Loading />
@@ -460,6 +696,29 @@ export function Security() {
               ]}
             />
           )}
+          <Modal
+            open={selectedJobId !== null}
+            onOpenChange={(v) => {
+              if (!v) setSelectedJobId(null);
+            }}
+            title="Operation job details"
+            description="Durable status tracked in SQLite without passwords or secrets."
+          >
+            {jobDetail.isPending ? (
+              <Loading />
+            ) : jobDetail.error ? (
+              <Failure error={jobDetail.error} />
+            ) : (
+              <dl className="details-list">
+                {Object.entries(jobDetail.data).map(([k, v]) => (
+                  <div key={k}>
+                    <dt>{k.replaceAll("_", " ")}</dt>
+                    <dd>{v === null ? "—" : String(v)}</dd>
+                  </div>
+                ))}
+              </dl>
+            )}
+          </Modal>
         </>
       )}
     </>

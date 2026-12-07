@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { useSearchParams } from "react-router-dom";
 import { Download, Search, RefreshCw } from "lucide-react";
-import { api } from "../services/api";
-import type { JsonValue, Logs, Service } from "../types/api";
+import { api, mutate } from "../services/api";
+import type { JsonValue, LogEntry, Logs, Service } from "../types/api";
 import {
   DataTable,
   Notice,
@@ -11,6 +12,7 @@ import {
   Badge,
   bytes,
 } from "../components/common";
+import { Modal } from "../components/dialog";
 import { Button } from "../components/ui/button";
 type RecordValue = Record<string, JsonValue>;
 function object(v: JsonValue | undefined): RecordValue {
@@ -35,7 +37,11 @@ export function Inventory({
     | "scheduler";
 }) {
   const [search, setSearch] = useState(""),
-    [applied, setApplied] = useState("");
+    [applied, setApplied] = useState(""),
+    [pkgName, setPkgName] = useState<string | null>(null),
+    [preview, setPreview] = useState<RecordValue | null>(null),
+    [previewBusy, setPreviewBusy] = useState(false),
+    [previewError, setPreviewError] = useState("");
   const q = useQuery({
     queryKey: [kind, applied],
     queryFn: () =>
@@ -44,6 +50,33 @@ export function Inventory({
       ),
     retry: false,
   });
+  const updates = useQuery({
+    queryKey: ["package-updates"],
+    queryFn: () => api<RecordValue>("/packages/updates"),
+    enabled: kind === "packages",
+    retry: false,
+  });
+  const pkgDetail = useQuery({
+    queryKey: ["package-detail", pkgName],
+    queryFn: () =>
+      api<RecordValue>(`/packages/${encodeURIComponent(pkgName!)}`),
+    enabled: kind === "packages" && !!pkgName,
+    retry: false,
+  });
+  async function runPreview(action: "upgrade" | "install", packages: string[]) {
+    setPreviewBusy(true);
+    setPreviewError("");
+    setPreview(null);
+    try {
+      setPreview(
+        await mutate<RecordValue>("/packages/preview", { action, packages }),
+      );
+    } catch (e) {
+      setPreviewError((e as Error).message);
+    } finally {
+      setPreviewBusy(false);
+    }
+  }
   if (q.isPending) return <Loading />;
   if (q.error)
     return <Failure error={q.error} retry={() => void q.refetch()} />;
@@ -153,6 +186,60 @@ export function Inventory({
       )}
       {kind === "packages" && (
         <>
+          <section className="panel settings-panel">
+            <div className="section-toolbar">
+              <h3>Pending APT simulation updates</h3>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={previewBusy}
+                onClick={() => void runPreview("upgrade", [])}
+              >
+                {previewBusy ? "Simulating…" : "Preview upgrade transaction"}
+              </Button>
+            </div>
+            {previewError && <Notice kind="error">{previewError}</Notice>}
+            {updates.isPending ? (
+              <p className="muted">Checking cached APT lists…</p>
+            ) : updates.error ? (
+              <p className="muted">{updates.error.message}</p>
+            ) : (
+              <>
+                <p>
+                  <strong>{display(updates.data.total)}</strong> upgradable{" "}
+                  {Number(updates.data.total) === 1 ? "package" : "packages"} (
+                  <strong>{display(updates.data.security_count)}</strong>{" "}
+                  security) from {display(updates.data.source)}.
+                </p>
+                {array(updates.data.updates).length > 0 && (
+                  <DataTable
+                    rows={array(updates.data.updates)}
+                    label="pending updates"
+                    columns={[
+                      {
+                        key: "name",
+                        label: "Package",
+                        render: (r) => <strong>{display(r.name)}</strong>,
+                      },
+                      { key: "current", label: "Current" },
+                      { key: "candidate", label: "Candidate" },
+                      {
+                        key: "security",
+                        label: "Class",
+                        render: (r) => (
+                          <Badge tone={r.security ? "warn" : "neutral"}>
+                            {r.security ? "Security" : "Standard"}
+                          </Badge>
+                        ),
+                      },
+                      { key: "origin", label: "Origin" },
+                    ]}
+                  />
+                )}
+              </>
+            )}
+          </section>
           <form
             className="package-search"
             onSubmit={(e) => {
@@ -183,7 +270,15 @@ export function Inventory({
               {
                 key: "name",
                 label: "Package",
-                render: (r) => <strong>{display(r.name)}</strong>,
+                render: (r) => (
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => setPkgName(display(r.name))}
+                  >
+                    <strong>{display(r.name)}</strong>
+                  </button>
+                ),
               },
               { key: "version", label: "Installed version" },
               {
@@ -193,6 +288,73 @@ export function Inventory({
               },
             ]}
           />
+          <Modal
+            open={pkgName !== null}
+            onOpenChange={(v) => {
+              if (!v) setPkgName(null);
+            }}
+            title={pkgName ?? "Package"}
+            description="Metadata from dpkg-query -s."
+          >
+            {pkgDetail.isPending ? (
+              <Loading />
+            ) : pkgDetail.error ? (
+              <Failure error={pkgDetail.error} />
+            ) : (
+              <>
+                <dl className="details-list">
+                  {Object.entries(pkgDetail.data).map(([k, v]) => (
+                    <div key={k}>
+                      <dt>{k.replaceAll("_", " ")}</dt>
+                      <dd>{display(v)}</dd>
+                    </div>
+                  ))}
+                </dl>
+                {pkgName && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={previewBusy}
+                    onClick={() => {
+                      const targetPkg = pkgName;
+                      setPkgName(null);
+                      void runPreview("install", [targetPkg]);
+                    }}
+                  >
+                    Simulate APT install/upgrade preview
+                  </Button>
+                )}
+              </>
+            )}
+          </Modal>
+          <Modal
+            open={preview !== null}
+            onOpenChange={(v) => {
+              if (!v) setPreview(null);
+            }}
+            title="APT transaction preview (simulation only)"
+            description="Read-only dry run via apt-get -s. No packages were modified."
+          >
+            {preview && (
+              <>
+                <Notice>{display(object(preview.mutation).reason)}</Notice>
+                <dl className="details-list">
+                  <dt>Action</dt>
+                  <dd>{display(preview.action)}</dd>
+                  <dt>Summary</dt>
+                  <dd>{display(preview.summary) || "No changes calculated"}</dd>
+                  <dt>Packages to install or upgrade</dt>
+                  <dd>{array(preview.install_or_upgrade).length}</dd>
+                  <dt>Packages to remove</dt>
+                  <dd>{array(preview.remove).length}</dd>
+                </dl>
+                <details className="panel raw-details">
+                  <summary>Simulation output</summary>
+                  <pre>{display(preview.output)}</pre>
+                </details>
+              </>
+            )}
+          </Modal>
         </>
       )}
       {kind === "firewall" && (
@@ -245,12 +407,20 @@ export function Inventory({
   );
 }
 export function LogViewer() {
-  const [unit, setUnit] = useState(""),
+  const [searchParams] = useSearchParams();
+  const [unit, setUnit] = useState(() => searchParams.get("unit") ?? ""),
     [priority, setPriority] = useState(""),
     [since, setSince] = useState(""),
     [boot, setBoot] = useState(false),
     [search, setSearch] = useState(""),
-    [follow, setFollow] = useState(false);
+    [follow, setFollow] = useState(false),
+    [wsLive, setWsLive] = useState(false),
+    [liveEntries, setLiveEntries] = useState<LogEntry[]>([]),
+    [olderEntries, setOlderEntries] = useState<LogEntry[]>([]),
+    [nextCursor, setNextCursor] = useState<string | null>(null),
+    [hasMore, setHasMore] = useState(false),
+    [loadingMore, setLoadingMore] = useState(false),
+    [moreError, setMoreError] = useState("");
   const params = new URLSearchParams();
   if (unit) params.set("unit", unit);
   if (priority) params.set("priority", priority);
@@ -259,15 +429,117 @@ export function LogViewer() {
   const q = useQuery({
     queryKey: ["logs", unit, priority, since, boot],
     queryFn: () => api<Logs>(`/logs?${params}`),
-    refetchInterval: follow ? 5000 : false,
+    refetchInterval: follow && !wsLive ? 5000 : false,
     retry: false,
   });
+  useEffect(() => {
+    setOlderEntries([]);
+    setLiveEntries([]);
+    setMoreError("");
+    setNextCursor(q.data?.next_cursor ?? null);
+    setHasMore(!!q.data?.has_more);
+  }, [q.data]);
+  useEffect(() => {
+    setOlderEntries([]);
+    setLiveEntries([]);
+    setNextCursor(null);
+    setHasMore(false);
+    setMoreError("");
+  }, [unit, priority, since, boot]);
+  useEffect(() => {
+    if (!follow) {
+      setWsLive(false);
+      return;
+    }
+    let stopped = false,
+      socket: WebSocket | undefined,
+      timer: ReturnType<typeof setTimeout>;
+    const wsParams = new URLSearchParams();
+    if (unit) wsParams.set("unit", unit);
+    if (priority) wsParams.set("priority", priority);
+    if (boot) wsParams.set("boot", "true");
+    function connect() {
+      if (stopped) return;
+      const query = wsParams.toString();
+      socket = new WebSocket(
+        `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/api/v1/ws/logs${query ? `?${query}` : ""}`,
+      );
+      socket.onopen = () => setWsLive(true);
+      socket.onmessage = (e) => {
+        try {
+          const entry = JSON.parse(e.data as string) as LogEntry;
+          setLiveEntries((prev) => {
+            if (
+              entry.cursor &&
+              prev.some((existing) => existing.cursor === entry.cursor)
+            ) {
+              return prev;
+            }
+            return [entry, ...prev].slice(0, 200);
+          });
+        } catch {
+          /* Ignore malformed log frames. */
+        }
+      };
+      socket.onclose = () => {
+        setWsLive(false);
+        if (!stopped) timer = setTimeout(connect, 5000);
+      };
+      socket.onerror = () => socket?.close();
+    }
+    connect();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      socket?.close();
+      setWsLive(false);
+    };
+  }, [follow, unit, priority, boot]);
   const services = useQuery({
     queryKey: ["services"],
     queryFn: () => api<Service[]>("/services"),
     retry: false,
   });
-  const rows = (q.data?.entries ?? []).filter((r) =>
+  async function loadOlder() {
+    if (!nextCursor || loadingMore) return;
+    setLoadingMore(true);
+    setMoreError("");
+    try {
+      const pageParams = new URLSearchParams(params);
+      pageParams.set("cursor", nextCursor);
+      const page = await api<Logs>(`/logs?${pageParams}`);
+      setOlderEntries((prev) => {
+        const seen = new Set(prev.map((e) => e.cursor).filter(Boolean));
+        const extra = page.entries.filter(
+          (e) => !e.cursor || !seen.has(e.cursor),
+        );
+        return [...prev, ...extra];
+      });
+      setNextCursor(page.next_cursor ?? null);
+      setHasMore(!!page.has_more);
+    } catch (e) {
+      setMoreError((e as Error).message);
+    } finally {
+      setLoadingMore(false);
+    }
+  }
+  const combined = (() => {
+    const seen = new Set<string>();
+    const all: LogEntry[] = [];
+    for (const entry of [
+      ...liveEntries,
+      ...(q.data?.entries ?? []),
+      ...olderEntries,
+    ]) {
+      if (entry.cursor) {
+        if (seen.has(entry.cursor)) continue;
+        seen.add(entry.cursor);
+      }
+      all.push(entry);
+    }
+    return all;
+  })();
+  const rows = combined.filter((r) =>
     display(r.message).toLowerCase().includes(search.toLowerCase()),
   );
   function download() {
@@ -328,7 +600,7 @@ export function LogViewer() {
             checked={follow}
             onChange={(e) => setFollow(e.target.checked)}
           />
-          Refresh every 5s
+          {follow && wsLive ? "Live stream (WebSocket)" : "Live stream"}
         </label>
         <Button variant="outline" disabled={!rows.length} onClick={download}>
           <Download size={15} />
@@ -351,9 +623,11 @@ export function LogViewer() {
       ) : (
         <>
           <Notice>
-            {q.data.scope}. Latest {q.data.limit} entries; exports include only
-            loaded, filtered entries.
+            {q.data.scope}. Showing {rows.length} loaded{" "}
+            {rows.length === 1 ? "entry" : "entries"} (page limit {q.data.limit}
+            ); exports include only loaded, filtered entries.
           </Notice>
+          {moreError && <Notice kind="error">{moreError}</Notice>}
           <DataTable
             rows={rows}
             label="log entries"
@@ -383,6 +657,21 @@ export function LogViewer() {
               },
             ]}
           />
+          {hasMore && nextCursor && (
+            <div className="section-toolbar">
+              <span className="muted">
+                More journal entries are available before the oldest loaded
+                entry.
+              </span>
+              <Button
+                variant="outline"
+                disabled={loadingMore}
+                onClick={() => void loadOlder()}
+              >
+                {loadingMore ? "Loading older…" : "Load older entries"}
+              </Button>
+            </div>
+          )}
         </>
       )}
     </>

@@ -45,6 +45,8 @@ export interface Process {
   parent: number | null;
   name: string;
   user: string | null;
+  uid?: number | null;
+  username?: string | null;
   cpu: number;
   memory: number;
   executable: string | null;
@@ -112,15 +114,32 @@ export interface Audit {
   target: string | null;
   outcome: string;
 }
+export interface OperationJob {
+  id: string;
+  actor: string;
+  permission: string;
+  operation: string;
+  target: string;
+  status: string;
+  code: string | null;
+  message: string | null;
+  created_at: number;
+  finished_at: number | null;
+}
+export interface LogEntry {
+  timestamp: string;
+  unit: string | null;
+  priority: string;
+  message: string;
+  cursor?: string | null;
+}
 export interface Logs {
-  entries: {
-    timestamp: string;
-    unit: string | null;
-    priority: string;
-    message: string;
-  }[];
+  entries: LogEntry[];
   limit: number;
   scope: string;
+  has_more?: boolean;
+  next_cursor?: string | null;
+  newest_cursor?: string | null;
 }
 export interface Capabilities {
   permissions: string[];
@@ -130,11 +149,38 @@ export interface Capabilities {
 }
 export type JsonValue =
   string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+export type AclSubjectType = "user" | "group" | "mask" | "other";
+export interface AclEntry {
+  subject_type: AclSubjectType;
+  subject?: string | null;
+  read: boolean;
+  write: boolean;
+  execute: boolean;
+}
+export interface SshKeyEntry {
+  key_type: string;
+  preview: string;
+  comment: string | null;
+  line: string;
+}
 export type Operation =
   | { operation: "create_user"; username: string }
   | { operation: "lock_user"; username: string; locked: boolean }
+  | {
+      operation: "modify_user";
+      username: string;
+      shell?: string;
+      comment?: string;
+    }
+  | { operation: "set_user_expiry"; username: string; expire_date?: string }
+  | { operation: "delete_user"; username: string; remove_home: boolean }
   | { operation: "set_password"; username: string; password: string }
+  | { operation: "list_ssh_keys"; username: string }
+  | { operation: "add_ssh_key"; username: string; public_key: string }
+  | { operation: "remove_ssh_key"; username: string; public_key: string }
   | { operation: "create_group"; name: string }
+  | { operation: "rename_group"; name: string; new_name: string }
+  | { operation: "delete_group"; name: string }
   | { operation: "group_member"; group: string; username: string; add: boolean }
   | {
       operation: "service";
@@ -147,4 +193,6 @@ export type Operation =
       start_time: number;
       signal: "terminate" | "kill" | "hangup";
     }
-  | { operation: "chmod"; path: string; mode: number };
+  | { operation: "chmod"; path: string; mode: number }
+  | { operation: "chown"; path: string; uid: number; gid: number }
+  | { operation: "set_acl"; path: string; entries: AclEntry[] };

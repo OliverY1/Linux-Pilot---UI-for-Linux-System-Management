@@ -207,16 +207,23 @@ async fn protects_every_inventory_route() {
         "/firewall",
         "/storage",
         "/packages",
+        "/packages/updates",
+        "/packages/bash",
         "/ssh",
         "/docker",
         "/scheduler",
         "/security/overview",
         "/files",
+        "/files/acl?path=missing",
+        "/users/alice/ssh-keys",
         "/settings",
+        "/settings/export",
         "/accounts",
         "/audit",
+        "/jobs",
         "/sessions",
         "/capabilities",
+        "/ws/logs",
     ] {
         assert_eq!(
             f.call("GET", path, None, Value::Null).await.0,
@@ -494,6 +501,12 @@ async fn malformed_requests_are_structured_and_helper_does_not_trust_user_socket
         "invalid_input"
     );
     assert_eq!(
+        f.call("GET", "/logs?cursor=--help", Some(&admin), Value::Null)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
         f.call(
             "POST",
             "/operations",
@@ -520,5 +533,459 @@ async fn malformed_requests_are_structured_and_helper_does_not_trust_user_socket
             StatusCode::FORBIDDEN
         );
         assert!(receiver.await.unwrap().is_empty());
+    }
+}
+#[tokio::test]
+async fn password_change_verifies_current_password_and_rotates_sessions() {
+    let f = Fixture::new().await;
+    let setup_req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/setup")
+        .header("origin", "http://127.0.0.1:8080")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "username": "admin",
+                "password": "initial-long-password",
+                "setup_token": f.state.setup_token.as_ref(),
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp = f.app.clone().oneshot(setup_req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let old_cookie = resp.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let old_body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let old_session = (
+        old_cookie,
+        old_body["csrf"].as_str().unwrap().to_string(),
+        String::new(),
+    );
+    let (status, sessions) = f
+        .call("GET", "/sessions", Some(&old_session), Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sessions[0]["current"], true);
+
+    let (bad_status, bad_body) = f
+        .call(
+            "PUT",
+            "/auth/password",
+            Some(&old_session),
+            json!({"current_password": "wrong-password", "new_password": "updated-long-password"}),
+        )
+        .await;
+    assert_eq!(bad_status, StatusCode::FORBIDDEN);
+    assert_eq!(bad_body["error"]["code"], "invalid_credentials");
+
+    let pw_req = Request::builder()
+        .method("PUT")
+        .uri("/api/v1/auth/password")
+        .header("origin", "http://127.0.0.1:8080")
+        .header("content-type", "application/json")
+        .header("cookie", &old_session.0)
+        .header("x-csrf-token", &old_session.1)
+        .body(Body::from(
+            json!({"current_password": "initial-long-password", "new_password": "updated-long-password"})
+                .to_string(),
+        ))
+        .unwrap();
+    let pw_resp = f.app.clone().oneshot(pw_req).await.unwrap();
+    assert_eq!(pw_resp.status(), StatusCode::OK);
+    let new_cookie = pw_resp.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let new_body: Value =
+        serde_json::from_slice(&pw_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let new_session = (
+        new_cookie,
+        new_body["csrf"].as_str().unwrap().to_string(),
+        String::new(),
+    );
+
+    assert_eq!(
+        f.call("GET", "/auth/me", Some(&old_session), Value::Null)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        f.call("GET", "/auth/me", Some(&new_session), Value::Null)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        f.call(
+            "POST",
+            "/auth/login",
+            None,
+            json!({"username": "admin", "password": "initial-long-password"})
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        f.call(
+            "POST",
+            "/auth/login",
+            None,
+            json!({"username": "admin", "password": "updated-long-password"})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (_, audit) = f
+        .call("GET", "/audit", Some(&new_session), Value::Null)
+        .await;
+    assert!(!audit.to_string().contains("updated-long-password"));
+    assert!(!audit.to_string().contains("initial-long-password"));
+}
+#[tokio::test]
+async fn confined_file_lifecycle_and_conflict_detection() {
+    let f = Fixture::new().await;
+    let admin = f.session("administrator").await;
+    let upload_req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/files/upload?path=notes.txt&confirmed=true")
+        .header("origin", "http://127.0.0.1:8080")
+        .header("content-type", "application/octet-stream")
+        .header("cookie", &admin.0)
+        .header("x-csrf-token", &admin.1)
+        .body(Body::from("v1"))
+        .unwrap();
+    let upload_resp = f.app.clone().oneshot(upload_req).await.unwrap();
+    assert_eq!(upload_resp.status(), StatusCode::OK);
+
+    let (read_status, read_body) = f
+        .call(
+            "GET",
+            "/files/content?path=notes.txt",
+            Some(&admin),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(read_status, StatusCode::OK);
+    let sha1 = read_body["sha256"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        f.call(
+            "PUT",
+            "/files/content",
+            Some(&admin),
+            json!({"path":"notes.txt","content":"v2","confirmed":true,"expected_sha256":sha1})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    // Reusing the stale digest simulates concurrent overwrite and must conflict.
+    let (conflict_status, conflict_body) = f
+        .call(
+            "PUT",
+            "/files/content",
+            Some(&admin),
+            json!({"path":"notes.txt","content":"v3","confirmed":true,"expected_sha256":sha1}),
+        )
+        .await;
+    assert_eq!(conflict_status, StatusCode::CONFLICT);
+    assert_eq!(conflict_body["error"]["code"], "edit_conflict");
+
+    assert_eq!(
+        f.call(
+            "POST",
+            "/files/copy",
+            Some(&admin),
+            json!({"from":"notes.txt","to":"copy.txt","confirmed":true})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        f.call(
+            "POST",
+            "/files/rename",
+            Some(&admin),
+            json!({"from":"copy.txt","to":"moved.txt","confirmed":true})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let dl_req = Request::builder()
+        .method("GET")
+        .uri("/api/v1/files/download?path=moved.txt")
+        .header("cookie", &admin.0)
+        .body(Body::empty())
+        .unwrap();
+    let dl_resp = f.app.clone().oneshot(dl_req).await.unwrap();
+    assert_eq!(dl_resp.status(), StatusCode::OK);
+    assert_eq!(
+        dl_resp.headers()["content-disposition"],
+        "attachment; filename=\"moved.txt\""
+    );
+    let dl_bytes = dl_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&dl_bytes[..], b"v2");
+
+    assert_eq!(
+        f.call(
+            "POST",
+            "/files/delete",
+            Some(&admin),
+            json!({"path":"moved.txt","confirmed":true})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_ne!(
+        f.call(
+            "POST",
+            "/files/delete",
+            Some(&admin),
+            json!({"path":"../outside","confirmed":true})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+}
+#[tokio::test]
+async fn operation_jobs_track_attempts_without_leaking_secrets() {
+    let f = Fixture::new().await;
+    let admin = f.session("administrator").await;
+    let viewer = f.session("viewer").await;
+    assert_eq!(
+        f.call("GET", "/jobs", Some(&viewer), Value::Null).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let op = json!({
+        "operation": {"operation": "set_password", "username": "alice", "password": "very-secret-job-password"},
+        "confirmed": true
+    });
+    assert_eq!(
+        f.call("POST", "/operations", Some(&admin), op).await.0,
+        StatusCode::NOT_IMPLEMENTED
+    );
+    let (status, jobs) = f.call("GET", "/jobs", Some(&admin), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let arr = jobs.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["operation"], "set_password");
+    assert_eq!(arr[0]["target"], "alice");
+    assert_eq!(arr[0]["status"], "failed");
+    assert_eq!(arr[0]["code"], "unsupported");
+    assert!(!jobs.to_string().contains("very-secret-job-password"));
+}
+#[tokio::test]
+async fn async_operation_jobs_queue_and_recover_from_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().join("data"),
+        file_root: dir.path().join("files"),
+        helper_socket: dir.path().join("missing-helper.sock"),
+        ..Config::default()
+    };
+    let state = AppState::initialize(cfg.clone()).await.unwrap();
+    let app = router(state.clone());
+    let f = Fixture {
+        _dir: dir,
+        state,
+        app,
+    };
+    let admin = f.session("administrator").await;
+    let viewer = f.session("viewer").await;
+
+    let op = json!({
+        "operation": {"operation": "set_password", "username": "alice", "password": "async-secret-password"},
+        "confirmed": true
+    });
+    let (status, queued) = f.call("POST", "/operations/async", Some(&admin), op).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let job_id = queued["job_id"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        f.call(
+            "GET",
+            &format!("/jobs/{job_id}"),
+            Some(&viewer),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    let mut final_job = Value::Null;
+    for _ in 0..25 {
+        let (st, job) = f
+            .call("GET", &format!("/jobs/{job_id}"), Some(&admin), Value::Null)
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        if job["status"] == "failed" {
+            final_job = job;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(final_job["status"], "failed");
+    assert_eq!(final_job["code"], "unsupported");
+    assert!(!final_job.to_string().contains("async-secret-password"));
+
+    sqlx::query(
+        "INSERT INTO operation_jobs(id,actor,permission,operation,target,status,created_at) VALUES('stale-job',?,'users.modify','lock_user','alice','running',1)",
+    )
+    .bind(&admin.2)
+    .execute(&f.state.db)
+    .await
+    .unwrap();
+    drop(f.app);
+    let recovered_state = AppState::initialize(cfg).await.unwrap();
+    let recovered_app = router(recovered_state);
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/v1/jobs/stale-job")
+        .header("cookie", &admin.0)
+        .body(Body::empty())
+        .unwrap();
+    let resp = recovered_app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let job: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(job["status"], "failed");
+    assert_eq!(job["code"], "interrupted");
+}
+#[tokio::test]
+async fn files_acl_inspection_and_sanitized_config_export() {
+    let f = Fixture::new().await;
+    let admin = f.session("administrator").await;
+    let viewer = f.session("viewer").await;
+
+    assert_eq!(
+        f.call(
+            "PUT",
+            "/files/content",
+            Some(&admin),
+            json!({"path":"acl-check.txt","content":"hello","confirmed":true})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        f.call(
+            "GET",
+            "/files/acl?path=../escape",
+            Some(&admin),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    if std::path::Path::new("/usr/bin/getfacl").is_file() {
+        let (st, acl_body) = f
+            .call(
+                "GET",
+                "/files/acl?path=acl-check.txt",
+                Some(&admin),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            acl_body["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["subject_type"] == "other")
+        );
+    }
+
+    assert_eq!(
+        f.call("GET", "/settings/export", Some(&viewer), Value::Null)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/v1/settings/export")
+        .header("cookie", &admin.0)
+        .body(Body::empty())
+        .unwrap();
+    let resp = f.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()["content-disposition"],
+        "attachment; filename=\"linuxpilot-config-export.json\""
+    );
+    let body_text = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!body_text.contains("not-a-password-hash"));
+    assert!(!body_text.contains(f.state.setup_token.as_ref()));
+    let exported: Value = serde_json::from_str(&body_text).unwrap();
+    assert!(exported["accounts"].is_array());
+    assert!(exported["role_permissions"].is_array());
+}
+#[tokio::test]
+async fn package_detail_and_preview_validation() {
+    let f = Fixture::new().await;
+    let admin = f.session("administrator").await;
+    assert_eq!(
+        f.call("GET", "/packages/-bad", Some(&admin), Value::Null)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        f.call(
+            "POST",
+            "/packages/preview",
+            Some(&admin),
+            json!({"action":"rm","packages":[]})
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        f.call(
+            "POST",
+            "/packages/preview",
+            Some(&admin),
+            json!({"action":"install","packages":["-bad"]})
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    if std::path::Path::new("/usr/bin/dpkg-query").is_file() {
+        let (st, pkg) = f
+            .call("GET", "/packages/dpkg", Some(&admin), Value::Null)
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(pkg["package"], "dpkg");
     }
 }

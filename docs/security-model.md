@@ -12,9 +12,10 @@ dummy password verification. There are no default credentials.
 Initial setup additionally requires a private, random local token. A database
 conditional insertion permits only the first account to bootstrap. The token
 file is removed after success. Sessions are fixed at 12 hours, can be revoked,
-and are rejected when their account is disabled. Account role changes revoke
-that account's sessions. The UI cannot self-change roles; the last active
-administrator is protected. Current roles are predefined rather than editable.
+and are rejected when their account is disabled. Account role changes and password
+changes revoke prior sessions; password updates require verifying the current
+password. The UI cannot self-change roles; the last active administrator is protected.
+Current roles are predefined rather than editable.
 
 The API process is unprivileged and has an empty systemd capability bounding set.
 The helper is a distinct privileged process. The API checks that the socket peer
@@ -54,23 +55,28 @@ changes credentials after validation. pidfd availability is required.
 
 All browser paths are relative to one configured directory capability. Absolute
 paths, parent traversal, escaped symlinks and special-file text reads are rejected.
-Regular text reads and writes are capped at 1 MiB. Writes create a private new
-inode in a resolved parent, sync it, rename within the same directory handle,
-and sync the directory. Replacing a symlink replaces the link, not its target.
-Writes do not retain old ownership/mode and have no revision history or conflict
-detection. Managed roots must never include application state or executables.
+Regular text reads and uploads are capped at 1 MiB (downloads and copies up to 4 MiB).
+Writes create a private new inode in a resolved parent, sync it, rename within the
+same directory handle, and sync the directory. Replacing a symlink replaces the link,
+not its target. Text saves support SHA-256 optimistic concurrency (`expected_sha256`
+and `create_only`), and moves/copies refuse to overwrite existing destinations.
+Deletes remove only files, symlinks, or empty directories. Managed roots must never
+include application state or executables.
 
-Privileged chmod is confined to a separately configured helper capability root,
-requires a real leaf directory and root-owned non-writable ancestors, uses an
-opened file descriptor and rejects symlinks, non-regular files, multiple
-hard links, special mode bits and world-writable modes. Recursive changes,
-ownership, POSIX ACL and sudo mutation remain disabled.
+Privileged `chmod`, `chown`, and `set_acl` are confined to a separately configured
+helper capability root, require a real leaf directory and root-owned non-writable
+ancestors, use an opened file descriptor (`O_NOFOLLOW`) and reject symlinks,
+non-regular files, multiple hard links, special mode bits, world-writable modes/ACLs,
+and root/system/privileged subjects. `setfacl` and `getfacl` execute against the
+pinned `/proc/self/fd/<fd>` descriptor. Recursive changes and sudo mutation remain
+disabled. Regular-user SSH `authorized_keys` operations reject symlinks, option
+prefixes (`command=`, `from=`, etc.), and non-standard home paths.
 
 ## Real-time and resource bounds
 
 Metrics have one shared collector, not one per browser. WebSocket handshakes
-require authentication and exact Origin, with 32 live connections maximum.
-Sessions/permissions are rechecked every five seconds. Frames, queues and sends
+require authentication and exact Origin, with 32 live metric streams and 16 live
+journal log streams maximum. Sessions/permissions are rechecked every five seconds. Frames, queues and sends
 are bounded. Backpressure may discard older metrics; current polling remains
 available. Login/setup are limited to 8 requests/minute/direct peer, other API
 requests to 600. The key map is bounded; proxy client-IP headers are not trusted.

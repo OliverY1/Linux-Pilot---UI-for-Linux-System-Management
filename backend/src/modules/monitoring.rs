@@ -1,5 +1,6 @@
 use crate::{app::AppState, database::now};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use sysinfo::{Components, Disks, Networks, System};
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Metrics {
@@ -50,11 +51,27 @@ pub struct Process {
     pub parent: Option<u32>,
     pub name: String,
     pub user: Option<String>,
+    pub uid: Option<u32>,
+    pub username: Option<String>,
     pub cpu: f32,
     pub memory: u64,
     pub executable: Option<String>,
     pub start_time: u64,
     pub status: String,
+}
+fn passwd_uid_map() -> HashMap<u32, String> {
+    let mut map = HashMap::new();
+    if let Ok(text) = std::fs::read_to_string("/etc/passwd") {
+        for line in text.lines() {
+            let f: Vec<_> = line.split(':').collect();
+            if f.len() == 7
+                && let Ok(uid) = f[2].parse::<u32>()
+            {
+                map.entry(uid).or_insert_with(|| f[0].to_string());
+            }
+        }
+    }
+    map
 }
 struct Collector {
     system: System,
@@ -134,20 +151,26 @@ impl Collector {
                 })
                 .collect(),
         };
+        let uid_names = passwd_uid_map();
         let p = self
             .system
             .processes()
             .iter()
-            .map(|(pid, p)| Process {
-                pid: pid.as_u32(),
-                parent: p.parent().map(|v| v.as_u32()),
-                name: p.name().to_string_lossy().into(),
-                user: p.user_id().map(|v| v.to_string()),
-                cpu: p.cpu_usage(),
-                memory: p.memory(),
-                executable: p.exe().map(|p| p.display().to_string()),
-                start_time: p.start_time(),
-                status: format!("{:?}", p.status()),
+            .map(|(pid, p)| {
+                let uid = p.user_id().map(|v| **v);
+                Process {
+                    pid: pid.as_u32(),
+                    parent: p.parent().map(|v| v.as_u32()),
+                    name: p.name().to_string_lossy().into(),
+                    user: p.user_id().map(|v| v.to_string()),
+                    uid,
+                    username: uid.and_then(|u| uid_names.get(&u).cloned()),
+                    cpu: p.cpu_usage(),
+                    memory: p.memory(),
+                    executable: p.exe().map(|p| p.display().to_string()),
+                    start_time: p.start_time(),
+                    status: format!("{:?}", p.status()),
+                }
             })
             .collect();
         (m, p)
@@ -202,6 +225,10 @@ pub fn start(s: AppState) {
                     .execute(&s.db)
                     .await;
                 let _ = sqlx::query("DELETE FROM audit WHERE timestamp<?")
+                    .bind(now() - 90 * 86400)
+                    .execute(&s.db)
+                    .await;
+                let _ = sqlx::query("DELETE FROM operation_jobs WHERE created_at<?")
                     .bind(now() - 90 * 86400)
                     .execute(&s.db)
                     .await;

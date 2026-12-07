@@ -35,6 +35,25 @@ pub fn constant_eq(a: &str, b: &str) -> bool {
 pub fn password_valid(p: &str) -> bool {
     p.len() >= 12 && p.len() <= 256 && !p.contains('\0')
 }
+fn session_cookie(token: &str, max_age: u64, secure: bool) -> String {
+    format!(
+        "linuxpilot_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{}",
+        if secure { "; Secure" } else { "" }
+    )
+}
+async fn verify_password(hash: String, password: String) -> bool {
+    tokio::task::spawn_blocking(move || {
+        PasswordHash::new(&hash)
+            .map(|h| {
+                Argon2::default()
+                    .verify_password(password.as_bytes(), &h)
+                    .is_ok()
+            })
+            .unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false)
+}
 pub async fn hash_password(password: String) -> ApiResult<String> {
     tokio::task::spawn_blocking(move || {
         Argon2::default()
@@ -170,17 +189,7 @@ pub async fn login(
         .as_ref()
         .map(|r| r.get::<String, _>("password_hash"))
         .unwrap_or_else(|| s.dummy_hash.to_string());
-    let valid = tokio::task::spawn_blocking(move || {
-        PasswordHash::new(&hash)
-            .map(|h| {
-                Argon2::default()
-                    .verify_password(c.password.as_bytes(), &h)
-                    .is_ok()
-            })
-            .unwrap_or(false)
-    })
-    .await
-    .unwrap_or(false);
+    let valid = verify_password(hash, c.password).await;
     if !valid || row.is_none() {
         audit(&s.db, None, "auth.login", "", "denied").await?;
         return Err(ApiError::unauthenticated());
@@ -188,6 +197,55 @@ pub async fn login(
     let id: String = row.unwrap().get("id");
     audit(&s.db, Some(&id), "auth.login", "", "success").await?;
     create_session(&s, &id).await
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangePassword {
+    pub current_password: String,
+    pub new_password: String,
+}
+pub async fn change_password(
+    State(s): State<AppState>,
+    auth: Auth,
+    ApiJson(body): ApiJson<ChangePassword>,
+) -> ApiResult<Response> {
+    if body.current_password.is_empty() || body.current_password.len() > 256 {
+        return Err(ApiError::bad("Current password is required"));
+    }
+    if !password_valid(&body.new_password) {
+        return Err(ApiError::bad("Use a new password of 12–256 bytes"));
+    }
+    let hash: String =
+        sqlx::query_scalar("SELECT password_hash FROM users WHERE id=? AND disabled=0")
+            .bind(&auth.id)
+            .fetch_optional(&s.db)
+            .await?
+            .ok_or_else(ApiError::unauthenticated)?;
+    if !verify_password(hash, body.current_password).await {
+        audit(&s.db, Some(&auth.id), "auth.password", "", "denied").await?;
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "invalid_credentials",
+            "Current password is incorrect".into(),
+        ));
+    }
+    let new_hash = hash_password(body.new_password).await?;
+    let mut tx = s.db.begin().await?;
+    let res = sqlx::query("UPDATE users SET password_hash=? WHERE id=? AND disabled=0")
+        .bind(new_hash)
+        .bind(&auth.id)
+        .execute(&mut *tx)
+        .await?;
+    if res.rows_affected() != 1 {
+        return Err(ApiError::unauthenticated());
+    }
+    sqlx::query("DELETE FROM sessions WHERE user_id=?")
+        .bind(&auth.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    audit(&s.db, Some(&auth.id), "auth.password", "", "success").await?;
+    create_session(&s, &auth.id).await
 }
 async fn create_session(s: &AppState, id: &str) -> ApiResult<Response> {
     let token = random_token();
@@ -203,16 +261,9 @@ async fn create_session(s: &AppState, id: &str) -> ApiResult<Response> {
     let mut response = Json(json!({"csrf":csrf})).into_response();
     response.headers_mut().insert(
         "set-cookie",
-        format!(
-            "linuxpilot_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200{}",
-            if s.config.secure_cookies {
-                "; Secure"
-            } else {
-                ""
-            }
-        )
-        .parse()
-        .unwrap(),
+        session_cookie(&token, 43200, s.config.secure_cookies)
+            .parse()
+            .unwrap(),
     );
     Ok(response)
 }
@@ -225,16 +276,9 @@ pub async fn logout(State(s): State<AppState>, auth: Auth) -> ApiResult<Response
     let mut r = Json(json!({"ok":true})).into_response();
     r.headers_mut().insert(
         "set-cookie",
-        format!(
-            "linuxpilot_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{}",
-            if s.config.secure_cookies {
-                "; Secure"
-            } else {
-                ""
-            }
-        )
-        .parse()
-        .unwrap(),
+        session_cookie("", 0, s.config.secure_cookies)
+            .parse()
+            .unwrap(),
     );
     Ok(r)
 }

@@ -74,6 +74,7 @@ class AuthorizationTests(unittest.TestCase):
         self.policy['grants'] = [{'actor': other, 'permissions': ['users.create']}]
         changed = authorize.updated_policy(self.policy, self.actor, ['nginx.service'], revoke=False)
         authorize.validate_policy(changed, 991)
+        self.assertIn('users.delete', changed['grants'][1]['permissions'])
         self.assertEqual(authorize.tomllib.loads(authorize.policy_text(changed).decode()), changed)
         self.assertEqual(changed['grants'][0], self.policy['grants'][0])
         self.assertEqual(changed['services'], ['nginx.service'])
