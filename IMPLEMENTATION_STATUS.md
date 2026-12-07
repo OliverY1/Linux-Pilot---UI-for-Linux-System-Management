@@ -121,13 +121,12 @@ It does not yet satisfy the full product definition of done. Updated 2026-12-07.
   mode editor, OS inventory, application account creation, settings, viewer 403,
   denied helper and mobile UI.
 - Shell syntax validation passed; real-host systemd service actions were not run.
-- Dependency review upgraded Vitest and zbus, and updated `serde_json` (1.0.157)
-  and `pin-project-lite` (0.2.19) for `RUSTSEC-2026-0649`/`0650`. Raw `cargo audit`
-  still flags `libsqlite3-sys 0.30.1` (`RUSTSEC-2026-0459`, pinned by `sqlx 0.8`),
-  `url 2.5.8` (`RUSTSEC-2026-0592`), and **unused, uncompiled SQLx optional MySQL
-  RSA dependency** (`RUSTSEC-2023-0071`). Guarded active-tree check passes only
-  while RSA/MySQL remain absent from all active target trees; see
-  `docs/dependency-review.md`. The unfiltered lockfile scan is not claimed clean.
+- Dependency review upgraded Vitest (`5.1`), `ws` (`npm audit fix`), zbus (`6.2`),
+  `sqlx` (`0.9.1`, updating `libsqlite3-sys` to `0.40.0` and removing unused `rsa`),
+  `url` (`2.5.9`), `serde_json` (`1.0.157`), and `pin-project-lite` (`0.2.19`).
+  Both `scripts/check-dependencies.sh` (unfiltered `cargo audit` + active-tree
+  check) and `npm audit --prefix frontend` pass with zero reported advisories at
+  check time; see `docs/dependency-review.md`.
 - No real host users/groups/firewall/SSH/disks/services were modified. Tests signal
   only a spawned owned sleep fixture and change modes only in temporary file roots.
 

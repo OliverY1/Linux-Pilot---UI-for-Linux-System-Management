@@ -26,7 +26,7 @@ fn main() {
     let mut generated =
         String::from("fn embedded_migrations()->Vec<sqlx::migrate::Migration>{vec![\n");
     for (version, description, path) in migrations {
-        generated.push_str(&format!("sqlx::migrate::Migration::new({version},{description:?}.into(),sqlx::migrate::MigrationType::Simple,include_str!({:?}).into(),false),\n",path.to_str().unwrap()));
+        generated.push_str(&format!("sqlx::migrate::Migration::new({version},{description:?}.into(),sqlx::migrate::MigrationType::Simple,sqlx::SqlSafeStr::into_sql_str(include_str!({:?})),false),\n",path.to_str().unwrap()));
     }
     generated.push_str("]}\n");
     fs::write(

@@ -13,7 +13,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 tower-http = { version = "0.6", features = ["fs", "trace", "limit"] }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "migrate"] }
 sysinfo = "0.37"
 zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "tracing"] }
 argon2 = "0.5"
