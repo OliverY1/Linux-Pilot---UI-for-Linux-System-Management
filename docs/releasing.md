@@ -47,6 +47,27 @@ versioned migrations during startup. A migration failure prevents startup.
 Running services are restarted by package hooks; inspect journal errors after
 upgrade and review the helper policy's `services` list.
 
+### Upgrading from 0.3 to 0.4
+
+0.4 adds rollback-guarded UFW firewall and OpenSSH server configuration, plus
+the calmer neutral web UI:
+
+- No SQLite migration is required (`0004` remains the latest schema).
+- Administrators get `firewall.manage` and `ssh.manage` permissions. Both are
+  enabled by default in the helper policy; set `firewall_management = false` or
+  `ssh_management = false` in `/etc/linuxpilot/helper.toml` to disable them on
+  a server.
+- `linuxpilot-helper.service` adds `CAP_NET_ADMIN` and `CAP_NET_RAW` so the
+  helper can inspect and manage UFW over `AF_NETLINK` (`iptables-nft`). Servers
+  running `iptables-legacy` should add `AF_INET AF_INET6` to
+  `RestrictAddressFamilies` in a systemd drop-in.
+- Every firewall and OpenSSH change is guarded by a transient systemd rollback
+  timer (`linuxpilot-rollback-firewall.timer` / `linuxpilot-rollback-ssh.timer`)
+  backed by snapshots in `/run/linuxpilot-rollback/` (root-owned `0700`).
+- OpenSSH changes are written only to `/etc/ssh/sshd_config.d/00-linuxpilot.conf`,
+  validated with `sshd -t` before reload, and detect Ubuntu 24.04+ `ssh.socket`
+  activation cleanly.
+
 ### Upgrading from 0.2 to 0.3
 
 0.3 adds package management and keeps file metadata on save:

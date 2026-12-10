@@ -26,7 +26,7 @@ function display(v: JsonValue | undefined) {
 export function Inventory({
   kind,
 }: {
-  kind: "network" | "firewall" | "storage" | "ssh" | "docker" | "scheduler";
+  kind: "network" | "storage" | "docker" | "scheduler";
 }) {
   const q = useQuery({
     queryKey: [kind],
@@ -136,27 +136,6 @@ export function Inventory({
               {display(d.swap)}
               {"\n"}
               {display(d.raid)}
-            </pre>
-          </section>
-        </>
-      )}
-      {kind === "firewall" && (
-        <section className="panel">
-          <div className="panel-heading">
-            <h3>{display(d.backend)} status</h3>
-          </div>
-          <pre>{display(d.status)}</pre>
-        </section>
-      )}
-      {kind === "ssh" && (
-        <>
-          <Notice>{display(d.warning)}</Notice>
-          <section className="panel">
-            <div className="panel-heading">
-              <h3>{display(d.source)}</h3>
-            </div>
-            <pre>
-              {Array.isArray(d.directives) ? d.directives.join("\n") : ""}
             </pre>
           </section>
         </>

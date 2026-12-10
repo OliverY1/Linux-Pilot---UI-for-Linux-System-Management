@@ -44,6 +44,8 @@ mode 0600), read again for every request:
 | disallowed_users | ["root"] | Accounts that may never sign in; root and UIDs below 1000 are always refused |
 | socket | /run/linuxpilot/helper.sock | Must match the API's `helper_socket` |
 | package_management | true | Whether administrators may refresh, upgrade, install and remove APT packages |
+| firewall_management | true | Whether administrators may change UFW firewall rules, defaults, logging and state |
+| ssh_management | true | Whether administrators may change managed OpenSSH overrides in `/etc/ssh/sshd_config.d/00-linuxpilot.conf` |
 | protected_packages | [] | Packages no transaction may remove, in addition to the built-in list (LinuxPilot, APT, dpkg, libc, systemd, sudo, PAM, OpenSSH server and others) |
 
 The example is shipped as `/usr/share/linuxpilot/helper.toml.example`.

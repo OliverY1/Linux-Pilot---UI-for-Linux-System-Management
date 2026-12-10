@@ -107,6 +107,35 @@ installed package may do, so only install packages from sources you trust.
 There is no automatic rollback: Debian archives rarely keep older versions.
 `/var/log/apt/history.log` and the job's stored output record what changed.
 
+## Firewall and SSH timed rollback
+
+Connectivity-sensitive UFW and OpenSSH daemon changes use a dead-man's-switch
+rollback so an administrator cannot permanently lock themselves out:
+
+- Before applying a change, the helper snapshots the previous state to
+  `/run/linuxpilot-rollback/<domain>.json` (root-owned `0700` directory, `0600`
+  file): `/etc/ufw/ufw.conf`, `/etc/default/ufw`, `/etc/ufw/user.rules`,
+  `/etc/ufw/user6.rules` and active state for UFW; `/etc/ssh/sshd_config.d/00-linuxpilot.conf`
+  and service state for OpenSSH.
+- OpenSSH changes are always validated with `sshd -t` before reloading; an
+  invalid configuration is discarded immediately without touching the running
+  daemon. On Ubuntu 24.04+ hosts using `ssh.socket` activation, listening-port
+  overrides are refused rather than silently ignored. Disabling both password
+  and public-key authentication, or enabling empty passwords, is rejected.
+- After applying, the helper schedules a transient systemd timer
+  (`linuxpilot-rollback-<domain>.timer`, 30–300 seconds, default 60). Because
+  the timer runs under systemd outside `linuxpilot-helper.service`, automatic
+  rollback still fires even if the API or helper restarts during the window.
+- Confirming removes the snapshot before stopping the timer (preventing a race
+  with an expiring timer) and verifies the 16-hex-digit rollback ID so a stale
+  timer can never revert a newer confirmed change.
+- `firewall_management = false` and `ssh_management = false` in
+  `/etc/linuxpilot/helper.toml` disable either capability independently.
+- The helper unit includes `CAP_NET_ADMIN` and `CAP_NET_RAW` for UFW netfilter
+  inspection and rule changes over `AF_NETLINK` (`iptables-nft`, default on
+  Debian 12/13 and Ubuntu 22.04/24.04). Servers switched to `iptables-legacy`
+  need `AF_INET AF_INET6` added to `RestrictAddressFamilies` via a drop-in.
+
 ## File access
 
 All browser paths are relative to one configured directory capability. Absolute
@@ -167,6 +196,6 @@ capabilities. PAM and NSS modules are trusted. Secrets are not guaranteed
 zeroized. Second factors and one-time codes, signed updates, penetration testing
 and privileged disposable integration verification remain outstanding.
 
-No network/firewall/SSH mutations run without recovery adapters. No root terminal,
-scheduler command execution or Docker socket proxy exists.
+No network interface/route mutations run without a connection rollback adapter.
+No root terminal, scheduler command execution or Docker socket proxy exists.
 See IMPLEMENTATION_STATUS.md for the precise feature matrix.

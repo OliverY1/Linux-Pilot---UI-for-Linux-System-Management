@@ -59,7 +59,8 @@ Permissions with limited access: `system.read`, `processes.read`, `users.read`,
 `ssh.read`, `scheduler.read`, `security.read`. Administrative access adds
 `logs.read`, `files.read`, `files.write`, `permissions.read`, `permissions.manage`,
 `docker.read`, `audit.read`, `settings.manage`, `processes.manage`,
-`services.manage`, `users.create`, `users.modify`, `users.delete`, `groups.manage`.
+`services.manage`, `packages.manage`, `firewall.manage`, `ssh.manage`,
+`users.create`, `users.modify`, `users.delete`, `groups.manage`.
 
 ## Read routes
 
@@ -76,12 +77,12 @@ Permissions with limited access: `system.read`, `processes.read`, `users.read`,
 | /services/{name} | services.read | Dependencies and unit file state |
 | /logs | logs.read | Up to 200 visible journal entries with cursors |
 | /network | network.read | iproute2 interfaces/routes, DNS, listeners |
-| /firewall | security.read | UFW status, where readable |
+| /firewall | security.read | Structured UFW status, defaults, logging, numbered rules (or staged rules when inactive), management flag, and any pending timed rollback |
 | /storage | storage.read | lsblk tree, swap, RAID information |
 | /packages?q= | packages.read | Installed dpkg packages, up to 500 matches |
 | /packages/updates | packages.read | Pending updates from an APT simulation with their security class, `lists_updated` (Unix time of the newest package list), `reboot_required` and `reboot_packages`, `interrupted` (an unfinished dpkg run), `error` (why APT could not simulate, or null) and `management` (whether the helper policy allows package transactions) |
 | /packages/{name} | packages.read | Package metadata from dpkg-query -s |
-| /ssh | ssh.read | Selected main-file sshd directives, not effective config |
+| /ssh | ssh.read | Effective OpenSSH settings (`sshd -T`), systemd service/socket activation state, managed drop-in overrides (`00-linuxpilot.conf`), management flag, and any pending timed rollback |
 | /docker | docker.read | Local engine container inventory, where accessible |
 | /scheduler | scheduler.read | Loaded systemd timers |
 | /security/overview | security.read | Explained deterministic findings, UID 0 accounts |
@@ -152,6 +153,10 @@ policy's `file_root`. No arbitrary command field exists.
 | chown | path, uid, gid | permissions.manage |
 | set_acl | path, entries | permissions.manage |
 | packages | action, packages, allow_removals | packages.manage |
+| firewall | change, rollback_seconds? | firewall.manage |
+| ssh_config | settings, rollback_seconds? | ssh.manage |
+| confirm_rollback | domain (`firewall` \| `ssh`), id | firewall.manage / ssh.manage |
+| revert_rollback | domain (`firewall` \| `ssh`), id | firewall.manage / ssh.manage |
 
 `set_administrator` adds or removes a regular account from the first
 administrator group with `gpasswd`. People cannot remove their own rights, and
@@ -185,6 +190,28 @@ the unit, or `helper_unavailable`). The unit does not depend on the API or the
 helper, so a transaction that upgrades LinuxPilot keeps running while both
 restart, and the API follows it again when it is back. Only one transaction runs
 at a time.
+
+### Timed rollback for firewall and SSH changes
+
+`firewall` and `ssh_config` snapshot the previous configuration to
+`/run/linuxpilot-rollback/<domain>.json` (root-only, mode `0600`), apply the
+validated change, and schedule a transient systemd timer
+(`linuxpilot-rollback-firewall.timer` or `linuxpilot-rollback-ssh.timer`,
+default 60 seconds, configurable 30–300 seconds). Only one unconfirmed change
+may be pending per domain at a time.
+
+- Call `confirm_rollback` with the returned `id` before the deadline to keep
+  the change and cancel the timer.
+- Call `revert_rollback` to restore the previous state immediately.
+- If the timer expires without confirmation, systemd invokes
+  `linuxpilot-helper --rollback <domain> <id>` in a root unit to restore the
+  exact snapshot and reload UFW or OpenSSH automatically.
+
+For `ssh_config`, LinuxPilot writes only
+`/etc/ssh/sshd_config.d/00-linuxpilot.conf` (never editing
+`/etc/ssh/sshd_config`), validates the complete configuration with `sshd -t`
+before reloading, and refuses listening-port overrides on hosts using systemd
+socket activation (`ssh.socket`, standard on Ubuntu 24.04+).
 
 Success returns `result: {ok:true,code:"completed",message:"Operation completed"}`.
 Timeout results are uncertain: inspect OS state and audit before retrying.

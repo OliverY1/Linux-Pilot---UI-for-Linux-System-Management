@@ -1155,3 +1155,139 @@ async fn package_transactions_need_administrative_access_and_survive_restarts() 
         Some("linuxpilot-apt-0123456789abcdef")
     );
 }
+#[tokio::test]
+async fn firewall_and_ssh_endpoints_enforce_permissions_and_validation() {
+    let f = Fixture::new().await;
+    let admin = f.session(Administrative).await;
+    let viewer = f.session(Limited).await;
+
+    // Without a helper, GET /firewall and GET /ssh return structured graceful fallbacks.
+    let (status, fw) = f.call("GET", "/firewall", Some(&viewer), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fw["backend"], "ufw");
+    assert_eq!(fw["management"], false);
+
+    let (status, ssh) = f.call("GET", "/ssh", Some(&viewer), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ssh["management"], false);
+
+    // Limited sessions cannot perform firewall, SSH, or rollback operations.
+    let fw_op = json!({
+        "operation": {
+            "operation": "firewall",
+            "change": {
+                "action": "add_rule",
+                "rule_action": "allow",
+                "direction": "in",
+                "port": "22",
+                "protocol": "tcp"
+            },
+            "rollback_seconds": 60
+        },
+        "confirmed": true
+    });
+    assert_eq!(
+        f.call("POST", "/operations", Some(&viewer), fw_op.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    let ssh_op = json!({
+        "operation": {
+            "operation": "ssh_config",
+            "settings": {
+                "permit_root_login": "no",
+                "password_authentication": false,
+                "pubkey_authentication": true
+            },
+            "rollback_seconds": 60
+        },
+        "confirmed": true
+    });
+    assert_eq!(
+        f.call("POST", "/operations", Some(&viewer), ssh_op.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Invalid inputs are rejected with 400 before touching the helper.
+    let bad_fw = json!({
+        "operation": {
+            "operation": "firewall",
+            "change": {
+                "action": "add_rule",
+                "rule_action": "allow",
+                "direction": "in",
+                "port": "8000:8100",
+                "protocol": "any"
+            }
+        },
+        "confirmed": true
+    });
+    assert_eq!(
+        f.call("POST", "/operations", Some(&admin), bad_fw).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let bad_ssh = json!({
+        "operation": {
+            "operation": "ssh_config",
+            "settings": {
+                "password_authentication": false,
+                "pubkey_authentication": false
+            }
+        },
+        "confirmed": true
+    });
+    assert_eq!(
+        f.call("POST", "/operations", Some(&admin), bad_ssh).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let bad_confirm = json!({
+        "operation": {
+            "operation": "confirm_rollback",
+            "domain": "firewall",
+            "id": "invalid-id"
+        },
+        "confirmed": true
+    });
+    assert_eq!(
+        f.call("POST", "/operations", Some(&admin), bad_confirm)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Valid admin operations reach the helper boundary (503 when no helper socket in fixture).
+    assert_eq!(
+        f.call("POST", "/operations", Some(&admin), fw_op).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        f.call("POST", "/operations", Some(&admin), ssh_op).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let confirm_ok = json!({
+        "operation": {
+            "operation": "confirm_rollback",
+            "domain": "ssh",
+            "id": "0123456789abcdef"
+        },
+        "confirmed": true
+    });
+    assert_eq!(
+        f.call("POST", "/operations", Some(&viewer), confirm_ok.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        f.call("POST", "/operations", Some(&admin), confirm_ok)
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}

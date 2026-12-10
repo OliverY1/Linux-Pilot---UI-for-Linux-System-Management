@@ -117,6 +117,29 @@ pub enum Operation {
         #[serde(default)]
         allow_removals: Vec<String>,
     },
+    /// A UFW firewall change protected by a timed dead-man's-switch rollback.
+    Firewall {
+        change: FirewallChange,
+        #[serde(default)]
+        rollback_seconds: Option<u32>,
+    },
+    /// Typed OpenSSH server overrides written to `/etc/ssh/sshd_config.d/00-linuxpilot.conf`,
+    /// validated with `sshd -t` before reload and protected by a timed rollback.
+    SshConfig {
+        settings: SshConfigUpdate,
+        #[serde(default)]
+        rollback_seconds: Option<u32>,
+    },
+    /// Confirm a pending timed rollback so its changes become permanent.
+    ConfirmRollback {
+        domain: RollbackDomain,
+        id: String,
+    },
+    /// Immediately revert a pending timed rollback before its deadline expires.
+    RevertRollback {
+        domain: RollbackDomain,
+        id: String,
+    },
 }
 // Password-bearing and key-bearing variants must stay safe in debug tracing.
 impl std::fmt::Debug for Operation {
@@ -236,6 +259,351 @@ pub enum ProcessSignal {
     Terminate,
     Kill,
     Hangup,
+}
+/// Rollback-guarded configuration domains.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RollbackDomain {
+    Firewall,
+    Ssh,
+}
+impl RollbackDomain {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Firewall => "firewall",
+            Self::Ssh => "ssh",
+        }
+    }
+    pub fn from_str_name(value: &str) -> Option<Self> {
+        match value {
+            "firewall" => Some(Self::Firewall),
+            "ssh" => Some(Self::Ssh),
+            _ => None,
+        }
+    }
+    pub fn unit_base(self) -> &'static str {
+        match self {
+            Self::Firewall => "linuxpilot-rollback-firewall",
+            Self::Ssh => "linuxpilot-rollback-ssh",
+        }
+    }
+    pub fn timer_unit(self) -> &'static str {
+        match self {
+            Self::Firewall => "linuxpilot-rollback-firewall.timer",
+            Self::Ssh => "linuxpilot-rollback-ssh.timer",
+        }
+    }
+    pub fn service_unit(self) -> &'static str {
+        match self {
+            Self::Firewall => "linuxpilot-rollback-firewall.service",
+            Self::Ssh => "linuxpilot-rollback-ssh.service",
+        }
+    }
+}
+pub const DEFAULT_ROLLBACK_SECONDS: u32 = 60;
+pub const MIN_ROLLBACK_SECONDS: u32 = 30;
+pub const MAX_ROLLBACK_SECONDS: u32 = 300;
+/// Rollback identifiers are 16 lowercase hex digits.
+pub fn valid_rollback_id(id: &str) -> bool {
+    id.len() == 16
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+pub fn valid_rollback_seconds(seconds: Option<u32>) -> bool {
+    seconds.is_none_or(|s| (MIN_ROLLBACK_SECONDS..=MAX_ROLLBACK_SECONDS).contains(&s))
+}
+/// Metadata for a pending timed rollback awaiting administrator confirmation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PendingRollback {
+    pub id: String,
+    pub domain: RollbackDomain,
+    pub summary: String,
+    pub created_at: i64,
+    pub deadline: i64,
+    pub timeout_seconds: u32,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FirewallRuleAction {
+    Allow,
+    Deny,
+    Reject,
+    Limit,
+}
+impl FirewallRuleAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+            Self::Reject => "reject",
+            Self::Limit => "limit",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FirewallDirection {
+    In,
+    Out,
+}
+impl FirewallDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::In => "in",
+            Self::Out => "out",
+        }
+    }
+}
+fn default_direction_in() -> FirewallDirection {
+    FirewallDirection::In
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FirewallProtocol {
+    Any,
+    Tcp,
+    Udp,
+}
+impl FirewallProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+}
+fn default_protocol_any() -> FirewallProtocol {
+    FirewallProtocol::Any
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FirewallDefaultPolicy {
+    Allow,
+    Deny,
+    Reject,
+}
+impl FirewallDefaultPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+            Self::Reject => "reject",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FirewallLogging {
+    Off,
+    Low,
+    Medium,
+    High,
+    Full,
+}
+impl FirewallLogging {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Full => "full",
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FirewallChange {
+    Enable,
+    Disable,
+    SetDefaults {
+        incoming: FirewallDefaultPolicy,
+        outgoing: FirewallDefaultPolicy,
+    },
+    SetLogging {
+        level: FirewallLogging,
+    },
+    AddRule {
+        rule_action: FirewallRuleAction,
+        #[serde(default = "default_direction_in")]
+        direction: FirewallDirection,
+        port: String,
+        #[serde(default = "default_protocol_any")]
+        protocol: FirewallProtocol,
+        #[serde(default)]
+        from: Option<String>,
+        #[serde(default)]
+        comment: Option<String>,
+    },
+    DeleteRule {
+        number: u32,
+    },
+}
+/// Validate a single TCP/UDP port (`1..=65535`) or port range (`start:end`).
+/// UFW requires an explicit `tcp` or `udp` protocol for port ranges.
+pub fn valid_firewall_port(port: &str, protocol: FirewallProtocol) -> bool {
+    if port.is_empty() || port.len() > 11 || !port.bytes().all(|b| b.is_ascii_digit() || b == b':')
+    {
+        return false;
+    }
+    if let Some((start, end)) = port.split_once(':') {
+        if end.contains(':') || protocol == FirewallProtocol::Any {
+            return false;
+        }
+        let (Ok(a), Ok(b)) = (start.parse::<u16>(), end.parse::<u16>()) else {
+            return false;
+        };
+        a >= 1 && a < b
+    } else {
+        port.parse::<u16>().is_ok_and(|p| p >= 1)
+    }
+}
+/// Validate an IPv4/IPv6 host address or CIDR block (`addr/prefix`).
+pub fn valid_ip_or_cidr(value: &str) -> bool {
+    if value.is_empty() || value.len() > 49 || value.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    if let Some((ip_str, prefix_str)) = value.split_once('/') {
+        if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(prefix) = prefix_str.parse::<u8>() else {
+            return false;
+        };
+        match ip_str.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(_)) => prefix <= 32,
+            Ok(std::net::IpAddr::V6(_)) => prefix <= 128,
+            Err(_) => false,
+        }
+    } else {
+        value.parse::<std::net::IpAddr>().is_ok()
+    }
+}
+pub fn valid_firewall_comment(comment: &str) -> bool {
+    !comment.is_empty()
+        && comment.len() <= 64
+        && !comment.starts_with('-')
+        && comment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" ._-:/()".contains(&b))
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PermitRootLogin {
+    Yes,
+    No,
+    ProhibitPassword,
+    ForcedCommandsOnly,
+}
+impl PermitRootLogin {
+    pub fn as_sshd_value(self) -> &'static str {
+        match self {
+            Self::Yes => "yes",
+            Self::No => "no",
+            Self::ProhibitPassword => "prohibit-password",
+            Self::ForcedCommandsOnly => "forced-commands-only",
+        }
+    }
+    pub fn from_sshd_value(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "yes" => Some(Self::Yes),
+            "no" => Some(Self::No),
+            "prohibit-password" | "without-password" => Some(Self::ProhibitPassword),
+            "forced-commands-only" => Some(Self::ForcedCommandsOnly),
+            _ => None,
+        }
+    }
+}
+/// Typed OpenSSH server overrides managed in `/etc/ssh/sshd_config.d/00-linuxpilot.conf`.
+/// `None` leaves a directive at the server's system default.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SshConfigUpdate {
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub permit_root_login: Option<PermitRootLogin>,
+    #[serde(default)]
+    pub password_authentication: Option<bool>,
+    #[serde(default)]
+    pub pubkey_authentication: Option<bool>,
+    #[serde(default)]
+    pub permit_empty_passwords: Option<bool>,
+    #[serde(default)]
+    pub max_auth_tries: Option<u8>,
+    #[serde(default)]
+    pub login_grace_time: Option<u16>,
+    #[serde(default)]
+    pub x11_forwarding: Option<bool>,
+    #[serde(default)]
+    pub allow_users: Option<Vec<String>>,
+    #[serde(default)]
+    pub allow_groups: Option<Vec<String>>,
+}
+impl SshConfigUpdate {
+    pub fn is_empty(&self) -> bool {
+        self.port.is_none()
+            && self.permit_root_login.is_none()
+            && self.password_authentication.is_none()
+            && self.pubkey_authentication.is_none()
+            && self.permit_empty_passwords.is_none()
+            && self.max_auth_tries.is_none()
+            && self.login_grace_time.is_none()
+            && self.x11_forwarding.is_none()
+            && self.allow_users.is_none()
+            && self.allow_groups.is_none()
+    }
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if let Some(port) = self.port
+            && port == 0
+        {
+            return Err("SSH port must be between 1 and 65535");
+        }
+        if self.permit_empty_passwords == Some(true) {
+            return Err("Empty SSH passwords cannot be enabled through LinuxPilot");
+        }
+        if self.password_authentication == Some(false) && self.pubkey_authentication == Some(false)
+        {
+            return Err(
+                "Cannot disable both password and public-key authentication at the same time",
+            );
+        }
+        if let Some(tries) = self.max_auth_tries
+            && !(1..=20).contains(&tries)
+        {
+            return Err("MaxAuthTries must be between 1 and 20");
+        }
+        if let Some(grace) = self.login_grace_time
+            && !(10..=600).contains(&grace)
+        {
+            return Err("LoginGraceTime must be between 10 and 600 seconds");
+        }
+        for (list, label) in [
+            (&self.allow_users, "AllowUsers"),
+            (&self.allow_groups, "AllowGroups"),
+        ] {
+            if let Some(items) = list {
+                if items.is_empty() || items.len() > 32 {
+                    return Err(if label == "AllowUsers" {
+                        "AllowUsers must contain 1 to 32 valid account names (or be left unset)"
+                    } else {
+                        "AllowGroups must contain 1 to 32 valid group names (or be left unset)"
+                    });
+                }
+                if items.iter().any(|n| !valid_name(n)) {
+                    return Err("AllowUsers and AllowGroups must contain valid Linux names only");
+                }
+                let unique: HashSet<_> = items.iter().collect();
+                if unique.len() != items.len() {
+                    return Err("AllowUsers and AllowGroups must not contain duplicate names");
+                }
+            }
+        }
+        Ok(())
+    }
 }
 pub fn valid_confined_path(path: &str) -> bool {
     !path.is_empty()
@@ -512,6 +880,64 @@ impl Operation {
                     return Err("Invalid list of approved removals");
                 }
             }
+            Self::Firewall {
+                change,
+                rollback_seconds,
+            } => {
+                if !valid_rollback_seconds(*rollback_seconds) {
+                    return Err("Rollback timeout must be between 30 and 300 seconds");
+                }
+                match change {
+                    FirewallChange::AddRule {
+                        port,
+                        protocol,
+                        from,
+                        comment,
+                        ..
+                    } => {
+                        if !valid_firewall_port(port, *protocol) {
+                            return Err(
+                                "Port must be 1–65535 or start:end (ranges require tcp or udp)",
+                            );
+                        }
+                        if let Some(src) = from
+                            && !valid_ip_or_cidr(src)
+                        {
+                            return Err("Source must be a valid IPv4/IPv6 address or CIDR");
+                        }
+                        if let Some(text) = comment
+                            && !valid_firewall_comment(text)
+                        {
+                            return Err(
+                                "Comment must be 1–64 safe ASCII characters without leading '-'",
+                            );
+                        }
+                    }
+                    FirewallChange::DeleteRule { number } => {
+                        if *number == 0 || *number > 1000 {
+                            return Err("Rule number must be between 1 and 1000");
+                        }
+                    }
+                    FirewallChange::Enable
+                    | FirewallChange::Disable
+                    | FirewallChange::SetDefaults { .. }
+                    | FirewallChange::SetLogging { .. } => {}
+                }
+            }
+            Self::SshConfig {
+                settings,
+                rollback_seconds,
+            } => {
+                if !valid_rollback_seconds(*rollback_seconds) {
+                    return Err("Rollback timeout must be between 30 and 300 seconds");
+                }
+                settings.validate()?;
+            }
+            Self::ConfirmRollback { id, .. } | Self::RevertRollback { id, .. }
+                if !valid_rollback_id(id) =>
+            {
+                return Err("Invalid rollback identifier");
+            }
             _ => {}
         }
         if let Self::SetPassword { password, .. } = self
@@ -543,6 +969,14 @@ impl Operation {
             Self::Signal { .. } => "processes.manage",
             Self::Chmod { .. } | Self::Chown { .. } | Self::SetAcl { .. } => "permissions.manage",
             Self::Packages { .. } => "packages.manage",
+            Self::Firewall { .. } => "firewall.manage",
+            Self::SshConfig { .. } => "ssh.manage",
+            Self::ConfirmRollback { domain, .. } | Self::RevertRollback { domain, .. } => {
+                match domain {
+                    RollbackDomain::Firewall => "firewall.manage",
+                    RollbackDomain::Ssh => "ssh.manage",
+                }
+            }
         }
     }
     pub fn kind(&self) -> &'static str {
@@ -574,6 +1008,17 @@ impl Operation {
                 PackageAction::Purge => "package_purge",
                 PackageAction::Repair => "package_repair",
             },
+            Self::Firewall { change, .. } => match change {
+                FirewallChange::Enable => "firewall_enable",
+                FirewallChange::Disable => "firewall_disable",
+                FirewallChange::SetDefaults { .. } => "firewall_defaults",
+                FirewallChange::SetLogging { .. } => "firewall_logging",
+                FirewallChange::AddRule { .. } => "firewall_add_rule",
+                FirewallChange::DeleteRule { .. } => "firewall_delete_rule",
+            },
+            Self::SshConfig { .. } => "ssh_config",
+            Self::ConfirmRollback { .. } => "rollback_confirm",
+            Self::RevertRollback { .. } => "rollback_revert",
         }
     }
     /// Safe audit summary: never include passwords, file contents, or tokens.
@@ -608,6 +1053,47 @@ impl Operation {
                 } else {
                     packages.join(" ")
                 }
+            }
+            Self::Firewall { change, .. } => match change {
+                FirewallChange::Enable => "enable".into(),
+                FirewallChange::Disable => "disable".into(),
+                FirewallChange::SetDefaults { incoming, outgoing } => {
+                    format!("defaults:{}/{}", incoming.as_str(), outgoing.as_str())
+                }
+                FirewallChange::SetLogging { level } => format!("logging:{}", level.as_str()),
+                FirewallChange::AddRule {
+                    rule_action,
+                    direction,
+                    port,
+                    protocol,
+                    from,
+                    ..
+                } => {
+                    let proto = if *protocol == FirewallProtocol::Any {
+                        String::new()
+                    } else {
+                        format!("/{}", protocol.as_str())
+                    };
+                    match from {
+                        Some(src) => format!(
+                            "{} {} {port}{proto} from {src}",
+                            rule_action.as_str(),
+                            direction.as_str()
+                        ),
+                        None => {
+                            format!(
+                                "{} {} {port}{proto}",
+                                rule_action.as_str(),
+                                direction.as_str()
+                            )
+                        }
+                    }
+                }
+                FirewallChange::DeleteRule { number } => format!("delete:#{number}"),
+            },
+            Self::SshConfig { .. } => "sshd_config.d/00-linuxpilot.conf".into(),
+            Self::ConfirmRollback { domain, id } | Self::RevertRollback { domain, id } => {
+                format!("{}:{id}", domain.as_str())
             }
         }
     }
@@ -649,6 +1135,11 @@ pub enum HelperRequest {
         #[serde(default)]
         release: bool,
     },
+    /// Read-only UFW firewall status, rules and pending rollback state.
+    FirewallStatus,
+    /// Read-only effective OpenSSH daemon configuration (`sshd -T`), managed
+    /// overrides and pending rollback state.
+    SshStatus,
 }
 // Passwords and tokens must never reach logs through Debug formatting.
 impl std::fmt::Debug for HelperRequest {
@@ -677,6 +1168,8 @@ impl std::fmt::Debug for HelperRequest {
                 .field("id", id)
                 .field("release", release)
                 .finish(),
+            Self::FirewallStatus => f.write_str("FirewallStatus"),
+            Self::SshStatus => f.write_str("SshStatus"),
         }
     }
 }
@@ -1035,5 +1528,125 @@ mod tests {
         let mut world_write = valid_acl.clone();
         world_write[4].write = true;
         assert!(!valid_acl_entries(&world_write));
+    }
+    #[test]
+    fn firewall_ssh_and_rollback_validate_strictly() {
+        assert!(valid_firewall_port("22", FirewallProtocol::Tcp));
+        assert!(valid_firewall_port("443", FirewallProtocol::Any));
+        assert!(valid_firewall_port("8000:8100", FirewallProtocol::Tcp));
+        assert!(!valid_firewall_port("8000:8100", FirewallProtocol::Any));
+        assert!(!valid_firewall_port("8100:8000", FirewallProtocol::Tcp));
+        assert!(!valid_firewall_port("0", FirewallProtocol::Tcp));
+        assert!(!valid_firewall_port("22;id", FirewallProtocol::Tcp));
+
+        assert!(valid_ip_or_cidr("192.168.1.10"));
+        assert!(valid_ip_or_cidr("10.0.0.0/8"));
+        assert!(valid_ip_or_cidr("2001:db8::/32"));
+        assert!(!valid_ip_or_cidr("10.0.0.0/33"));
+        assert!(!valid_ip_or_cidr("2001:db8::/129"));
+        assert!(!valid_ip_or_cidr("any;id"));
+        assert!(!valid_ip_or_cidr("10.0.0.1 /24"));
+
+        assert!(valid_firewall_comment("Allow SSH from VPN (office)"));
+        assert!(!valid_firewall_comment("-bad"));
+        assert!(!valid_firewall_comment("bad\"quote"));
+        assert!(!valid_firewall_comment("bad\nline"));
+
+        let add_ok = Operation::Firewall {
+            change: FirewallChange::AddRule {
+                rule_action: FirewallRuleAction::Allow,
+                direction: FirewallDirection::In,
+                port: "22".into(),
+                protocol: FirewallProtocol::Tcp,
+                from: Some("10.0.0.0/8".into()),
+                comment: Some("SSH".into()),
+            },
+            rollback_seconds: Some(60),
+        };
+        assert!(add_ok.validate_input().is_ok());
+        assert_eq!(add_ok.permission(), "firewall.manage");
+        assert_eq!(add_ok.kind(), "firewall_add_rule");
+        assert_eq!(add_ok.target(), "allow in 22/tcp from 10.0.0.0/8");
+
+        let bad_timeout = Operation::Firewall {
+            change: FirewallChange::Enable,
+            rollback_seconds: Some(10),
+        };
+        assert!(bad_timeout.validate_input().is_err());
+
+        let bad_del = Operation::Firewall {
+            change: FirewallChange::DeleteRule { number: 0 },
+            rollback_seconds: None,
+        };
+        assert!(bad_del.validate_input().is_err());
+
+        let ssh_ok = Operation::SshConfig {
+            settings: SshConfigUpdate {
+                port: Some(2222),
+                permit_root_login: Some(PermitRootLogin::No),
+                password_authentication: Some(false),
+                pubkey_authentication: Some(true),
+                permit_empty_passwords: Some(false),
+                max_auth_tries: Some(4),
+                login_grace_time: Some(30),
+                x11_forwarding: Some(false),
+                allow_users: Some(vec!["alice".into()]),
+                allow_groups: Some(vec!["sudo".into()]),
+            },
+            rollback_seconds: Some(90),
+        };
+        assert!(ssh_ok.validate_input().is_ok());
+        assert_eq!(ssh_ok.permission(), "ssh.manage");
+
+        let ssh_lockout = Operation::SshConfig {
+            settings: SshConfigUpdate {
+                password_authentication: Some(false),
+                pubkey_authentication: Some(false),
+                ..Default::default()
+            },
+            rollback_seconds: None,
+        };
+        assert!(ssh_lockout.validate_input().is_err());
+
+        let ssh_empty_pw = Operation::SshConfig {
+            settings: SshConfigUpdate {
+                permit_empty_passwords: Some(true),
+                ..Default::default()
+            },
+            rollback_seconds: None,
+        };
+        assert!(ssh_empty_pw.validate_input().is_err());
+
+        let ssh_bad_user = Operation::SshConfig {
+            settings: SshConfigUpdate {
+                allow_users: Some(vec!["alice bob".into()]),
+                ..Default::default()
+            },
+            rollback_seconds: None,
+        };
+        assert!(ssh_bad_user.validate_input().is_err());
+
+        let confirm_fw = Operation::ConfirmRollback {
+            domain: RollbackDomain::Firewall,
+            id: "0123456789abcdef".into(),
+        };
+        assert!(confirm_fw.validate_input().is_ok());
+        assert_eq!(confirm_fw.permission(), "firewall.manage");
+        assert_eq!(confirm_fw.target(), "firewall:0123456789abcdef");
+
+        let revert_ssh = Operation::RevertRollback {
+            domain: RollbackDomain::Ssh,
+            id: "0123456789abcdef".into(),
+        };
+        assert!(revert_ssh.validate_input().is_ok());
+        assert_eq!(revert_ssh.permission(), "ssh.manage");
+        assert!(
+            Operation::ConfirmRollback {
+                domain: RollbackDomain::Ssh,
+                id: "NOTHEX".into(),
+            }
+            .validate_input()
+            .is_err()
+        );
     }
 }

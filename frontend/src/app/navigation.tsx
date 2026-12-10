@@ -40,13 +40,15 @@ export const groups: {
         path: "/",
         label: "Overview",
         icon: LayoutDashboard,
-        description: "Current resource use, disks and sensors.",
+        description:
+          "Server health, system identity, updates, services and filesystems.",
       },
       {
         path: "/monitoring",
         label: "Monitoring",
         icon: Activity,
-        description: "Resource history, per-core load and network interfaces.",
+        description:
+          "Historical CPU, memory, network and load charts, per-core usage and sensors.",
       },
       {
         path: "/processes",
@@ -111,7 +113,7 @@ export const groups: {
         path: "/firewall",
         label: "Firewall",
         icon: Shield,
-        description: "Firewall status. Read-only.",
+        description: "UFW rules, defaults and logging with timed rollback.",
       },
       {
         path: "/storage",
@@ -129,7 +131,8 @@ export const groups: {
         path: "/ssh",
         label: "SSH",
         icon: KeySquare,
-        description: "Selected OpenSSH server settings. Read-only.",
+        description:
+          "Effective OpenSSH settings and managed drop-in overrides with timed rollback.",
       },
       {
         path: "/docker",

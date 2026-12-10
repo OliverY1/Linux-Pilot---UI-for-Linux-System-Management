@@ -214,7 +214,136 @@ export type Operation =
       packages: string[];
       /** Removals the administrator saw in the preview; nothing else may go. */
       allow_removals: string[];
+    }
+  | {
+      operation: "firewall";
+      change: FirewallChange;
+      rollback_seconds?: number;
+    }
+  | {
+      operation: "ssh_config";
+      settings: SshConfigUpdate;
+      rollback_seconds?: number;
+    }
+  | {
+      operation: "confirm_rollback";
+      domain: RollbackDomain;
+      id: string;
+    }
+  | {
+      operation: "revert_rollback";
+      domain: RollbackDomain;
+      id: string;
     };
+export type RollbackDomain = "firewall" | "ssh";
+export interface PendingRollback {
+  id: string;
+  domain: RollbackDomain;
+  summary: string;
+  created_at: number;
+  deadline: number;
+  timeout_seconds: number;
+}
+export type FirewallRuleAction = "allow" | "deny" | "reject" | "limit";
+export type FirewallDirection = "in" | "out";
+export type FirewallProtocol = "any" | "tcp" | "udp";
+export type FirewallDefaultPolicy = "allow" | "deny" | "reject";
+export type FirewallLogging = "off" | "low" | "medium" | "high" | "full";
+export type FirewallChange =
+  | { action: "enable" }
+  | { action: "disable" }
+  | {
+      action: "set_defaults";
+      incoming: FirewallDefaultPolicy;
+      outgoing: FirewallDefaultPolicy;
+    }
+  | { action: "set_logging"; level: FirewallLogging }
+  | {
+      action: "add_rule";
+      rule_action: FirewallRuleAction;
+      direction: FirewallDirection;
+      port: string;
+      protocol: FirewallProtocol;
+      from?: string;
+      comment?: string;
+    }
+  | { action: "delete_rule"; number: number };
+export interface FirewallRule {
+  number: number;
+  to: string;
+  action: string;
+  direction: string;
+  from: string;
+  v6: boolean;
+  comment?: string;
+}
+export interface FirewallDefaults {
+  incoming: string;
+  outgoing: string;
+  routed: string;
+}
+export interface FirewallStatus {
+  installed: boolean | null;
+  backend: string;
+  active: boolean;
+  ipv6?: boolean;
+  defaults?: FirewallDefaults;
+  logging?: string;
+  rules?: FirewallRule[];
+  added_rules?: string[];
+  raw_status?: string;
+  management: boolean;
+  helper_available?: boolean;
+  reason?: string;
+  pending_rollback: PendingRollback | null;
+}
+export type PermitRootLogin =
+  "yes" | "no" | "prohibit_password" | "forced_commands_only";
+export interface SshConfigUpdate {
+  port?: number | null;
+  permit_root_login?: PermitRootLogin | null;
+  password_authentication?: boolean | null;
+  pubkey_authentication?: boolean | null;
+  permit_empty_passwords?: boolean | null;
+  max_auth_tries?: number | null;
+  login_grace_time?: number | null;
+  x11_forwarding?: boolean | null;
+  allow_users?: string[] | null;
+  allow_groups?: string[] | null;
+}
+export interface EffectiveSshConfig {
+  ports: number[];
+  permit_root_login: string;
+  password_authentication: boolean;
+  pubkey_authentication: boolean;
+  permit_empty_passwords: boolean;
+  max_auth_tries: number;
+  login_grace_time: number;
+  x11_forwarding: boolean;
+  allow_users: string[];
+  allow_groups: string[];
+}
+export interface SshStatus {
+  installed: boolean;
+  source?: string;
+  managed_file?: string;
+  managed_exists?: boolean;
+  dropin_supported?: boolean;
+  dropin_files?: string[];
+  match_blocks?: boolean;
+  service_unit?: string | null;
+  service_active?: boolean;
+  socket_activated?: boolean;
+  effective?: EffectiveSshConfig | null;
+  effective_error?: string | null;
+  managed?: SshConfigUpdate;
+  directives?: string[];
+  warning?: string;
+  reason?: string;
+  management: boolean;
+  helper_available?: boolean;
+  pending_rollback: PendingRollback | null;
+}
 export type PackageAction =
   "refresh" | "upgrade" | "install" | "remove" | "purge" | "repair";
 export interface PackageUpdate {

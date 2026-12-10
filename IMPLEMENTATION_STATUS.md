@@ -1,7 +1,16 @@
 # Implementation status
 
-LinuxPilot 0.3.0 is an **incomplete, security-sensitive development release**.
+LinuxPilot 0.4.0 is an **incomplete, security-sensitive development release**.
 It does not yet satisfy the full product definition of done. Updated 2026-12-10.
+
+> **0.4.0 adds rollback-guarded UFW firewall and OpenSSH server management**
+> along with the calmer, neutral web interface restyle. Both UFW and OpenSSH
+> adapters target general Debian (12/13) and Ubuntu (22.04/24.04+) servers,
+> including clean unavailable states when `ufw` or `openssh-server` is not
+> installed and Ubuntu 24.04+ `ssh.socket` activation detection. See
+> [Firewall and SSH management (0.4.0)](#firewall-and-ssh-management-040).
+> Disposable VM integration tests covering real UFW and OpenSSH rollbacks on
+> fresh Debian/Ubuntu servers remain pending.
 
 > **0.3.0 adds APT package management** and was verified on Debian 12
 > (bookworm, arm64, Raspberry Pi) on 2026-12-10, including an upgrade from 0.2.0
@@ -10,13 +19,6 @@ It does not yet satisfy the full product definition of done. Updated 2026-12-10.
 > was verified on Debian 13 amd64 and Debian 12 arm64; see
 > [Linux account sign-in](#linux-account-sign-in-020). Ubuntu, upgrades from
 > 0.1.x and removal/purge are still untested.
-
-> **Unreleased:** the web interface was restyled after 0.3.0 (neutral palette,
-> plainer layout and wording, a compact overview and a single-column sign-in
-> page). The change is visual only; the API and permissions are unchanged. It
-> passes type checks, unit tests and the production build but has not yet been
-> run through the browser workflow on a real host, and
-> `docs/screenshots/overview.png` still shows the 0.3.0 design.
 
 ## Completed and verified
 
@@ -68,6 +70,48 @@ It does not yet satisfy the full product definition of done. Updated 2026-12-10.
   explicit opt-in and root).
 - MIT license, architecture/API/security/developer/install/configuration/testing/
   troubleshooting/release/dependency documentation; systemd/deb/CI sources.
+
+## Firewall and SSH management (0.4.0)
+
+- Timed dead-man's-switch rollback engine (`privileged-helper/src/rollback.rs`):
+  snapshots pre-change state to `/run/linuxpilot-rollback/<domain>.json` (root
+  `0700`/`0600`) and schedules a transient systemd timer
+  (`linuxpilot-rollback-firewall.timer` / `linuxpilot-rollback-ssh.timer`,
+  30–300 s, default 60 s) invoking `linuxpilot-helper --rollback <domain> <id>`
+  in a fresh root unit outside the helper sandbox. Confirmation removes the
+  snapshot before stopping the timer; explicit revert restores immediately.
+- Typed `firewall` operation (`firewall.manage`, administrative access only):
+  enable/disable UFW, set incoming/outgoing default policies, set logging level,
+  add typed allow/deny/reject/limit rules (validated port or `start:end` range,
+  protocol, optional IPv4/IPv6/CIDR source, safe comment), and delete numbered
+  rules. Read-only `GET /firewall` inspects live UFW status, defaults, logging,
+  IPv6, numbered rules and staged rules (when inactive) through the helper under
+  `LC_ALL=C LANG=C`, and returns a clean unavailable state when `ufw` is not
+  installed. Controlled by `firewall_management` in `/etc/linuxpilot/helper.toml`
+  (default `true`). `linuxpilot-helper.service` adds `CAP_NET_ADMIN CAP_NET_RAW`.
+- Typed `ssh_config` operation (`ssh.manage`, administrative access only):
+  inspects effective `sshd -T` settings, systemd `ssh.service`/`sshd.service`/
+  `ssh.socket` state, `Include /etc/ssh/sshd_config.d/*.conf` support and
+  `Match` blocks through the helper; writes managed overrides atomically to
+  `/etc/ssh/sshd_config.d/00-linuxpilot.conf` (taking precedence over
+  `50-cloud-init.conf` and later drop-ins), validates with `sshd -t` before
+  reloading, refuses lockout combinations (both password and pubkey auth off,
+  empty passwords on) and listening-port overrides on Ubuntu 24.04+ `ssh.socket`
+  hosts, and guards every change with timed rollback. Controlled by
+  `ssh_management` in `/etc/linuxpilot/helper.toml` (default `true`).
+- Dedicated Firewall and SSH pages with shared live countdown rollback banner
+  (Confirm changes / Revert now), SSH-rule warning before enabling UFW, and
+  `sshd -t` directive previews, styled in the neutral post-0.3.0 UI.
+- Separated **Overview** and **Monitoring** into distinct pages: Overview is a
+  lightweight operational health snapshot (attention banners, compact usage
+  strip, system identity, systemd/updates/UFW/OpenSSH health summary and
+  filesystems — without loading chart libraries), while Monitoring focuses on
+  live historical telemetry (selectable sample window, CPU & memory history
+  with avg/peak stats, network throughput history, load average history,
+  per-core CPU grid, hardware temperatures and network interface totals).
+
+Not yet run: real UFW rule mutations and OpenSSH daemon reloads/rollbacks inside
+disposable Debian 12/13 and Ubuntu 22.04/24.04 VMs; refreshed 0.4.0 screenshots.
 
 ## Package management (0.3.0)
 
@@ -187,7 +231,7 @@ and purge.
 - Recursive file/permission/ACL changes, validated sudo policies, and file
   revision history.
 - Job-progress WebSocket streaming (queued jobs use polling via `/jobs/{id}`).
-- Network configuration and connection rollback; firewall and SSH daemon config changes.
+- Network interface/route configuration and connection rollback.
 - Package rollback (Debian archives rarely keep older versions), held packages,
   repository management and unattended-upgrades configuration.
 - SMART, mounts/fsck/LVM/RAID administration; Docker lifecycle/resources/logs/images.

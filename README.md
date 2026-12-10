@@ -4,11 +4,13 @@ Native, self-hosted Linux server administration, built with Rust and React.
 LinuxPilot manages the machine it runs on. It needs no cloud service, Docker
 runtime, AI, or language model.
 
-**Development release:** monitoring, OS inspection, confined text-file workflows
-and APT package management work today. People sign in with Linux accounts, as in
-cockpit. 0.3.0 was built, tested, upgraded from 0.2.0 and exercised in the
-browser (including real package installs and removals) on Debian 12 (arm64);
-sign-in was also verified on Debian 13 (amd64).
+**Development release:** monitoring, OS inspection, confined text-file workflows,
+APT package management, and rollback-guarded UFW firewall and OpenSSH server
+configuration work today. People sign in with Linux accounts, as in
+cockpit. 0.4.0 adds UFW and OpenSSH management with timed automatic rollback
+plus a neutral UI restyle; 0.3.0 was verified in the browser (including real
+package installs and removals) on Debian 12 (arm64), and sign-in was also
+verified on Debian 13 (amd64).
 Most privileged administration has not yet been validated in disposable
 distribution integration tests. This is
 not a complete production release. See [implementation status](IMPLEMENTATION_STATUS.md)
@@ -26,9 +28,17 @@ and the [checkable plan](IMPLEMENTATION_PLAN.md) before installation.
   one collector, authenticated WebSocket updates, SQLite history and charts.
 - Real local Linux account/group inventory, process details, D-Bus systemd units
   and dependencies, bounded system journal queries and JSON export.
-- Network interfaces/routes/DNS/listeners and block-device trees. Selected SSH
-  directives, UFW status and Docker inventory when available to the OS identity.
-  No mock production data.
+- Network interfaces/routes/DNS/listeners and block-device trees. Docker
+  inventory when available to the OS identity. No mock production data.
+- Rollback-guarded UFW firewall management: read live rules, default policies,
+  IPv6 and logging state through the helper; add/delete typed rules, update
+  defaults/logging, and enable/disable UFW. Every change starts a transient
+  systemd rollback timer (30–300 s, default 60 s) that restores the pre-change
+  UFW snapshot automatically unless confirmed.
+- Rollback-guarded OpenSSH server management: inspect effective `sshd -T`
+  configuration and systemd service/`ssh.socket` activation; manage typed
+  overrides in `/etc/ssh/sshd_config.d/00-linuxpilot.conf` (validated with
+  `sshd -t` before reloading) with lockout guards and automatic timed rollback.
 - Package management with APT: refresh package lists, see pending and security
   updates, upgrade, install, remove and purge packages, and finish an interrupted
   dpkg run. Every transaction is previewed; the helper refuses one that would
@@ -47,7 +57,7 @@ and the [checkable plan](IMPLEMENTATION_PLAN.md) before installation.
   fixed set of typed account/group/service/process/file-permission operations,
   each checked against a live administrative session.
 
-Terminal, firewall/network/SSH changes, disk mutation, recursive ACLs, home
+Terminal, network interface/route changes, disk mutation, recursive ACLs, home
 directory moves and scheduled-job changes remain unavailable. Each
 corresponding interface explains its actual capability limits.
 
@@ -106,7 +116,7 @@ that configuration is not evidence of a completed ARM64 release.
 Review the package and status before installing:
 
 ```sh
-sudo scripts/install.sh target/packages/linuxpilot_0.3.0_amd64.deb
+sudo scripts/install.sh target/packages/linuxpilot_0.4.0_amd64.deb
 ```
 
 The API binds to loopback and runs as `linuxpilot`; the helper runs as root and

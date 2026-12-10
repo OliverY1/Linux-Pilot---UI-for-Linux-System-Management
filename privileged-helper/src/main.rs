@@ -1,9 +1,12 @@
 mod authorization;
+mod firewall;
 mod nss;
 mod operations;
 mod packages;
 mod pam;
+mod rollback;
 mod sessions;
+mod ssh;
 use authorization::Policy;
 use linuxpilot_shared::{
     AuthenticationResult, HelperRequest, HelperResponse, Identity, Operation, codes,
@@ -229,6 +232,8 @@ async fn dispatch(policy: &Policy, state: &State, request: HelperRequest) -> Hel
         HelperRequest::Status => completed(Some(serde_json::json!({
             "admin_groups": policy.admin_groups,
             "package_management": policy.package_management,
+            "firewall_management": policy.firewall_management,
+            "ssh_management": policy.ssh_management,
         }))),
         HelperRequest::Revoke { token } => {
             state.sessions.lock().unwrap().revoke(&token);
@@ -240,6 +245,14 @@ async fn dispatch(policy: &Policy, state: &State, request: HelperRequest) -> Hel
                 Err(e) => denied(codes::OPERATION_REJECTED, e.to_string()),
             }
         }
+        HelperRequest::FirewallStatus => match firewall::status(policy).await {
+            Ok(data) => completed(Some(data)),
+            Err(e) => denied(codes::OPERATION_REJECTED, e.to_string()),
+        },
+        HelperRequest::SshStatus => match ssh::status(policy).await {
+            Ok(data) => completed(Some(data)),
+            Err(e) => denied(codes::OPERATION_REJECTED, e.to_string()),
+        },
         HelperRequest::Operate { token, operation } => {
             let actor = match administrator(policy, state, &token) {
                 Ok(actor) => actor,
@@ -367,6 +380,9 @@ async fn main() -> anyhow::Result<()> {
         std::process::exit(code);
     }
     if let Some(result) = operations::signal_worker(&args) {
+        return result;
+    }
+    if let Some(result) = rollback::worker(&args).await {
         return result;
     }
     anyhow::ensure!(unsafe { libc::geteuid() } == 0, "Helper requires root");

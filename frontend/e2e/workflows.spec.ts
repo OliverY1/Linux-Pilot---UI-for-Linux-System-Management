@@ -120,7 +120,7 @@ test("Linux sign-in, limited and administrative access, and server administratio
     page.getByText("Live connection", { exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByRole("heading", { name: "Resource activity" }),
+    page.getByRole("heading", { name: "Server health" }),
   ).toBeVisible();
   // The sampling interval is a saved setting (this test sets it to 4 seconds
   // further down), so allow a few intervals for three frames.

@@ -675,6 +675,34 @@ pub fn validate(op: &Operation, policy: &Policy, actor: &str) -> anyhow::Result<
                 "Package management is turned off in the helper policy"
             );
         }
+        Operation::Firewall { .. } => {
+            anyhow::ensure!(
+                policy.firewall_management,
+                "Firewall management is turned off in the helper policy"
+            );
+        }
+        Operation::SshConfig { .. } => {
+            anyhow::ensure!(
+                policy.ssh_management,
+                "SSH daemon management is turned off in the helper policy"
+            );
+        }
+        Operation::ConfirmRollback { domain, .. } | Operation::RevertRollback { domain, .. } => {
+            match domain {
+                linuxpilot_shared::RollbackDomain::Firewall => {
+                    anyhow::ensure!(
+                        policy.firewall_management,
+                        "Firewall management is turned off in the helper policy"
+                    );
+                }
+                linuxpilot_shared::RollbackDomain::Ssh => {
+                    anyhow::ensure!(
+                        policy.ssh_management,
+                        "SSH daemon management is turned off in the helper policy"
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -835,6 +863,30 @@ pub async fn execute(
             return crate::packages::start(*action, packages, allow_removals, policy)
                 .await
                 .map(Some);
+        }
+        Operation::Firewall {
+            change,
+            rollback_seconds,
+        } => {
+            return crate::firewall::apply(change, *rollback_seconds, policy)
+                .await
+                .map(Some);
+        }
+        Operation::SshConfig {
+            settings,
+            rollback_seconds,
+        } => {
+            return crate::ssh::apply(settings, *rollback_seconds, policy)
+                .await
+                .map(Some);
+        }
+        Operation::ConfirmRollback { domain, id } => {
+            crate::rollback::confirm(*domain, id).await?;
+            return Ok(None);
+        }
+        Operation::RevertRollback { domain, id } => {
+            crate::rollback::revert(*domain, id).await?;
+            return Ok(None);
         }
         Operation::SetAdministrator { username, enabled } => {
             if *enabled {

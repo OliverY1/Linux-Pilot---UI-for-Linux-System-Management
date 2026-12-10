@@ -137,13 +137,43 @@ pub async fn storage(a: Auth) -> ApiResult<Json<Value>> {
     a.require("storage.read")?;
     Ok(Json(inventory::storage().await?))
 }
-pub async fn firewall(a: Auth) -> ApiResult<Json<Value>> {
+pub async fn firewall(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
     a.require("security.read")?;
-    Ok(Json(inventory::firewall().await?))
+    match helper::call(&s, HelperRequest::FirewallStatus).await {
+        Ok(resp) => Ok(Json(resp.data.unwrap_or_else(|| json!({})))),
+        Err(e) if e.1 == "helper_unavailable" => Ok(Json(json!({
+            "installed": null,
+            "backend": "ufw",
+            "active": false,
+            "management": false,
+            "helper_available": false,
+            "reason": "The LinuxPilot helper service is not running. Start linuxpilot-helper.service to inspect and manage UFW.",
+            "pending_rollback": null,
+        }))),
+        Err(e) => Err(e),
+    }
 }
-pub async fn ssh(a: Auth) -> ApiResult<Json<Value>> {
+pub async fn ssh(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
     a.require("ssh.read")?;
-    Ok(Json(inventory::ssh().await?))
+    match helper::call(&s, HelperRequest::SshStatus).await {
+        Ok(resp) => Ok(Json(resp.data.unwrap_or_else(|| json!({})))),
+        Err(e) if e.1 == "helper_unavailable" => match inventory::ssh().await {
+            Ok(mut fallback) => {
+                fallback["installed"] = json!(true);
+                fallback["management"] = json!(false);
+                fallback["helper_available"] = json!(false);
+                Ok(Json(fallback))
+            }
+            Err(_) => Ok(Json(json!({
+                "installed": false,
+                "management": false,
+                "helper_available": false,
+                "reason": "OpenSSH server is not installed or the LinuxPilot helper service is not running.",
+                "pending_rollback": null,
+            }))),
+        },
+        Err(e) => Err(e),
+    }
 }
 pub async fn docker(a: Auth) -> ApiResult<Json<Value>> {
     a.require("docker.read")?;
@@ -420,7 +450,7 @@ pub async fn operate_async(
 }
 pub async fn capabilities(a: Auth) -> Json<Value> {
     Json(
-        json!({"permissions":a.permissions,"username":a.username,"administrator":a.administrator,"can_administer":a.can_administer,"privileged_operations":"Require administrative access: a helper-issued token for a member of the administrator group","disabled":{"terminal":"PTY OS identity isolation has not been implemented","network_changes":"Connection rollback adapter pending","firewall_changes":"Timed rollback adapter pending","disk_changes":"Device identity and recovery guards pending","scheduler_changes":"Typed user-job adapter pending","docker_control":"Independent root-equivalent authorization pending","sudo_policies":"Restricted policy validation pending"}}),
+        json!({"permissions":a.permissions,"username":a.username,"administrator":a.administrator,"can_administer":a.can_administer,"privileged_operations":"Require administrative access: a helper-issued token for a member of the administrator group","disabled":{"terminal":"PTY OS identity isolation has not been implemented","network_changes":"Connection rollback adapter pending","disk_changes":"Device identity and recovery guards pending","scheduler_changes":"Typed user-job adapter pending","docker_control":"Independent root-equivalent authorization pending","sudo_policies":"Restricted policy validation pending"}}),
     )
 }
 pub async fn settings(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {

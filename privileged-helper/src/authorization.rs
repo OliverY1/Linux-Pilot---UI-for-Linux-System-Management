@@ -43,6 +43,12 @@ pub struct Policy {
     /// packages. Set to false to keep package changes off this server.
     #[serde(default = "enabled")]
     pub package_management: bool,
+    /// Whether administrators may change UFW firewall rules and state.
+    #[serde(default = "enabled")]
+    pub firewall_management: bool,
+    /// Whether administrators may change managed OpenSSH server overrides.
+    #[serde(default = "enabled")]
+    pub ssh_management: bool,
     /// Packages no transaction may remove, in addition to the built-in list
     /// (LinuxPilot, APT, dpkg, systemd, sudo, PAM, OpenSSH server and others).
     #[serde(default)]
@@ -148,6 +154,8 @@ pub fn test_policy(api_uid: u32, file_root: PathBuf) -> Policy {
         disallowed_users: default_disallowed_users(),
         socket: default_socket(),
         package_management: true,
+        firewall_management: true,
+        ssh_management: true,
         protected_packages: vec!["nginx".into()],
         legacy_grants: None,
     }
@@ -163,7 +171,12 @@ mod tests {
         assert!(!p.login_disallowed("alice"));
         assert!(p.is_admin_group("sudo") && !p.is_admin_group("adm"));
         assert_eq!(p.socket, Path::new(DEFAULT_SOCKET));
-        assert!(p.package_management && p.protected_packages.is_empty());
+        assert!(
+            p.package_management
+                && p.firewall_management
+                && p.ssh_management
+                && p.protected_packages.is_empty()
+        );
         p.validate().unwrap();
 
         let legacy: Policy = toml::from_str(

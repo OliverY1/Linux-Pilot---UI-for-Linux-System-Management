@@ -24,8 +24,9 @@ import {
 import { api, ApiError, setCsrf } from "../services/api";
 import type { Auth, AuthStatus } from "../types/api";
 import { AuthPage } from "../features/auth";
-const Dashboard = lazy(() =>
-  import("../features/dashboard").then((m) => ({ default: m.Dashboard })),
+import { Overview } from "../features/overview";
+const Monitoring = lazy(() =>
+  import("../features/monitoring").then((m) => ({ default: m.Monitoring })),
 );
 import {
   Processes,
@@ -35,7 +36,9 @@ import {
   Unsupported,
 } from "../features/administration";
 import { Files } from "../features/files";
+import { Firewall } from "../features/firewall";
 import { Packages } from "../features/packages";
+import { Ssh } from "../features/ssh";
 import { Inventory, LogViewer } from "../features/inventory";
 import { Settings, Security } from "../features/settings";
 import { Loading, Failure } from "../components/common";
@@ -207,7 +210,7 @@ function Layout({ auth, refresh }: { auth: Auth; refresh: () => void }) {
                   metrics.error ? (
                     <Failure error={metrics.error} />
                   ) : (
-                    <Dashboard metrics={metrics.data} />
+                    <Overview metrics={metrics.data} />
                   )
                 }
               />
@@ -217,7 +220,7 @@ function Layout({ auth, refresh }: { auth: Auth; refresh: () => void }) {
                   metrics.error ? (
                     <Failure error={metrics.error} />
                   ) : (
-                    <Dashboard metrics={metrics.data} monitoring />
+                    <Monitoring metrics={metrics.data} />
                   )
                 }
               />
@@ -229,22 +232,17 @@ function Layout({ auth, refresh }: { auth: Auth; refresh: () => void }) {
               <Route path="/services" element={<Services />} />
               <Route path="/logs" element={<LogViewer />} />
               <Route path="/packages" element={<Packages />} />
-              {(
-                [
-                  "network",
-                  "firewall",
-                  "storage",
-                  "ssh",
-                  "docker",
-                  "scheduler",
-                ] as const
-              ).map((kind) => (
-                <Route
-                  key={kind}
-                  path={`/${kind}`}
-                  element={<Inventory kind={kind} />}
-                />
-              ))}
+              <Route path="/firewall" element={<Firewall />} />
+              <Route path="/ssh" element={<Ssh />} />
+              {(["network", "storage", "docker", "scheduler"] as const).map(
+                (kind) => (
+                  <Route
+                    key={kind}
+                    path={`/${kind}`}
+                    element={<Inventory kind={kind} />}
+                  />
+                ),
+              )}
               <Route
                 path="/terminal"
                 element={

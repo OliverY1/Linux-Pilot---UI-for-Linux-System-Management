@@ -22,7 +22,7 @@ limitations are in IMPLEMENTATION_STATUS.md.
 - [x] Durable operation job ledger, background worker recovery, live journal logs, cursor pagination, and APT simulation preview/classification.
 - [x] Privileged APT transactions (refresh, upgrade, install, remove, purge, dpkg repair) with re-planned removal checks, transient systemd units and job recovery (0.3.0; verified on Debian 12 arm64).
 - [ ] OpenAPI schema generation.
-- [ ] Rollback-based firewall, network and SSH configuration.
+- [ ] Rollback-based firewall, network and SSH configuration (0.4.0: rollback-guarded UFW firewall and OpenSSH drop-in configuration implemented; network interface/route rollback pending).
 - [ ] Storage administration, complete Docker and typed scheduled jobs.
 - [ ] Restricted OS identity and PTY terminal lifecycle.
 - [ ] Second-factor sign-in, backup/restore UI.

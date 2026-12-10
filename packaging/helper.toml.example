@@ -22,6 +22,14 @@ services = []
 # purge and finishing an interrupted dpkg run. Set to false to turn it off.
 # package_management = true
 
+# Firewall management on the Firewall page (UFW rules, defaults, logging and
+# enable/disable with timed automatic rollback). Set to false to turn it off.
+# firewall_management = true
+
+# SSH daemon configuration on the SSH page (/etc/ssh/sshd_config.d/00-linuxpilot.conf,
+# validated with sshd -t and guarded by timed automatic rollback). Set to false to turn it off.
+# ssh_management = true
+
 # Packages no transaction may remove, in addition to the built-in list
 # (linuxpilot, apt, dpkg, libc6, systemd, dbus, sudo, PAM, login, passwd,
 # openssh-server and others). List what this server cannot run without.
