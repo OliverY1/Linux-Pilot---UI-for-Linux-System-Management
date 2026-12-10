@@ -49,6 +49,8 @@ mode 0600), read again for every request:
 | docker_management | false | Opt-in Docker container lifecycle control (`start`, `stop`, `restart`, `pause`, `unpause`, non-forced `rm`). Off by default because Docker access is root-equivalent |
 | scheduler_management | true | Whether administrators may create, edit, enable, disable, trigger or delete LinuxPilot-managed systemd timers (`linuxpilot-job-*`) |
 | storage_management | true | Whether administrators may mount, unmount, remount read-only, or TRIM non-protected filesystems |
+| terminal_enabled | true | Whether administrators may open an interactive browser PTY terminal running as their signed-in non-root Linux account |
+| terminal_idle_seconds | 900 | Idle timeout for browser terminal sessions in seconds (60–3600) |
 | protected_packages | [] | Packages no transaction may remove, in addition to the built-in list (LinuxPilot, APT, dpkg, libc, systemd, sudo, PAM, OpenSSH server and others) |
 
 The example is shipped as `/usr/share/linuxpilot/helper.toml.example`.

@@ -133,6 +133,7 @@ pub fn router(s: AppState) -> Router {
         .route("/docker", get(crate::api::docker))
         .route("/docker/containers/{id}/logs", get(crate::api::docker_logs))
         .route("/scheduler", get(crate::api::scheduler))
+        .route("/terminal/status", get(crate::api::terminal_status))
         .route("/security/overview", get(crate::api::security))
         .route("/files", get(crate::modules::filesystem::list))
         .route(
@@ -169,6 +170,7 @@ pub fn router(s: AppState) -> Router {
         .route("/jobs/{id}", get(crate::api::job_detail))
         .route("/ws/metrics", get(crate::websocket::metrics))
         .route("/ws/logs", get(crate::websocket::logs))
+        .route("/ws/terminal", get(crate::websocket::terminal))
         .fallback(|| async {
             ApiError(
                 StatusCode::NOT_FOUND,

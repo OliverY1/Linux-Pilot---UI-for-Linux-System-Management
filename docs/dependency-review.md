@@ -22,6 +22,12 @@ non-POSIX `rg` and `SIGPIPE` under `pipefail`), asserts `rsa` and `sqlx-mysql`
 remain absent from `cargo tree --workspace --locked --target all`, and runs
 unfiltered `cargo audit` with zero exclusions.
 
+In 0.7.0, the frontend added `@xterm/xterm` and `@xterm/addon-fit` (MIT-licensed,
+zero transitive dependencies, lazy-loaded only on `/terminal`) for the restricted
+browser PTY terminal; the Rust workspace added zero new crates (POSIX PTY syscalls
+use the existing `libc` and `tokio::io::unix::AsyncFd`). `npm audit --prefix frontend`
+reports zero known vulnerabilities.
+
 Primary references: [RustSec advisory database](https://rustsec.org/advisories/),
 [zbus 6 documentation](https://docs.rs/zbus/6.2.1/zbus/),
 [Vitest migration guide](https://vitest.dev/guide/migration/).

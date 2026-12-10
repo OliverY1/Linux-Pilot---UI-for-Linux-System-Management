@@ -2088,6 +2088,25 @@ select:user-invalid {
   width: auto;
   padding: 5px 8px;
 }
+.terminal-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+}
+.terminal-toolbar {
+  margin-bottom: 0;
+}
+.terminal-viewport {
+  width: 100%;
+  height: min(68vh, 640px);
+  min-height: 360px;
+  background: #12151a;
+  border-radius: 6px;
+  padding: 8px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+}
 @media (max-width: 900px) {
   .overview-grid {
     grid-template-columns: minmax(0, 1fr);

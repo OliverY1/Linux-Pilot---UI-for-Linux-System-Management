@@ -572,3 +572,8 @@ export interface StorageStatus {
   management: boolean;
   helper_available?: boolean;
 }
+export interface TerminalStatus {
+  enabled: boolean;
+  idle_seconds: number;
+  helper_available: boolean;
+}

@@ -10,6 +10,7 @@ mod scheduler;
 mod sessions;
 mod ssh;
 mod storage;
+mod terminal;
 mod userfs;
 use authorization::Policy;
 use linuxpilot_shared::{
@@ -33,12 +34,23 @@ const DENIAL_DELAY: Duration = if cfg!(test) {
 };
 const MAX_CONNECTIONS: usize = 16;
 
-#[derive(Default)]
 pub struct State {
     sessions: Mutex<sessions::AdminSessions>,
     throttle: Mutex<sessions::Throttle>,
     /// Root operations run one at a time.
     mutations: tokio::sync::Mutex<()>,
+    /// Concurrent interactive terminal sessions are strictly bounded.
+    terminals: Arc<tokio::sync::Semaphore>,
+}
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            sessions: Mutex::new(sessions::AdminSessions::default()),
+            throttle: Mutex::new(sessions::Throttle::default()),
+            mutations: tokio::sync::Mutex::new(()),
+            terminals: Arc::new(tokio::sync::Semaphore::new(terminal::MAX_TERMINAL_SESSIONS)),
+        }
+    }
 }
 fn denied(code: &str, message: impl Into<String>) -> HelperResponse {
     HelperResponse {
@@ -245,6 +257,8 @@ async fn dispatch(policy: &Policy, state: &State, request: HelperRequest) -> Hel
             "docker_management": policy.docker_management,
             "scheduler_management": policy.scheduler_management,
             "storage_management": policy.storage_management,
+            "terminal_enabled": policy.terminal_enabled,
+            "terminal_idle_seconds": policy.terminal_idle_seconds,
         }))),
         HelperRequest::Revoke { token } => {
             state.sessions.lock().unwrap().revoke(&token);
@@ -283,6 +297,10 @@ async fn dispatch(policy: &Policy, state: &State, request: HelperRequest) -> Hel
             };
             userfs::execute(&username, uid, action).await
         }
+        HelperRequest::TerminalOpen { .. } => denied(
+            codes::BAD_REQUEST,
+            "Terminal must be opened on a dedicated stream",
+        ),
         HelperRequest::Operate { token, operation } => {
             let (actor, _) = match administrator(policy, state, &token) {
                 Ok(actor) => actor,
@@ -346,6 +364,10 @@ pub async fn handle_connection(
     // Overwrite the raw request: it may contain a password.
     // SAFETY: zero bytes keep the String valid UTF-8.
     unsafe { line.as_bytes_mut().fill(0) };
+    if let HelperRequest::TerminalOpen { token, cols, rows } = request {
+        terminal::serve(stream, policy, state, &token, cols, rows).await;
+        return Ok(());
+    }
     let response = dispatch(policy, state, request).await;
     let mut response = serde_json::to_vec(&response)?;
     response.push(b'\n');
@@ -628,5 +650,53 @@ mod tests {
         // Mismatched SO_PEERCRED uid is rejected before reading.
         let wrong_peer = authorization::test_policy(uid.saturating_add(1), "/tmp".into());
         assert!(round_trip(&wrong_peer, &state, &request).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn terminal_open_enforces_policy_and_admin_token() {
+        let uid = unsafe { libc::geteuid() };
+        let state = State::default();
+
+        // Disabled by policy.
+        let mut disabled = authorization::test_policy(uid, "/tmp".into());
+        disabled.terminal_enabled = false;
+        let r = round_trip(
+            &disabled,
+            &state,
+            &line(&HelperRequest::TerminalOpen {
+                token: "f".repeat(64),
+                cols: 80,
+                rows: 24,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!r.ok);
+        assert_eq!(r.code, codes::OPERATION_REJECTED);
+
+        // Forged admin token is refused even when enabled.
+        let enabled = authorization::test_policy(uid, "/tmp".into());
+        let r = round_trip(
+            &enabled,
+            &state,
+            &line(&HelperRequest::TerminalOpen {
+                token: "f".repeat(64),
+                cols: 80,
+                rows: 24,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!r.ok);
+        assert_eq!(r.code, codes::ADMIN_SESSION_INVALID);
+
+        // Status exposes terminal policy flags.
+        let status = round_trip(&enabled, &state, &line(&HelperRequest::Status))
+            .await
+            .unwrap();
+        assert!(status.ok);
+        let data = status.data.unwrap();
+        assert_eq!(data["terminal_enabled"], true);
+        assert_eq!(data["terminal_idle_seconds"], 900);
     }
 }

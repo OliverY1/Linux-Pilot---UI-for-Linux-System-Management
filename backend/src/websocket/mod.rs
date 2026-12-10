@@ -1,6 +1,7 @@
 use crate::{
     app::AppState,
     auth::{self, Auth},
+    database,
     error::{ApiError, ApiQuery, ApiResult},
     modules::inventory,
 };
@@ -9,10 +10,12 @@ use axum::{
     http::HeaderMap,
     response::Response,
 };
+use linuxpilot_shared::{HelperRequest, HelperResponse};
 use serde::Deserialize;
+use serde_json::json;
 use std::process::Stdio;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
 };
 fn check_origin(s: &AppState, headers: &HeaderMap) -> ApiResult<()> {
@@ -162,5 +165,187 @@ pub async fn logs(
                 }
             }
             let _ = child.kill().await;
+        }))
+}
+#[derive(Deserialize)]
+pub struct TerminalQuery {
+    #[serde(default = "default_cols")]
+    pub cols: u16,
+    #[serde(default = "default_rows")]
+    pub rows: u16,
+}
+fn default_cols() -> u16 {
+    80
+}
+fn default_rows() -> u16 {
+    24
+}
+pub async fn terminal(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    auth: Auth,
+    ApiQuery(q): ApiQuery<TerminalQuery>,
+    ws: WebSocketUpgrade,
+) -> ApiResult<Response> {
+    auth.require("terminal.access")?;
+    check_origin(&s, &headers)?;
+    let token = auth.admin_token()?;
+    let cols = q.cols.clamp(20, 300);
+    let rows = q.rows.clamp(5, 120);
+    Ok(ws
+        .max_message_size(32 * 1024)
+        .max_frame_size(32 * 1024)
+        .on_upgrade(move |mut socket| async move {
+            let helper_stream = match tokio::net::UnixStream::connect(&s.config.helper_socket).await
+            {
+                Ok(stream) => stream,
+                Err(_) => {
+                    let msg = json!({
+                        "type": "error",
+                        "code": "helper_unavailable",
+                        "message": "The LinuxPilot helper service is not running."
+                    });
+                    let _ = socket.send(Message::Text(msg.to_string().into())).await;
+                    let _ = socket.send(Message::Close(None)).await;
+                    return;
+                }
+            };
+            if helper_stream.peer_cred().map(|c| c.uid()).unwrap_or(u32::MAX) != 0 {
+                let _ = socket.send(Message::Close(None)).await;
+                return;
+            }
+            let (read_half, mut write_half) = helper_stream.into_split();
+            let req = HelperRequest::TerminalOpen { token, cols, rows };
+            let Ok(mut payload) = serde_json::to_vec(&req) else {
+                let _ = socket.send(Message::Close(None)).await;
+                return;
+            };
+            payload.push(b'\n');
+            let wrote = write_half.write_all(&payload).await;
+            payload.fill(0);
+            if wrote.is_err() {
+                let _ = socket.send(Message::Close(None)).await;
+                return;
+            }
+            let mut helper_lines = BufReader::new(read_half).lines();
+            let first = match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                helper_lines.next_line(),
+            )
+            .await
+            {
+                Ok(Ok(Some(line))) => line,
+                _ => {
+                    let msg = json!({
+                        "type": "error",
+                        "code": "helper_closed",
+                        "message": "The helper did not open a terminal session."
+                    });
+                    let _ = socket.send(Message::Text(msg.to_string().into())).await;
+                    let _ = socket.send(Message::Close(None)).await;
+                    return;
+                }
+            };
+            let Ok(resp) = serde_json::from_str::<HelperResponse>(&first) else {
+                let _ = socket.send(Message::Close(None)).await;
+                return;
+            };
+            if !resp.ok {
+                if resp.code == "admin_session_invalid" {
+                    auth::forget_admin(&s, &auth.session_hash);
+                }
+                let msg = json!({
+                    "type": "error",
+                    "code": resp.code,
+                    "message": resp.message,
+                });
+                let _ = socket.send(Message::Text(msg.to_string().into())).await;
+                let _ = socket.send(Message::Close(None)).await;
+                return;
+            }
+
+            let ready = json!({
+                "type": "ready",
+                "username": resp.data.as_ref().and_then(|d| d["username"].as_str()).unwrap_or(&auth.username),
+                "shell": resp.data.as_ref().and_then(|d| d["shell"].as_str()).unwrap_or("/bin/sh"),
+                "idle_seconds": resp.data.as_ref().and_then(|d| d["idle_seconds"].as_u64()).unwrap_or(900),
+            });
+            if socket
+                .send(Message::Text(ready.to_string().into()))
+                .await
+                .is_err()
+            {
+                return;
+            }
+
+            let _ = database::audit(
+                &s.db,
+                Some(&auth.username),
+                "terminal.open",
+                &auth.username,
+                "ok",
+            )
+            .await;
+
+            let mut validation = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                tokio::select! {
+                    _ = validation.tick() => {
+                        if auth::from_hash(&s, &auth.session_hash)
+                            .await
+                            .and_then(|a| a.require("terminal.access"))
+                            .is_err()
+                        {
+                            let _ = socket.send(Message::Close(None)).await;
+                            break;
+                        }
+                    }
+                    line = helper_lines.next_line() => match line {
+                        Ok(Some(raw)) => {
+                            if tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                socket.send(Message::Text(raw.into())),
+                            )
+                            .await
+                            .map_or(true, |r| r.is_err())
+                            {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    },
+                    incoming = socket.recv() => match incoming {
+                        Some(Ok(Message::Text(text))) => {
+                            let clean = text.trim();
+                            if clean.is_empty()
+                                || clean.len() > 30 * 1024
+                                || clean.contains(['\n', '\r'])
+                            {
+                                continue;
+                            }
+                            let mut bytes = clean.as_bytes().to_vec();
+                            bytes.push(b'\n');
+                            if write_half.write_all(&bytes).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Ping(data))) => {
+                            let _ = socket.send(Message::Pong(data)).await;
+                        }
+                        Some(Ok(Message::Pong(_))) => {}
+                        _ => break,
+                    }
+                }
+            }
+
+            let _ = socket.send(Message::Close(None)).await;
+            let _ = database::audit(
+                &s.db,
+                Some(&auth.username),
+                "terminal.close",
+                &auth.username,
+                "ok",
+            )
+            .await;
         }))
 }

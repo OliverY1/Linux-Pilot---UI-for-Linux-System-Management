@@ -18,6 +18,9 @@ fn default_socket() -> PathBuf {
 fn enabled() -> bool {
     true
 }
+fn default_terminal_idle_seconds() -> u64 {
+    900
+}
 /// Root-owned helper configuration, reloaded for every connection so that
 /// changes (for example a new service allowlist) apply without a restart.
 #[derive(Deserialize)]
@@ -61,6 +64,13 @@ pub struct Policy {
     /// non-protected filesystems.
     #[serde(default = "enabled")]
     pub storage_management: bool,
+    /// Whether administrators may open an interactive PTY browser terminal
+    /// running as their own signed-in non-root Linux account.
+    #[serde(default = "enabled")]
+    pub terminal_enabled: bool,
+    /// Idle timeout for browser terminal sessions in seconds (60..=3600, default 900).
+    #[serde(default = "default_terminal_idle_seconds")]
+    pub terminal_idle_seconds: u64,
     /// Packages no transaction may remove, in addition to the built-in list
     /// (LinuxPilot, APT, dpkg, systemd, sudo, PAM, OpenSSH server and others).
     #[serde(default)]
@@ -146,6 +156,10 @@ impl Policy {
                 && self.socket.as_os_str().len() < 100,
             "socket must be an absolute path shorter than 100 bytes"
         );
+        anyhow::ensure!(
+            (60..=3600).contains(&self.terminal_idle_seconds),
+            "terminal_idle_seconds must be between 60 and 3600 seconds"
+        );
         Ok(())
     }
     /// Root and the configured accounts can never sign in, whatever PAM says.
@@ -171,6 +185,8 @@ pub fn test_policy(api_uid: u32, file_root: PathBuf) -> Policy {
         docker_management: false,
         scheduler_management: true,
         storage_management: true,
+        terminal_enabled: true,
+        terminal_idle_seconds: default_terminal_idle_seconds(),
         protected_packages: vec!["nginx".into()],
         legacy_grants: None,
     }
@@ -193,6 +209,8 @@ mod tests {
                 && !p.docker_management
                 && p.scheduler_management
                 && p.storage_management
+                && p.terminal_enabled
+                && p.terminal_idle_seconds == 900
                 && p.protected_packages.is_empty()
         );
         p.validate().unwrap();

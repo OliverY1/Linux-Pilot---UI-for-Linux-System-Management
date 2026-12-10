@@ -47,6 +47,15 @@ versioned migrations during startup. A migration failure prevents startup.
 Running services are restarted by package hooks; inspect journal errors after
 upgrade and review the helper policy's `services` list.
 
+### Upgrading from 0.6 to 0.7
+
+0.7 adds a restricted browser PTY terminal with OS identity mapping and idle timeouts:
+
+- No SQLite migration is required (`0004` remains the latest schema).
+- Administrators get `terminal.access` permission while administrative access is enabled.
+- `terminal_enabled` defaults to `true` and `terminal_idle_seconds` defaults to `900` (60–3600 s) in `/etc/linuxpilot/helper.toml`; set `terminal_enabled = false` to disable browser terminal access on a server.
+- Each terminal spawns a native POSIX PTY in Rust (`privileged-helper/src/terminal.rs`, zero new Rust crates) dropping privileges pre-exec (`setgroups` + `setgid` + `setuid` + `setsid` + `TIOCSCTTY`) strictly to the signed-in non-root Linux user (never root), with up to 4 concurrent sessions, 5-second session revalidation, and audit logging of open/close events without logging keystrokes or output.
+
 ### Upgrading from 0.5 to 0.6
 
 0.6 adds Storage administration, SMART disk health telemetry, and APT repository diagnostics/toggling:

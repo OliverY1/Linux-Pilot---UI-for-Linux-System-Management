@@ -1460,6 +1460,10 @@ pub enum HelperRequest {
     /// User-scoped home-directory filesystem action executed by a privilege-dropped
     /// worker running as the signed-in user identified by `token`.
     UserFs { token: String, action: UserFsAction },
+    /// Open an interactive PTY session running strictly as the signed-in Linux
+    /// user identified by `token` (never root). Upgrades the Unix socket stream
+    /// into a framed JSON-line PTY bridge until exit or idle timeout.
+    TerminalOpen { token: String, cols: u16, rows: u16 },
 }
 // Passwords and tokens must never reach logs through Debug formatting.
 impl std::fmt::Debug for HelperRequest {
@@ -1496,6 +1500,11 @@ impl std::fmt::Debug for HelperRequest {
             Self::UserFs { action, .. } => f
                 .debug_struct("UserFs")
                 .field("action", &action.kind())
+                .finish_non_exhaustive(),
+            Self::TerminalOpen { cols, rows, .. } => f
+                .debug_struct("TerminalOpen")
+                .field("cols", cols)
+                .field("rows", rows)
                 .finish_non_exhaustive(),
         }
     }

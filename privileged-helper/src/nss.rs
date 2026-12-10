@@ -18,6 +18,7 @@ pub struct Account {
     pub name: String,
     pub uid: u32,
     pub gid: u32,
+    pub home: String,
     pub shell: String,
 }
 fn owned(p: *const libc::c_char) -> String {
@@ -61,6 +62,7 @@ pub fn user_by_name(name: &str) -> anyhow::Result<Option<Account>> {
             name: owned(pwd.pw_name),
             uid: pwd.pw_uid,
             gid: pwd.pw_gid,
+            home: owned(pwd.pw_dir),
             shell: owned(pwd.pw_shell),
         }));
     }

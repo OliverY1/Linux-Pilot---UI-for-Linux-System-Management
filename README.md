@@ -7,8 +7,8 @@ runtime, AI, or language model.
 **Development release:** monitoring, OS inspection, confined text-file & home-directory workflows,
 APT package and repository management, rollback-guarded UFW firewall and OpenSSH server
 configuration, opt-in Docker inspection/control, typed systemd scheduled
-user jobs, and SMART storage/mount administration work today. People sign in with Linux accounts, as in cockpit.
-0.6.0 adds SMART disk health telemetry, `/etc/fstab` & mount administration, and APT repository diagnostics/toggling; 0.5.0 adds helper-backed Docker inspection/control and typed non-root systemd
+user jobs, SMART storage/mount administration, and a restricted non-root browser PTY terminal work today. People sign in with Linux accounts, as in cockpit.
+0.7.0 adds the restricted browser PTY terminal (native Rust POSIX PTY, OS identity mapping, idle timeouts, xterm.js UI); 0.6.0 adds SMART disk health telemetry, `/etc/fstab` & mount administration, and APT repository diagnostics/toggling; 0.5.0 adds helper-backed Docker inspection/control and typed non-root systemd
 scheduled tasks; 0.3.0 was verified in the browser (including real package
 installs and removals) on Debian 12 (arm64), and sign-in was also verified on
 Debian 13 (amd64).
@@ -68,7 +68,7 @@ and the [checkable plan](IMPLEMENTATION_PLAN.md) before installation.
   fixed set of typed account/group/service/process/file-permission operations,
   each checked against a live administrative session.
 
-Terminal, network interface/route changes, disk mutation, recursive ACLs and home
+Network interface/route changes, recursive ACLs and home
 directory moves remain unavailable. Each corresponding interface explains its
 actual capability limits.
 
@@ -127,7 +127,7 @@ that configuration is not evidence of a completed ARM64 release.
 Review the package and status before installing:
 
 ```sh
-sudo scripts/install.sh target/packages/linuxpilot_0.6.0_amd64.deb
+sudo scripts/install.sh target/packages/linuxpilot_0.7.0_amd64.deb
 ```
 
 The API binds to loopback and runs as `linuxpilot`; the helper runs as root and

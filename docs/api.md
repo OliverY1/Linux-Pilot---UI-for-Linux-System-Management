@@ -58,7 +58,7 @@ Permissions with limited access: `system.read`, `processes.read`, `users.read`,
 `groups.read`, `services.read`, `network.read`, `storage.read`, `packages.read`,
 `ssh.read`, `scheduler.read`, `security.read`. Administrative access adds
 `logs.read`, `files.read`, `files.write`, `permissions.read`, `permissions.manage`,
-`docker.read`, `docker.manage`, `scheduler.manage`, `storage.manage`, `audit.read`, `settings.manage`, `processes.manage`,
+`docker.read`, `docker.manage`, `scheduler.manage`, `storage.manage`, `terminal.access`, `audit.read`, `settings.manage`, `processes.manage`,
 `services.manage`, `packages.manage`, `firewall.manage`, `ssh.manage`,
 `users.create`, `users.modify`, `users.delete`, `groups.manage`.
 
@@ -87,6 +87,7 @@ Permissions with limited access: `system.read`, `processes.read`, `users.read`,
 | /docker | docker.read | Helper-backed Docker engine inventory (version, containers, images, volumes, networks, opt-in `management` flag) |
 | /docker/containers/{id}/logs | docker.read | Bounded stdout/stderr logs for one container (`?tail=1..500`, default 200, capped at 32 KiB) |
 | /scheduler | scheduler.read | Systemd timer inventory (schedule, next/last run, target unit, enabled state) and LinuxPilot-managed job metadata |
+| /terminal/status | system.read | Whether interactive browser terminal sessions are enabled (`enabled`), idle timeout (`idle_seconds`), and `helper_available` |
 | /security/overview | security.read | Explained deterministic findings, UID 0 accounts |
 | /files?path=.&scope=managed | files.read | Up to 2000 entries with name, directory, symlink, size, mode, uid, gid and `modified` (Unix seconds). `scope` is `managed` (default, server `file_root`) or `home` (signed-in user's Linux home directory via privilege-dropped helper worker) |
 | /files/content?path=relative&scope=managed | files.read | UTF-8 text up to 1 MiB and SHA-256 digest |
@@ -233,8 +234,16 @@ clients should fall back to polling and reconnect with backoff.
 `/ws/logs` requires a valid session cookie, `logs.read`, and exact browser Origin,
 with optional `unit`, `priority`, and `boot` filters. It streams new `journalctl -f`
 entries, revalidates sessions every five seconds, and enforces 16 live slots.
-Terminal and job-progress WebSockets are not implemented; poll `/jobs/{id}` for
-package transaction progress.
+`/ws/terminal` requires a valid session cookie, `terminal.access` (administrative
+access), a live helper administrator token, and exact browser Origin, with optional
+`cols` (20–300) and `rows` (5–120). The helper opens a POSIX PTY running strictly
+as the signed-in non-root Linux user (never root), enforces up to 4 concurrent
+sessions and a configurable idle timeout (default 15 minutes), revalidates session
+and administrative access every five seconds, and bridges framed JSON
+`input`/`resize`/`output`/`exit` messages. Session open and close are audited
+without logging keystrokes or terminal output.
+Job-progress WebSockets are not implemented; poll `/jobs/{id}` for package
+transaction progress.
 
 ## Contracts
 

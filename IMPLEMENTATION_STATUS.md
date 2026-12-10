@@ -1,7 +1,16 @@
 # Implementation status
 
-LinuxPilot 0.6.0 is an **incomplete, security-sensitive development release**.
+LinuxPilot 0.7.0 is an **incomplete, security-sensitive development release**.
 It does not yet satisfy the full product definition of done. Updated 2026-12-10.
+
+> **0.7.0 adds a Restricted Browser PTY Terminal with OS Identity Mapping & Idle Timeouts**
+> implemented natively in Rust (`privileged-helper/src/terminal.rs` using POSIX
+> `posix_openpt`/`grantpt`/`unlockpt`/`ptsname_r`/`AsyncFd`, zero new Rust crates)
+> and lazy-loaded `@xterm/xterm` on `/terminal`. Sessions require active
+> administrative access (`terminal.access`), drop privileges pre-exec strictly to
+> the signed-in non-root Linux account (never root), enforce a configurable idle
+> timeout (default 15 minutes, 60–3600 s) and max 4 concurrent sessions, and
+> audit session open/close without logging keystrokes or terminal output.
 
 > **0.6.0 adds Storage Administration, SMART Disk Health & APT Repository Management**
 > for general Debian (12/13) and Ubuntu (22.04/24.04+) servers. The Storage page
@@ -282,7 +291,6 @@ and purge.
 - Package rollback (Debian archives rarely keep older versions), held packages,
   repository management and unattended-upgrades configuration.
 - SMART, mounts/fsck/LVM/RAID administration; Docker image pulls/compose/exec.
-- Restricted PTY web terminal.
 - Backup/restore UI and automation; signed releases/automatic updater.
 - Generated OpenAPI/TypeScript contracts; current contracts are hand maintained.
 - Fresh Debian/Ubuntu and ARM64/Raspberry Pi OS installation/integration matrix.
@@ -346,7 +354,7 @@ and purge.
    including a full upgrade and a LinuxPilot self-upgrade from a local APT
    repository.
 5. Implement timed rollback and recovery confirmation for firewall/network/SSH.
-6. Finish typed user scheduling and Docker capability policy; implement terminal
-   only after restricted OS identity mapping and session lifecycle tests exist.
+6. Verify the restricted PTY browser terminal, Docker management, SMART/mount
+   administration, and scheduled tasks inside disposable Debian/Ubuntu VMs.
 7. Add second-factor sign-in, generated contracts,
    configuration backup/restore, external audit sink and signed release tooling.

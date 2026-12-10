@@ -153,7 +153,7 @@ export const groups: {
         path: "/terminal",
         label: "Terminal",
         icon: SquareTerminal,
-        description: "Not available yet.",
+        description: "Interactive non-root login shell with idle timeout.",
       },
     ],
   },

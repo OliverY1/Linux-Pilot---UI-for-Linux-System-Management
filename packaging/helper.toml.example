@@ -44,6 +44,12 @@ services = []
 # Core OS mounts (/, /boot, /etc, /usr, /var, /home, etc.) are always protected.
 # storage_management = true
 
+# Restricted browser PTY terminal on the Terminal page. Runs strictly as the
+# signed-in non-root Linux administrator account (never root) with an idle
+# timeout (60..=3600 seconds, default 900). Set terminal_enabled = false to disable.
+# terminal_enabled = true
+# terminal_idle_seconds = 900
+
 # Packages no transaction may remove, in addition to the built-in list
 # (linuxpilot, apt, dpkg, libc6, systemd, dbus, sudo, PAM, login, passwd,
 # openssh-server and others). List what this server cannot run without.

@@ -147,6 +147,25 @@ pub async fn storage(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value
         Err(e) => Err(e),
     }
 }
+pub async fn terminal_status(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
+    a.require("system.read")?;
+    match helper::call(&s, HelperRequest::Status).await {
+        Ok(resp) => {
+            let d = resp.data.unwrap_or_else(|| json!({}));
+            Ok(Json(json!({
+                "enabled": d["terminal_enabled"].as_bool().unwrap_or(false),
+                "idle_seconds": d["terminal_idle_seconds"].as_u64().unwrap_or(900),
+                "helper_available": true,
+            })))
+        }
+        Err(e) if e.1 == "helper_unavailable" => Ok(Json(json!({
+            "enabled": false,
+            "idle_seconds": 900,
+            "helper_available": false,
+        }))),
+        Err(e) => Err(e),
+    }
+}
 pub async fn firewall(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
     a.require("security.read")?;
     match helper::call(&s, HelperRequest::FirewallStatus).await {
@@ -513,7 +532,7 @@ pub async fn operate_async(
 }
 pub async fn capabilities(a: Auth) -> Json<Value> {
     Json(
-        json!({"permissions":a.permissions,"username":a.username,"administrator":a.administrator,"can_administer":a.can_administer,"privileged_operations":"Require administrative access: a helper-issued token for a member of the administrator group","disabled":{"terminal":"PTY OS identity isolation has not been implemented","network_changes":"Connection rollback adapter pending","disk_changes":"Device identity and recovery guards pending","sudo_policies":"Restricted policy validation pending"}}),
+        json!({"permissions":a.permissions,"username":a.username,"administrator":a.administrator,"can_administer":a.can_administer,"privileged_operations":"Require administrative access: a helper-issued token for a member of the administrator group","disabled":{"network_changes":"Connection rollback adapter pending","disk_changes":"Device identity and recovery guards pending","sudo_policies":"Restricted policy validation pending"}}),
     )
 }
 pub async fn settings(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {

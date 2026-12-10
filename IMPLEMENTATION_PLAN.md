@@ -24,6 +24,6 @@ limitations are in IMPLEMENTATION_STATUS.md.
 - [ ] OpenAPI schema generation.
 - [ ] Rollback-based firewall, network and SSH configuration (0.4.0: rollback-guarded UFW firewall and OpenSSH drop-in configuration implemented; network interface/route rollback pending).
 - [x] Storage administration, complete Docker and typed scheduled jobs (0.5.0: Docker & systemd scheduled jobs; 0.6.0: SMART disk health, `/etc/fstab` & active mount inspection, and safe mount/unmount/remount-ro/TRIM actions).
-- [ ] Restricted OS identity and PTY terminal lifecycle.
+- [x] Restricted OS identity and PTY terminal lifecycle (0.7.0: native Rust POSIX PTY engine in `privileged-helper`, `/ws/terminal` WebSocket bridge with 5s session revalidation, configurable idle timeout, max 4 sessions, and lazy-loaded xterm.js UI).
 - [ ] Second-factor sign-in, backup/restore UI.
 - [ ] Independent security review, signed releases and final production validation.

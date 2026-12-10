@@ -380,6 +380,7 @@ async fn protects_every_inventory_route() {
         "/ssh",
         "/docker",
         "/scheduler",
+        "/terminal/status",
         "/security/overview",
         "/files",
         "/files/acl?path=missing",
@@ -392,6 +393,7 @@ async fn protects_every_inventory_route() {
         "/capabilities",
         "/auth/me",
         "/ws/logs",
+        "/ws/terminal",
     ] {
         assert_eq!(
             f.call("GET", path, None, Value::Null).await.0,
@@ -1432,4 +1434,63 @@ async fn docker_and_scheduler_endpoints_enforce_permissions_and_validation() {
             .0,
         StatusCode::BAD_REQUEST
     );
+}
+#[tokio::test]
+async fn terminal_status_and_ws_require_auth_admin_and_origin() {
+    let f = Fixture::new().await;
+    let viewer = f.session(Limited).await;
+    let admin = f.session(Administrative).await;
+
+    // /terminal/status works for limited sessions and degrades gracefully without helper.
+    let (status, body) = f
+        .call("GET", "/terminal/status", Some(&viewer), Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["helper_available"], false);
+    assert_eq!(body["enabled"], false);
+
+    // /capabilities no longer lists terminal as disabled.
+    let (cap_status, caps) = f
+        .call("GET", "/capabilities", Some(&admin), Value::Null)
+        .await;
+    assert_eq!(cap_status, StatusCode::OK);
+    assert!(caps["disabled"].get("terminal").is_none());
+
+    // Bind an ephemeral listener so hyper attaches OnUpgrade for WebSocketUpgrade.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = f.app.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    async fn ws_upgrade_status(addr: std::net::SocketAddr, cookie: &str, origin: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let raw = format!(
+            "GET /api/v1/ws/terminal?cols=80&rows=24 HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Cookie: {cookie}\r\n\
+             Origin: {origin}\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        conn.write_all(raw.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = conn.read(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf[..n])
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string()
+    }
+    // /ws/terminal refuses limited sessions before WebSocket upgrade.
+    let limited_line = ws_upgrade_status(addr, &viewer.0, "http://127.0.0.1:8080").await;
+    assert!(limited_line.contains("403"), "got: {limited_line}");
+
+    // /ws/terminal refuses forged Origin even for an administrator.
+    let bad_origin_line = ws_upgrade_status(addr, &admin.0, "https://evil.example").await;
+    assert!(bad_origin_line.contains("403"), "got: {bad_origin_line}");
+    server.abort();
 }

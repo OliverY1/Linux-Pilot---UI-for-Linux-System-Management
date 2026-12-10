@@ -28,13 +28,10 @@ import { Overview } from "../features/overview";
 const Monitoring = lazy(() =>
   import("../features/monitoring").then((m) => ({ default: m.Monitoring })),
 );
-import {
-  Processes,
-  Users,
-  Groups,
-  Services,
-  Unsupported,
-} from "../features/administration";
+const Terminal = lazy(() =>
+  import("../features/terminal").then((m) => ({ default: m.Terminal })),
+);
+import { Processes, Users, Groups, Services } from "../features/administration";
 import { Files } from "../features/files";
 import { Docker } from "../features/docker";
 import { Firewall } from "../features/firewall";
@@ -244,12 +241,7 @@ function Layout({ auth, refresh }: { auth: Auth; refresh: () => void }) {
               <Route path="/scheduler" element={<Scheduler />} />
               <Route path="/network" element={<Inventory kind="network" />} />
               <Route path="/storage" element={<Storage />} />
-              <Route
-                path="/terminal"
-                element={
-                  <Unsupported reason="The PTY adapter, restricted OS identity mapping, idle timeouts, and terminal-specific authorization have not yet been implemented." />
-                }
-              />
+              <Route path="/terminal" element={<Terminal />} />
               <Route path="/security" element={<Security />} />
               <Route path="/settings" element={<Settings />} />
               <Route
