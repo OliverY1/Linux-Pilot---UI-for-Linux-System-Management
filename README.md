@@ -17,7 +17,7 @@ distribution integration tests. This is
 not a complete production release. See [implementation status](IMPLEMENTATION_STATUS.md)
 and the [checkable plan](IMPLEMENTATION_PLAN.md) before installation.
 
-![Real dashboard captured by Playwright on a development Linux host](docs/screenshots/overview.png)
+![LinuxPilot 0.7.0 Overview with administrative access, captured by Playwright on a real Linux Mint 22.3 host](docs/screenshots/overview.png)
 
 ## Implemented capabilities
 
