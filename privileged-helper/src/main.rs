@@ -399,8 +399,7 @@ async fn bind_socket(policy: &Policy) -> anyhow::Result<tokio::net::UnixListener
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o660))?;
     Ok(listener)
 }
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if let Some(code) = pam::worker(&args) {
         std::process::exit(code);
@@ -411,6 +410,12 @@ async fn main() -> anyhow::Result<()> {
     if let Some(result) = userfs::worker(&args) {
         return result;
     }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main(args))
+}
+async fn async_main(args: Vec<String>) -> anyhow::Result<()> {
     if let Some(result) = rollback::worker(&args).await {
         return result;
     }

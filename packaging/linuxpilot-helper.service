@@ -26,6 +26,11 @@ RestrictAddressFamilies=AF_UNIX AF_NETLINK
 # against a live administrative session and the policy; never add a generic
 # command operation. PAM or NSS modules that talk to the network directly
 # (pam_ldap without sssd) need AF_INET and AF_INET6 added through a drop-in.
+# Keep CAP_SETUID in the effective set alongside NoNewPrivileges=true and
+# seccomp filters (systemd 255+ drops CAP_SETUID from CapEff otherwise), so
+# user-scoped workers (--fs-worker, --signal-worker) can drop privileges to the
+# signed-in user before exec. The kernel clears CapEff/CapPrm/CapAmb on setuid.
+AmbientCapabilities=CAP_SETUID
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_KILL CAP_SETGID CAP_SETUID CAP_AUDIT_WRITE CAP_NET_ADMIN CAP_NET_RAW
 
 [Install]

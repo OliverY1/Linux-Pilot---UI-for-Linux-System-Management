@@ -2,11 +2,12 @@
 //!
 //! Instead of accessing a user's home directory as root or as the `linuxpilot`
 //! service account, the helper spawns a short-lived child process
-//! (`linuxpilot-helper --fs-worker <user> <uid> <gid> <home>`) that irrevocably
-//! drops privileges (`initgroups` + `setgid` + `setuid`) to the signed-in Linux
-//! user identified by the live administrator token. The Linux kernel then
-//! enforces real Unix DAC permissions, group memberships and ownership, while
-//! `cap_std::fs::Dir` confines every path inside that user's home directory.
+//! (`linuxpilot-helper --fs-worker <user> <uid> <gid> <home>`) after
+//! irrevocably dropping privileges (`setgroups` + `setgid` + `setuid`) in
+//! `pre_exec` to the signed-in Linux user identified by the live administrator
+//! token. The Linux kernel then enforces real Unix DAC permissions, group
+//! memberships and ownership, while `cap_std::fs::Dir` confines every path
+//! inside that user's home directory.
 use cap_std::fs::{OpenOptions, OpenOptionsExt, PermissionsExt};
 use linuxpilot_shared::{
     HelperResponse, UserFsAction, base64_decode, base64_encode, codes, valid_name,
@@ -182,7 +183,8 @@ pub fn run_action_in_dir(
             if let Err(e) = validate_rel(&path) {
                 return e;
             }
-            let dir = match root.open_dir(&path) {
+            let dir_rel = if path.is_empty() { "." } else { &path };
+            let dir = match root.open_dir(dir_rel) {
                 Ok(d) => d,
                 Err(e) => return map_io_error(e),
             };
@@ -443,12 +445,49 @@ fn lookup_user_home(username: &str, expected_uid: u32) -> anyhow::Result<(u32, u
     Ok((pwd.pw_uid, pwd.pw_gid, home))
 }
 
+fn lookup_user_groups(username: &str, gid: u32) -> Vec<u32> {
+    let Ok(c_name) = CString::new(username) else {
+        return vec![gid];
+    };
+    let mut ngroups: libc::c_int = 64;
+    let mut groups = vec![0 as libc::gid_t; ngroups as usize];
+    // SAFETY: `groups` has capacity `ngroups`.
+    let rc = unsafe {
+        libc::getgrouplist(
+            c_name.as_ptr(),
+            gid as libc::gid_t,
+            groups.as_mut_ptr(),
+            &mut ngroups,
+        )
+    };
+    if rc < 0 && ngroups > 0 && ngroups <= 256 {
+        groups.resize(ngroups as usize, 0);
+        let rc2 = unsafe {
+            libc::getgrouplist(
+                c_name.as_ptr(),
+                gid as libc::gid_t,
+                groups.as_mut_ptr(),
+                &mut ngroups,
+            )
+        };
+        if rc2 >= 0 {
+            groups.truncate(ngroups as usize);
+            return groups;
+        }
+    } else if rc >= 0 {
+        groups.truncate(ngroups as usize);
+        return groups;
+    }
+    vec![gid]
+}
+
 /// Spawn a privilege-dropped worker as the authenticated user to run `action`.
 pub async fn execute(username: &str, expected_uid: u32, action: UserFsAction) -> HelperResponse {
     let (uid, gid, home) = match lookup_user_home(username, expected_uid) {
         Ok(v) => v,
         Err(e) => return err_resp(codes::OPERATION_REJECTED, e.to_string()),
     };
+    let groups = lookup_user_groups(username, gid);
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => return err_resp(codes::OPERATION_REJECTED, e.to_string()),
@@ -457,23 +496,41 @@ pub async fn execute(username: &str, expected_uid: u32, action: UserFsAction) ->
         Ok(v) => v,
         Err(_) => return err_resp(codes::BAD_REQUEST, "Could not encode filesystem request"),
     };
-    let mut child = match Command::new(exe)
-        .args([
-            "--fs-worker",
-            username,
-            &uid.to_string(),
-            &gid.to_string(),
-            &home.to_string_lossy(),
-        ])
-        .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .env("LC_ALL", "C")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-    {
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "--fs-worker",
+        username,
+        &uid.to_string(),
+        &gid.to_string(),
+        &home.to_string_lossy(),
+    ])
+    .env_clear()
+    .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+    .env("LC_ALL", "C")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+    // Drop privileges in the single-threaded forked child before execve,
+    // avoiding multi-threaded setuid failures under systemd sandboxing.
+    if unsafe { libc::geteuid() } == 0 {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.as_std_mut().pre_exec(move || {
+                if libc::setgroups(groups.len(), groups.as_ptr()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::setgid(gid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::setuid(uid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             return err_resp(
@@ -491,18 +548,30 @@ pub async fn execute(username: &str, expected_uid: u32, action: UserFsAction) ->
         );
     }
     let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
     let result = tokio::time::timeout(Duration::from_secs(20), async {
         let mut buf = Vec::new();
-        let mut reader = stdout.take((MAX_WORKER_RESPONSE + 1) as u64);
-        reader.read_to_end(&mut buf).await?;
+        let mut err_buf = Vec::new();
+        let mut out_reader = stdout.take((MAX_WORKER_RESPONSE + 1) as u64);
+        let mut err_reader = stderr.take(4096);
+        let (r1, r2) = tokio::join!(
+            out_reader.read_to_end(&mut buf),
+            err_reader.read_to_end(&mut err_buf)
+        );
+        r1?;
+        r2?;
         let status = child.wait().await?;
-        Ok::<_, anyhow::Error>((buf, status))
+        Ok::<_, anyhow::Error>((buf, err_buf, status))
     })
     .await;
-    let Ok(Ok((buf, status))) = result else {
+    let Ok(Ok((buf, err_buf, status))) = result else {
         return err_resp(codes::OPERATION_REJECTED, "Filesystem worker timed out");
     };
     if !status.success() || buf.len() > MAX_WORKER_RESPONSE {
+        let detail = String::from_utf8_lossy(&err_buf);
+        if !detail.trim().is_empty() {
+            tracing::warn!(user = username, detail = %detail.trim(), "filesystem worker failed");
+        }
         return err_resp(codes::OPERATION_REJECTED, "Filesystem worker failed");
     }
     serde_json::from_slice::<HelperResponse>(&buf)
@@ -537,20 +606,11 @@ fn run_worker(args: &[String]) -> anyhow::Result<()> {
         valid_name(username) && (1000..65534).contains(&uid) && gid != 0,
         "Refusing non-regular user identity"
     );
-    let c_user = CString::new(username.as_str())?;
-    // SAFETY: irrevocably drop all root privileges to the signed-in user before touching files.
+    // SAFETY: privileges were already dropped pre-exec; refuse to ever run as root.
     unsafe {
-        if libc::geteuid() == 0 {
-            anyhow::ensure!(
-                libc::initgroups(c_user.as_ptr(), gid as libc::gid_t) == 0,
-                "initgroups failed"
-            );
-            anyhow::ensure!(libc::setgid(gid) == 0, "setgid failed");
-            anyhow::ensure!(libc::setuid(uid) == 0, "setuid failed");
-        }
         anyhow::ensure!(
-            libc::geteuid() == uid && libc::getuid() == uid,
-            "Failed to drop privileges"
+            libc::geteuid() == uid && libc::getuid() == uid && libc::geteuid() != 0,
+            "Filesystem worker must run unprivileged as the target user"
         );
         libc::umask(0o022);
     }
@@ -643,6 +703,14 @@ mod tests {
         assert!(listed.ok);
         assert_eq!(listed.data.as_ref().unwrap()["scope"], "home");
         assert_eq!(listed.data.as_ref().unwrap()["entries"][0]["name"], "docs");
+
+        let listed_empty =
+            run_action_in_dir(&dir, tmp.path(), UserFsAction::List { path: "".into() });
+        assert!(listed_empty.ok);
+        assert_eq!(
+            listed_empty.data.as_ref().unwrap()["entries"][0]["name"],
+            "docs"
+        );
 
         let dl = run_action_in_dir(
             &dir,
