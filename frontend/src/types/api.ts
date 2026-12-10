@@ -130,6 +130,9 @@ export interface OperationJob {
   message: string | null;
   created_at: number;
   finished_at: number | null;
+  /** Package transactions: the transient systemd unit and its output. */
+  transaction?: string | null;
+  output?: string | null;
 }
 export interface LogEntry {
   timestamp: string;
@@ -154,6 +157,7 @@ export interface Capabilities {
   privileged_operations: string;
   disabled: Record<string, string>;
 }
+export type RecordValue = Record<string, JsonValue>;
 export type JsonValue =
   string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 export type AclSubjectType = "user" | "group" | "mask" | "other";
@@ -203,4 +207,47 @@ export type Operation =
     }
   | { operation: "chmod"; path: string; mode: number }
   | { operation: "chown"; path: string; uid: number; gid: number }
-  | { operation: "set_acl"; path: string; entries: AclEntry[] };
+  | { operation: "set_acl"; path: string; entries: AclEntry[] }
+  | {
+      operation: "packages";
+      action: PackageAction;
+      packages: string[];
+      /** Removals the administrator saw in the preview; nothing else may go. */
+      allow_removals: string[];
+    };
+export type PackageAction =
+  "refresh" | "upgrade" | "install" | "remove" | "purge" | "repair";
+export interface PackageUpdate {
+  name: string;
+  current: string;
+  candidate: string;
+  origin: string;
+  security: boolean;
+}
+export interface PackageUpdates {
+  updates: PackageUpdate[];
+  total: number;
+  security_count: number;
+  source: string;
+  /** Unix time of the newest package list, or null. */
+  lists_updated: number | null;
+  reboot_required: boolean;
+  reboot_packages: string[];
+  /** An earlier dpkg run stopped before it finished. */
+  interrupted: boolean;
+  /** Why APT could not simulate an upgrade, if it could not. */
+  error: string | null;
+  /** The helper policy allows package transactions. */
+  management: boolean;
+}
+export interface PackagePreview {
+  action: string;
+  packages: string[];
+  install_or_upgrade: PackageUpdate[];
+  remove: { name: string; current: string }[];
+  security_count: number;
+  summary: string;
+  /** Protected packages the transaction would remove: it will be refused. */
+  protected: string[];
+  output: string;
+}

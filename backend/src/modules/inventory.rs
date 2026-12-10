@@ -1,6 +1,8 @@
 use crate::error::{ApiError, ApiResult};
+pub use linuxpilot_shared::valid_package_name;
+use linuxpilot_shared::{MAX_TRANSACTION_PACKAGES, PROTECTED_PACKAGES};
 use serde_json::{Value, json};
-use std::process::Stdio;
+use std::{path::Path, process::Stdio};
 use tokio::{io::AsyncReadExt, process::Command};
 /// Fixed executable/argument invocations only. Output, time and stderr are bounded.
 pub async fn command(path: &str, args: &[&str]) -> ApiResult<String> {
@@ -91,9 +93,7 @@ pub async fn packages(search: &str) -> ApiResult<Value> {
         })
         .collect();
     let count = all.len();
-    Ok(
-        json!({"packages":all.into_iter().take(500).collect::<Vec<_>>(),"total":count,"limit":500,"mutation":{"supported":false,"reason":"APT transaction previews and job recovery are not implemented"}}),
-    )
+    Ok(json!({"packages":all.into_iter().take(500).collect::<Vec<_>>(),"total":count,"limit":500}))
 }
 pub fn parse_apt_sim_updates(data: &str) -> Vec<Value> {
     data.lines()
@@ -126,14 +126,6 @@ pub fn parse_apt_sim_updates(data: &str) -> Vec<Value> {
             }))
         })
         .collect()
-}
-pub fn valid_package_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name.as_bytes()[0].is_ascii_alphanumeric()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+.-".contains(&b))
 }
 pub fn parse_dpkg_status(raw: &str) -> Value {
     let mut map = serde_json::Map::new();
@@ -184,7 +176,9 @@ pub async fn package_detail(name: &str) -> ApiResult<Value> {
 pub fn parse_apt_sim_removals(data: &str) -> Vec<Value> {
     data.lines()
         .filter_map(|line| {
-            let rest = line.strip_prefix("Remv ")?;
+            let rest = line
+                .strip_prefix("Remv ")
+                .or_else(|| line.strip_prefix("Purg "))?;
             let mut parts = rest.splitn(2, ' ');
             let name = parts.next()?.trim();
             let tail = parts.next().unwrap_or("");
@@ -217,24 +211,22 @@ pub async fn package_preview(action: &str, packages: &[String]) -> ApiResult<Val
             }
             args.push("upgrade".into());
         }
-        "install" => {
-            if packages.is_empty() || packages.len() > 20 {
-                return Err(ApiError::bad(
-                    "Specify 1 to 20 package names for an install preview",
-                ));
+        "install" | "remove" | "purge" => {
+            if packages.is_empty() || packages.len() > MAX_TRANSACTION_PACKAGES {
+                return Err(ApiError::bad("Name 1 to 20 packages to preview"));
             }
             for pkg in packages {
                 if !valid_package_name(pkg) {
                     return Err(ApiError::bad("Invalid package name in preview request"));
                 }
             }
-            args.push("install".into());
+            args.push(action.into());
             args.push("--".into());
             args.extend(packages.iter().cloned());
         }
         _ => {
             return Err(ApiError::bad(
-                "Preview action must be 'upgrade' or 'install'",
+                "Preview action must be upgrade, install, remove or purge",
             ));
         }
     }
@@ -242,6 +234,14 @@ pub async fn package_preview(action: &str, packages: &[String]) -> ApiResult<Val
     let data = command("/usr/bin/apt-get", &refs).await?;
     let install_or_upgrade = parse_apt_sim_updates(&data);
     let remove = parse_apt_sim_removals(&data);
+    let protected: Vec<_> = remove
+        .iter()
+        .filter_map(|r| r["name"].as_str())
+        .filter(|name| {
+            let base = name.split(':').next().unwrap_or(name);
+            PROTECTED_PACKAGES.contains(&base)
+        })
+        .collect();
     let security_count = install_or_upgrade
         .iter()
         .filter(|u| u["security"] == true)
@@ -260,32 +260,78 @@ pub async fn package_preview(action: &str, packages: &[String]) -> ApiResult<Val
         "remove": remove,
         "security_count": security_count,
         "summary": summary,
+        "protected": protected,
         "output": data,
-        "mutation": {
-            "supported": false,
-            "reason": "Privileged APT execution and transaction recovery remain disabled"
-        }
     }))
 }
 pub async fn package_updates() -> ApiResult<Value> {
-    let data = command(
+    // The state below is reported even when APT cannot simulate, because
+    // that is when an interrupted dpkg run needs to be seen.
+    let simulated = command(
         "/usr/bin/apt-get",
         &["-s", "-q", "-o", "Debug::NoLocking=true", "upgrade"],
     )
-    .await?;
-    let updates = parse_apt_sim_updates(&data);
+    .await;
+    let (updates, error) = match simulated {
+        Ok(data) => (parse_apt_sim_updates(&data), None),
+        Err(e) => (Vec::new(), Some(e.2)),
+    };
     let security_count = updates.iter().filter(|u| u["security"] == true).count();
     let total = updates.len();
+    let (reboot_required, reboot_packages) = reboot_state(Path::new("/run"));
     Ok(json!({
         "updates": updates,
         "total": total,
         "security_count": security_count,
         "source": "apt-get simulation (cached local APT lists)",
-        "mutation": {
-            "supported": false,
-            "reason": "APT transaction execution and rollback are not enabled"
-        }
+        "lists_updated": lists_updated(Path::new("/var/lib/apt/lists")),
+        "reboot_required": reboot_required,
+        "reboot_packages": reboot_packages,
+        "interrupted": dpkg_interrupted(Path::new("/var/lib/dpkg/updates")),
+        "error": error,
     }))
+}
+/// `reboot-required` and the packages that asked for it, as written by
+/// Debian's and Ubuntu's package hooks into `run_dir`.
+pub fn reboot_state(run_dir: &Path) -> (bool, Vec<String>) {
+    let required = run_dir.join("reboot-required").exists();
+    let packages = std::fs::read_to_string(run_dir.join("reboot-required.pkgs"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|p| valid_package_name(p))
+        .take(100)
+        .map(String::from)
+        .collect();
+    (required, packages)
+}
+/// A dpkg run that stopped before it finished leaves journal files in
+/// `/var/lib/dpkg/updates`; dpkg then refuses to work until
+/// `dpkg --configure -a` has run.
+pub fn dpkg_interrupted(updates_dir: &Path) -> bool {
+    std::fs::read_dir(updates_dir)
+        .map(|entries| {
+            entries.flatten().any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            })
+        })
+        .unwrap_or(false)
+}
+/// When the package lists were last refreshed (Unix time), if known.
+pub fn lists_updated(lists_dir: &Path) -> Option<i64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::read_dir(lists_dir)
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            e.file_name().to_str().is_some_and(|n| {
+                n.ends_with("_Packages") || n.ends_with("_InRelease") || n.ends_with("_Release")
+            })
+        })
+        .filter_map(|e| e.metadata().ok().map(|m| m.mtime()))
+        .max()
 }
 pub fn validate_log_filters(
     unit: Option<&str>,
@@ -493,5 +539,37 @@ Conf openssl (3.0.13-0ubuntu3.5 Ubuntu:24.04/noble-security [amd64])
         assert_eq!(remv.len(), 1);
         assert_eq!(remv[0]["name"], "oldpkg");
         assert_eq!(remv[0]["current"], "1.0");
+        let purged = parse_apt_sim_removals("Purg cowsay [3.03]\n");
+        assert_eq!(purged[0]["name"], "cowsay");
+    }
+    #[test]
+    fn reads_reboot_and_interrupted_dpkg_state() {
+        let run = tempfile::tempdir().unwrap();
+        assert_eq!(reboot_state(run.path()), (false, vec![]));
+        std::fs::write(
+            run.path().join("reboot-required"),
+            "*** System restart required ***\n",
+        )
+        .unwrap();
+        std::fs::write(
+            run.path().join("reboot-required.pkgs"),
+            "linux-image-6.1.0-28-arm64\nnot a package!\n",
+        )
+        .unwrap();
+        assert_eq!(
+            reboot_state(run.path()),
+            (true, vec!["linux-image-6.1.0-28-arm64".to_string()])
+        );
+
+        let updates = tempfile::tempdir().unwrap();
+        assert!(!dpkg_interrupted(updates.path()));
+        std::fs::write(updates.path().join("tmp.i"), "").unwrap();
+        assert!(
+            !dpkg_interrupted(updates.path()),
+            "dpkg's temporary file is not a journal"
+        );
+        std::fs::write(updates.path().join("0001"), "").unwrap();
+        assert!(dpkg_interrupted(updates.path()));
+        assert!(!dpkg_interrupted(&updates.path().join("missing")));
     }
 }

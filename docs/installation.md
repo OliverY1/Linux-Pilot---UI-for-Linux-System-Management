@@ -11,7 +11,7 @@ Build and inspect a package using README instructions. Inspect with
 an OS administrator; running the web application as root is rejected.
 
 ```sh
-sudo scripts/install.sh /absolute/path/to/linuxpilot_0.2.0_amd64.deb
+sudo scripts/install.sh /absolute/path/to/linuxpilot_0.3.0_amd64.deb
 ```
 
 Open http://127.0.0.1:8080 and sign in with a Linux account on the server, as with
@@ -97,7 +97,17 @@ file_root = "/srv/linuxpilot/files"
 services = ["nginx.service"]       # units administrators may control; none by default
 # admin_groups = ["sudo"]          # groups that may turn on administrative access
 # disallowed_users = ["root"]      # extra accounts that may never sign in
+# package_management = true        # set to false to keep package changes off this server
+# protected_packages = ["nginx"]   # extra packages that may never be removed
 ```
+
+The **Packages** page lets administrators refresh the package lists, upgrade,
+install, remove and purge packages, and finish an interrupted dpkg run. Every
+transaction is previewed first; the helper refuses it if it would remove a
+protected package or anything that was not in the preview. Transactions run as
+transient systemd units (`linuxpilot-apt-*.service`), so they keep running when
+LinuxPilot itself is upgraded and restarted. See the
+[security model](security-model.md#package-transactions).
 
 The **Users** page shows who is a server administrator. An administrator can
 make another regular account one, or remove the rights again; this adds or removes

@@ -4,10 +4,11 @@ Native, self-hosted Linux server administration, built with Rust and React.
 LinuxPilot manages the machine it runs on. It needs no cloud service, Docker
 runtime, AI, or language model.
 
-**Development release:** monitoring, OS inspection and confined text-file
-workflows work today. 0.2.0 replaces application accounts with Linux account
-sign-in, as in cockpit. It has been built, unit tested, packaged and installed
-on Debian 13 (amd64), and the browser workflow passes against that installation.
+**Development release:** monitoring, OS inspection, confined text-file workflows
+and APT package management work today. People sign in with Linux accounts, as in
+cockpit. 0.3.0 was built, tested, upgraded from 0.2.0 and exercised in the
+browser (including real package installs and removals) on Debian 12 (arm64);
+sign-in was also verified on Debian 13 (amd64).
 Most privileged administration has not yet been validated in disposable
 distribution integration tests. This is
 not a complete production release. See [implementation status](IMPLEMENTATION_STATUS.md)
@@ -25,9 +26,16 @@ and the [checkable plan](IMPLEMENTATION_PLAN.md) before installation.
   one collector, authenticated WebSocket updates, SQLite history and charts.
 - Real local Linux account/group inventory, process details, D-Bus systemd units
   and dependencies, bounded system journal queries and JSON export.
-- Network interfaces/routes/DNS/listeners, block-device trees and installed dpkg
-  package search. Selected SSH directives, UFW status and Docker inventory when
-  available to the OS identity. No mock production data.
+- Network interfaces/routes/DNS/listeners and block-device trees. Selected SSH
+  directives, UFW status and Docker inventory when available to the OS identity.
+  No mock production data.
+- Package management with APT: refresh package lists, see pending and security
+  updates, upgrade, install, remove and purge packages, and finish an interrupted
+  dpkg run. Every transaction is previewed; the helper refuses one that would
+  remove a protected package or anything that was not in the preview. It runs
+  as a transient systemd unit with live output, and survives LinuxPilot upgrading
+  and restarting itself. A restart-required notice follows kernel and library
+  updates.
 - A keyboard-first [file manager](docs/file-manager.md) for the managed file area,
   with Columns, Icons and List views, fuzzy filtering, a preview pane, drag and
   drop, copy/cut/paste, uploads, a text editor with conflict detection and mode,
@@ -39,8 +47,8 @@ and the [checkable plan](IMPLEMENTATION_PLAN.md) before installation.
   fixed set of typed account/group/service/process/file-permission operations,
   each checked against a live administrative session.
 
-Terminal, firewall/network/SSH changes, package transactions, disk mutation, ACLs,
-advanced account changes and scheduled-job changes remain unavailable. Each
+Terminal, firewall/network/SSH changes, disk mutation, recursive ACLs, home
+directory moves and scheduled-job changes remain unavailable. Each
 corresponding interface explains its actual capability limits.
 
 ## Run from source
@@ -98,7 +106,7 @@ that configuration is not evidence of a completed ARM64 release.
 Review the package and status before installing:
 
 ```sh
-sudo scripts/install.sh target/packages/linuxpilot_0.2.0_amd64.deb
+sudo scripts/install.sh target/packages/linuxpilot_0.3.0_amd64.deb
 ```
 
 The API binds to loopback and runs as `linuxpilot`; the helper runs as root and

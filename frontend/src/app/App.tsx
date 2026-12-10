@@ -36,6 +36,7 @@ import {
   Unsupported,
 } from "../features/administration";
 import { Files } from "../features/files";
+import { Packages } from "../features/packages";
 import { Inventory, LogViewer } from "../features/inventory";
 import { Settings, Security } from "../features/settings";
 import { Loading, Failure, Badge } from "../components/common";
@@ -239,12 +240,12 @@ function Layout({ auth, refresh }: { auth: Auth; refresh: () => void }) {
               <Route path="/files" element={<Files />} />
               <Route path="/services" element={<Services />} />
               <Route path="/logs" element={<LogViewer />} />
+              <Route path="/packages" element={<Packages />} />
               {(
                 [
                   "network",
                   "firewall",
                   "storage",
-                  "packages",
                   "ssh",
                   "docker",
                   "scheduler",

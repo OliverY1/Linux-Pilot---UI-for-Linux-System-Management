@@ -87,8 +87,17 @@ fn open_regular_bytes(
     Ok(data)
 }
 fn atomic_write_bytes(parent: &cap_std::fs::Dir, name: &OsStr, data: &[u8]) -> std::io::Result<()> {
-    // Resolve parent once. Create a new inode and rename within that same capability.
-    // Replacing a symlink replaces the link itself; it cannot follow it out of root.
+    atomic_write_with(parent, name, data, |_| Ok(()))
+}
+/// Writes a new inode next to `name`, lets `prepare` set its metadata, and
+/// renames it over `name` within the same directory capability. Replacing a
+/// symlink replaces the link itself; it cannot follow it out of the root.
+fn atomic_write_with(
+    parent: &cap_std::fs::Dir,
+    name: &OsStr,
+    data: &[u8],
+    prepare: impl FnOnce(&cap_std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let temp = format!(".linuxpilot-{}", uuid::Uuid::new_v4());
     let mut file = parent.open_with(
         &temp,
@@ -96,6 +105,7 @@ fn atomic_write_bytes(parent: &cap_std::fs::Dir, name: &OsStr, data: &[u8]) -> s
     )?;
     let result = (|| -> std::io::Result<()> {
         file.write_all(data)?;
+        prepare(&file)?;
         file.sync_all()?;
         parent.rename(&temp, parent, name)?;
         parent
@@ -112,6 +122,107 @@ fn atomic_write_bytes(parent: &cap_std::fs::Dir, name: &OsStr, data: &[u8]) -> s
         let _ = parent.remove_file(&temp);
     }
     result
+}
+const ACCESS_ACL: &std::ffi::CStr = c"system.posix_acl_access";
+/// The raw access ACL of an open file, if it has one.
+fn read_access_acl(fd: i32) -> Option<Vec<u8>> {
+    // SAFETY: a null buffer of size 0 asks for the attribute's size only.
+    let size = unsafe { libc::fgetxattr(fd, ACCESS_ACL.as_ptr(), std::ptr::null_mut(), 0) };
+    if size <= 0 {
+        return None;
+    }
+    let mut value = vec![0u8; size as usize];
+    // SAFETY: the buffer holds `value.len()` bytes.
+    let read = unsafe {
+        libc::fgetxattr(
+            fd,
+            ACCESS_ACL.as_ptr(),
+            value.as_mut_ptr().cast(),
+            value.len(),
+        )
+    };
+    (read > 0).then(|| {
+        value.truncate(read as usize);
+        value
+    })
+}
+fn os_result(code: i32) -> std::io::Result<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+/// What replacing a regular file must keep: what an administrator set on it
+/// with the permission editors.
+struct Kept {
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    acl: Option<Vec<u8>>,
+}
+/// Writes `data` to `name`. A new file, or a symlink, is written atomically
+/// with mode 0600. An existing regular file keeps its permission bits, owner,
+/// group and access ACL: it is replaced atomically when LinuxPilot owns it
+/// and can keep its group, and otherwise written in place, which needs write
+/// access to the file itself.
+fn write_preserving(parent: &cap_std::fs::Dir, name: &OsStr, data: &[u8]) -> ApiResult<()> {
+    use cap_std::fs::MetadataExt;
+    let meta = match parent.symlink_metadata(name) {
+        Ok(m) if m.is_file() => m,
+        _ => return Ok(atomic_write_bytes(parent, name, data)?),
+    };
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let kept = Kept {
+        // Special bits are never carried over to new content.
+        mode: meta.mode() & 0o777,
+        uid: meta.uid(),
+        gid: meta.gid(),
+        acl: parent
+            .open_with(name, OpenOptions::new().read(true).custom_flags(flags))
+            .ok()
+            .and_then(|f| read_access_acl(f.as_raw_fd())),
+    };
+    // SAFETY: geteuid has no preconditions.
+    if kept.uid == unsafe { libc::geteuid() } {
+        let replaced = atomic_write_with(parent, name, data, |temp| {
+            let fd = temp.as_raw_fd();
+            // SAFETY: fd is an open file this process owns; -1 keeps the owner.
+            os_result(unsafe { libc::fchown(fd, u32::MAX, kept.gid) })?;
+            os_result(unsafe { libc::fchmod(fd, kept.mode) })?;
+            if let Some(acl) = &kept.acl {
+                // SAFETY: the value buffer holds acl.len() bytes.
+                os_result(unsafe {
+                    libc::fsetxattr(fd, ACCESS_ACL.as_ptr(), acl.as_ptr().cast(), acl.len(), 0)
+                })?;
+            }
+            Ok(())
+        });
+        match replaced {
+            Ok(()) => return Ok(()),
+            // The group cannot be kept by a new inode: write in place instead.
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let mut file = parent
+        .open_with(name, OpenOptions::new().write(true).custom_flags(flags))
+        .map_err(|_| {
+            ApiError(
+                StatusCode::FORBIDDEN,
+                "not_writable",
+                "LinuxPilot cannot save this file without changing its owner: it belongs to \
+                 another account and does not grant LinuxPilot write access."
+                    .into(),
+            )
+        })?;
+    if !file.metadata()?.is_file() {
+        return Err(ApiError::bad("Only regular files are supported"));
+    }
+    file.write_all(data)?;
+    file.set_len(data.len() as u64)?;
+    file.sync_all()?;
+    Ok(())
 }
 #[derive(Deserialize)]
 pub struct PathQuery {
@@ -201,7 +312,7 @@ pub async fn write(
             ));
         }
     }
-    atomic_write_bytes(&parent, name, body.content.as_bytes())?;
+    write_preserving(&parent, name, body.content.as_bytes())?;
     database::audit(
         &s.db,
         Some(&a.username),
@@ -401,7 +512,7 @@ pub async fn upload(
             "Destination already exists; confirm overwrite to replace it",
         ));
     }
-    atomic_write_bytes(&parent, name, &body)?;
+    write_preserving(&parent, name, &body)?;
     database::audit(&s.db, Some(&a.username), "files.upload", &q.path, "success").await?;
     Ok(Json(
         json!({"ok":true,"size":body.len(),"sha256":sha256_hex(&body)}),

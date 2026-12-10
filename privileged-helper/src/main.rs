@@ -1,6 +1,7 @@
 mod authorization;
 mod nss;
 mod operations;
+mod packages;
 mod pam;
 mod sessions;
 use authorization::Policy;
@@ -225,12 +226,19 @@ async fn dispatch(policy: &Policy, state: &State, request: HelperRequest) -> Hel
             Ok(_) => completed(None),
             Err(response) => response,
         },
-        HelperRequest::Status => completed(Some(
-            serde_json::json!({ "admin_groups": policy.admin_groups }),
-        )),
+        HelperRequest::Status => completed(Some(serde_json::json!({
+            "admin_groups": policy.admin_groups,
+            "package_management": policy.package_management,
+        }))),
         HelperRequest::Revoke { token } => {
             state.sessions.lock().unwrap().revoke(&token);
             completed(None)
+        }
+        HelperRequest::PackageTransaction { id, release } => {
+            match packages::status(&id, release).await {
+                Ok(status) => completed(serde_json::to_value(status).ok()),
+                Err(e) => denied(codes::OPERATION_REJECTED, e.to_string()),
+            }
         }
         HelperRequest::Operate { token, operation } => {
             let actor = match administrator(policy, state, &token) {

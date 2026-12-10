@@ -93,9 +93,10 @@ These come from the server's file API and its security model:
 - Folders hold at most 2,000 listed entries; a notice says when there are more.
 - Text editing and uploads are limited to 1 MiB, downloads and copies to 4 MiB.
 - Only files can be copied; folders can be moved and renamed, but not copied.
-- Saving or uploading replaces the file with a new one owned by the LinuxPilot
-  service with mode 0600. Permissions, owner and ACL entries set earlier on that
-  file are not kept.
+- Saving or uploading over a file keeps its permissions, owner, group and ACL
+  entries. A file that belongs to another account can only be saved if it gives
+  the LinuxPilot service write access; LinuxPilot never changes its owner to save
+  it. New files are private to the service (mode 0600).
 - Mode, owner and ACL changes apply to regular single-link files only, never
   recursively.
 - There is no trash, undo or file history.

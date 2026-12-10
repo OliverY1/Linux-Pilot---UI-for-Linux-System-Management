@@ -6,4 +6,5 @@ pub mod database;
 pub mod error;
 pub mod helper;
 pub mod modules;
+pub mod transactions;
 pub mod websocket;

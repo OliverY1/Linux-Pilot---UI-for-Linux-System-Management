@@ -48,6 +48,16 @@ pub async fn admin_groups(s: &AppState) -> Vec<String> {
         .and_then(|d| serde_json::from_value(d["admin_groups"].clone()).ok())
         .unwrap_or_else(|| vec!["sudo".into()])
 }
+/// Whether the helper policy allows package transactions. False when the
+/// helper cannot be reached.
+pub async fn package_management(s: &AppState) -> bool {
+    call(s, HelperRequest::Status)
+        .await
+        .ok()
+        .and_then(|r| r.data)
+        .and_then(|d| d["package_management"].as_bool())
+        .unwrap_or(false)
+}
 /// Send one request and return the helper's successful response.
 pub async fn call(s: &AppState, request: HelperRequest) -> ApiResult<HelperResponse> {
     let exchange = async {

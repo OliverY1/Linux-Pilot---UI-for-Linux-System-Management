@@ -43,6 +43,8 @@ mode 0600), read again for every request:
 | admin_groups | ["sudo"] | Groups whose members may turn on administrative access; the first one is used by the Users page |
 | disallowed_users | ["root"] | Accounts that may never sign in; root and UIDs below 1000 are always refused |
 | socket | /run/linuxpilot/helper.sock | Must match the API's `helper_socket` |
+| package_management | true | Whether administrators may refresh, upgrade, install and remove APT packages |
+| protected_packages | [] | Packages no transaction may remove, in addition to the built-in list (LinuxPilot, APT, dpkg, libc, systemd, sudo, PAM, OpenSSH server and others) |
 
 The example is shipped as `/usr/share/linuxpilot/helper.toml.example`.
 `[[grants]]` tables from 0.1 releases are ignored with a warning in the journal.

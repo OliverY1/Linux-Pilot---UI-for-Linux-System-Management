@@ -18,5 +18,14 @@ services = []
 # (UID below 1000) which are always refused.
 # disallowed_users = ["root"]
 
+# Package management on the Packages page: refresh, upgrade, install, remove,
+# purge and finishing an interrupted dpkg run. Set to false to turn it off.
+# package_management = true
+
+# Packages no transaction may remove, in addition to the built-in list
+# (linuxpilot, apt, dpkg, libc6, systemd, dbus, sudo, PAM, login, passwd,
+# openssh-server and others). List what this server cannot run without.
+# protected_packages = []
+
 # Earlier releases used [[grants]] tables. They are no longer read: access now
 # follows Linux group membership. Remove them when convenient.

@@ -12,7 +12,7 @@ limitations are in IMPLEMENTATION_STATUS.md.
 - [x] Local users/groups/processes/systemd/journal/network/storage/package inventory.
 - [x] Confined file text workflows and graphical permission inspection/editor.
 - [x] Helper IPC, root-owned policy, safe target validation and tests.
-- [ ] Linux account sign-in through PAM with cockpit-style limited/administrative access (0.2.0: built and tested on Debian 13 amd64; arm64, Ubuntu and upgrade tests pending).
+- [ ] Linux account sign-in through PAM with cockpit-style limited/administrative access (0.2.0: built and tested on Debian 13 amd64 and Debian 12 arm64; Ubuntu and upgrade tests pending).
 - [x] Sessions, monitoring preferences and security guidance.
 - [x] Component/API/security/browser tests, helper IPC tests, and native amd64 package build.
 - [x] systemd definitions, installation/upgrade scripts, documentation and CI sources.
@@ -20,7 +20,8 @@ limitations are in IMPLEMENTATION_STATUS.md.
 - [ ] Native ARM64/Raspberry Pi OS verification and supported-distribution matrix.
 - [ ] Complete Linux account/key/group lifecycle and ACL/ownership operations (modify/expiry/delete/SSH keys, group rename/delete, and per-file `chown`/`set_acl` added; home-dir move and recursive ACLs pending).
 - [x] Durable operation job ledger, background worker recovery, live journal logs, cursor pagination, and APT simulation preview/classification.
-- [ ] OpenAPI schema generation and privileged APT transaction execution/recovery.
+- [x] Privileged APT transactions (refresh, upgrade, install, remove, purge, dpkg repair) with re-planned removal checks, transient systemd units and job recovery (0.3.0; verified on Debian 12 arm64).
+- [ ] OpenAPI schema generation.
 - [ ] Rollback-based firewall, network and SSH configuration.
 - [ ] Storage administration, complete Docker and typed scheduled jobs.
 - [ ] Restricted OS identity and PTY terminal lifecycle.

@@ -6,6 +6,7 @@ use crate::{
     error::{ApiError, ApiResult},
     helper,
     modules::{inventory, systemd},
+    transactions,
 };
 use axum::{
     Json,
@@ -90,9 +91,11 @@ pub async fn packages(a: Auth, ApiQuery(q): ApiQuery<Search>) -> ApiResult<Json<
     }
     Ok(Json(inventory::packages(&q.q).await?))
 }
-pub async fn package_updates(a: Auth) -> ApiResult<Json<Value>> {
+pub async fn package_updates(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
     a.require("packages.read")?;
-    Ok(Json(inventory::package_updates().await?))
+    let mut status = inventory::package_updates().await?;
+    status["management"] = json!(helper::package_management(&s).await);
+    Ok(Json(status))
 }
 pub async fn package_detail(a: Auth, Path(name): Path<String>) -> ApiResult<Json<Value>> {
     a.require("packages.read")?;
@@ -233,6 +236,28 @@ pub async fn run_job_worker(s: AppState, mut rx: tokio::sync::mpsc::Receiver<Que
         // The helper checks the token when the job runs, not when it was queued:
         // signing out or losing administrator rights cancels queued work.
         let result = run_privileged(&s, &job.session_hash, job.token, job.operation).await;
+        if let Some(transaction) = result.as_ref().ok().and_then(transactions::started) {
+            let _ = database::audit(
+                &s.db,
+                Some(&job.actor),
+                job.permission,
+                &job.target,
+                "started",
+            )
+            .await;
+            transactions::track(
+                &s,
+                transactions::Tracked {
+                    job_id: job.job_id,
+                    transaction,
+                    actor: job.actor,
+                    permission: job.permission.into(),
+                    target: job.target,
+                },
+            )
+            .await;
+            continue;
+        }
         let (status, code, msg) = match &result {
             Ok(r) => ("succeeded", r.code.as_str(), r.message.as_str()),
             Err(e) => ("failed", e.1, e.2.as_str()),
@@ -293,6 +318,21 @@ pub async fn operate(
     .await?;
     database::audit(&s.db, Some(&a.username), permission, &target, "requested").await?;
     let result = run_privileged(&s, &a.session_hash, token, body.operation).await;
+    if let Some(transaction) = result.as_ref().ok().and_then(transactions::started) {
+        database::audit(&s.db, Some(&a.username), permission, &target, "started").await?;
+        transactions::track(
+            &s,
+            transactions::Tracked {
+                job_id: job_id.clone(),
+                transaction,
+                actor: a.username.clone(),
+                permission: permission.into(),
+                target,
+            },
+        )
+        .await;
+        return Ok(Json(json!({"job_id":job_id,"result":result?})));
+    }
     let (status, code, msg) = match &result {
         Ok(r) => ("succeeded", r.code.as_str(), r.message.as_str()),
         Err(e) => ("failed", e.1, e.2.as_str()),
@@ -380,7 +420,7 @@ pub async fn operate_async(
 }
 pub async fn capabilities(a: Auth) -> Json<Value> {
     Json(
-        json!({"permissions":a.permissions,"username":a.username,"administrator":a.administrator,"can_administer":a.can_administer,"privileged_operations":"Require administrative access: a helper-issued token for a member of the administrator group","disabled":{"terminal":"PTY OS identity isolation has not been implemented","network_changes":"Connection rollback adapter pending","firewall_changes":"Timed rollback adapter pending","package_changes":"Privileged APT execution and recovery pending (read-only simulation available)","disk_changes":"Device identity and recovery guards pending","scheduler_changes":"Typed user-job adapter pending","docker_control":"Independent root-equivalent authorization pending","sudo_policies":"Restricted policy validation pending"}}),
+        json!({"permissions":a.permissions,"username":a.username,"administrator":a.administrator,"can_administer":a.can_administer,"privileged_operations":"Require administrative access: a helper-issued token for a member of the administrator group","disabled":{"terminal":"PTY OS identity isolation has not been implemented","network_changes":"Connection rollback adapter pending","firewall_changes":"Timed rollback adapter pending","disk_changes":"Device identity and recovery guards pending","scheduler_changes":"Typed user-job adapter pending","docker_control":"Independent root-equivalent authorization pending","sudo_policies":"Restricted policy validation pending"}}),
     )
 }
 pub async fn settings(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
@@ -514,7 +554,7 @@ pub async fn job_detail(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let row = sqlx::query(
-        "SELECT id,actor,permission,operation,target,status,code,message,created_at,finished_at FROM operation_jobs WHERE id=?",
+        "SELECT id,actor,permission,operation,target,status,code,message,created_at,finished_at,transaction_id,output FROM operation_jobs WHERE id=?",
     )
     .bind(&id)
     .fetch_optional(&s.db)
@@ -535,6 +575,8 @@ pub async fn job_detail(
         "message": row.get::<Option<String>, _>("message"),
         "created_at": row.get::<i64, _>("created_at"),
         "finished_at": row.get::<Option<i64>, _>("finished_at"),
+        "transaction": row.get::<Option<String>, _>("transaction_id"),
+        "output": row.get::<Option<String>, _>("output"),
     })))
 }
 pub async fn export_settings(

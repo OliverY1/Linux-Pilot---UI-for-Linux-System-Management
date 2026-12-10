@@ -42,6 +42,8 @@ test("Linux sign-in, limited and administrative access, and server administratio
   page,
   context,
 }) => {
+  // A real package transaction downloads and installs; give it time.
+  if (process.env.LINUXPILOT_E2E_PACKAGE) test.setTimeout(600_000);
   const { admin, user } = await accounts();
   const failures: string[] = [];
   page.on("pageerror", (e) => failures.push(e.message));
@@ -120,7 +122,9 @@ test("Linux sign-in, limited and administrative access, and server administratio
   await expect(
     page.getByRole("heading", { name: "Resource activity" }),
   ).toBeVisible();
-  await expect.poll(() => metricFrames).toBeGreaterThan(2);
+  // The sampling interval is a saved setting (this test sets it to 4 seconds
+  // further down), so allow a few intervals for three frames.
+  await expect.poll(() => metricFrames, { timeout: 20_000 }).toBeGreaterThan(2);
   const cookie = (await context.cookies()).find(
     (c) => c.name === "linuxpilot_session",
   );
@@ -243,13 +247,38 @@ test("Linux sign-in, limited and administrative access, and server administratio
   await expect(
     page.getByRole("heading", { name: "Packages", exact: true }),
   ).toBeVisible();
-  await page
-    .getByRole("button", { name: "Preview upgrade transaction" })
-    .click();
-  await expect(page.getByRole("dialog")).toContainText(
-    "APT transaction preview (simulation only)",
-  );
-  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(page.getByText(/upgradable packages?, of which/)).toBeVisible();
+  // Only with LINUXPILOT_E2E_PACKAGE: install and remove one small package
+  // that the server does not need, through the real helper and APT.
+  const pkg = process.env.LINUXPILOT_E2E_PACKAGE;
+  if (pkg) {
+    const dialog = page.getByRole("dialog");
+    await page.getByLabel("Packages to install").fill(pkg);
+    await page.getByRole("button", { name: "Preview install" }).click();
+    await expect(dialog).toContainText(`Install ${pkg}`);
+    await dialog.getByRole("button", { name: "Install", exact: true }).click();
+    await expect(dialog).toContainText("The package transaction completed", {
+      timeout: 300_000,
+    });
+    await expect(dialog.getByLabel("Output")).toContainText(pkg);
+    await dialog
+      .getByRole("button", { name: "Close", exact: true })
+      .last()
+      .click();
+    await page.getByLabel("Search the package database").fill(pkg);
+    await page.getByRole("button", { name: "Search", exact: true }).click();
+    await page.getByRole("button", { name: pkg, exact: true }).click();
+    await dialog.getByRole("button", { name: "Remove…" }).click();
+    await expect(dialog).toContainText(`Remove ${pkg}`);
+    await dialog.getByRole("button", { name: "Remove", exact: true }).click();
+    await expect(dialog).toContainText("The package transaction completed", {
+      timeout: 300_000,
+    });
+    await dialog
+      .getByRole("button", { name: "Close", exact: true })
+      .last()
+      .click();
+  }
   await page.getByRole("link", { name: "Settings", exact: true }).click();
   await expect(
     page.getByRole("link", { name: "Export sanitized configuration" }),

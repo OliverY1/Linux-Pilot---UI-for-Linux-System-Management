@@ -38,6 +38,28 @@ account and group changes refuse root, system and service accounts and privilege
 groups. The helper's journal names the reason. Do not add `linuxpilot` to sudo or
 docker to work around the boundary.
 
+**Package buttons are greyed out:** package changes need administrative access, a
+running helper and `package_management = true` in the helper policy (the default).
+
+**A package transaction is refused before it starts:** the helper plans it again
+and names the reason. "would also remove … not in the preview" means the plan
+changed since the preview, for example after the package lists were refreshed:
+preview it again. Protected packages (LinuxPilot, APT, dpkg, systemd, sudo, PAM,
+OpenSSH server and `protected_packages`) are never removed. "Another package
+transaction is still running" refers to a `linuxpilot-apt-*` unit:
+`systemctl list-units 'linuxpilot-apt-*'`.
+
+**A package transaction failed:** its output is on the job and in the journal:
+`journalctl -u linuxpilot-apt-<id>`. `Could not get lock` means another APT or
+dpkg process (often `unattended-upgrades`) held the lock for five minutes; try
+again later. If the page reports an interrupted installation, use **Finish it
+now**, which runs `dpkg --configure -a`.
+
+**A package job ended with `transaction_lost`:** systemd no longer knew the unit,
+usually because the server restarted during the transaction. Check what happened
+in `/var/log/apt/history.log` and `/var/log/dpkg.log`, and finish an interrupted
+run from the Packages page.
+
 **Network/systemd/journal data unavailable:** verify the OS tools/system D-Bus
 exist and the API identity has appropriate read permission. Empty journals can
 mean no visible entries, not zero system events. The application does not add
@@ -49,8 +71,10 @@ adding the service account to the docker group would grant host-level authority.
 
 **Files inaccessible:** paths must be relative to file_root; symlinks cannot escape
 it. Only regular UTF-8 files up to 1 MiB can be edited. The installed systemd
-sandbox permits writes in the application state tree and `/srv/linuxpilot/files`. Atomic writes replace
-ownership/mode with private API-owned files. This is not a general root file editor.
+sandbox permits writes in the application state tree and `/srv/linuxpilot/files`. Saving keeps a
+file's mode, owner, group and ACL. A file owned by another account can only be saved
+if it grants the `linuxpilot` account write access; otherwise the save is refused
+(`not_writable`). This is not a general root file editor.
 
 **Charts initially empty:** CPU/network deltas require one sample interval before
 the first reading. History accumulates from real samples, never synthetic points.

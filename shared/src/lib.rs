@@ -106,6 +106,17 @@ pub enum Operation {
         path: String,
         entries: Vec<AclEntry>,
     },
+    /// An APT transaction. The helper simulates it first and refuses it if it
+    /// would remove a protected package or any package not in `allow_removals`
+    /// (the removals the administrator saw in the preview), then runs it as a
+    /// transient systemd unit and returns its transaction id.
+    Packages {
+        action: PackageAction,
+        #[serde(default)]
+        packages: Vec<String>,
+        #[serde(default)]
+        allow_removals: Vec<String>,
+    },
 }
 // Password-bearing and key-bearing variants must stay safe in debug tracing.
 impl std::fmt::Debug for Operation {
@@ -125,6 +136,99 @@ pub enum ServiceAction {
     Reload,
     Enable,
     Disable,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageAction {
+    /// `apt-get update`: download fresh package lists.
+    Refresh,
+    /// `apt-get upgrade`: upgrade installed packages; never removes or adds packages.
+    Upgrade,
+    /// `apt-get install`: install or upgrade the named packages.
+    Install,
+    /// `apt-get remove`: remove the named packages, keeping their configuration.
+    Remove,
+    /// `apt-get purge`: remove the named packages and their configuration.
+    Purge,
+    /// `dpkg --configure -a`: finish an interrupted dpkg run.
+    Repair,
+}
+impl PackageAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Refresh => "refresh",
+            Self::Upgrade => "upgrade",
+            Self::Install => "install",
+            Self::Remove => "remove",
+            Self::Purge => "purge",
+            Self::Repair => "repair",
+        }
+    }
+    /// Whether the action takes package names.
+    pub fn names_packages(self) -> bool {
+        matches!(self, Self::Install | Self::Remove | Self::Purge)
+    }
+}
+/// Packages no transaction may remove: they keep LinuxPilot, package
+/// management, sign-in and remote access working. The helper policy can add more.
+pub const PROTECTED_PACKAGES: &[&str] = &[
+    "linuxpilot",
+    "apt",
+    "dpkg",
+    "libc6",
+    "base-files",
+    "base-passwd",
+    "bash",
+    "coreutils",
+    "init",
+    "init-system-helpers",
+    "systemd",
+    "systemd-sysv",
+    "libsystemd0",
+    "dbus",
+    "sudo",
+    "login",
+    "passwd",
+    "libpam0g",
+    "libpam-modules",
+    "libpam-modules-bin",
+    "libpam-runtime",
+    "openssh-server",
+];
+/// Most packages one transaction may name.
+pub const MAX_TRANSACTION_PACKAGES: usize = 20;
+/// Most removals a transaction may approve.
+pub const MAX_ALLOWED_REMOVALS: usize = 500;
+/// Debian package names (Debian Policy 5.6.1), optionally with an
+/// architecture qualifier such as `libc6:arm64`.
+pub fn valid_package_name(name: &str) -> bool {
+    let (base, arch) = match name.split_once(':') {
+        Some((base, arch)) => (base, Some(arch)),
+        None => (name, None),
+    };
+    let base_ok = base.len() >= 2
+        && base.len() <= 128
+        && base.as_bytes()[0].is_ascii_alphanumeric()
+        && base
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+.-".contains(&b));
+    let arch_ok = arch.is_none_or(|a| {
+        !a.is_empty()
+            && a.len() <= 32
+            && a.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    });
+    base_ok && arch_ok
+}
+/// Transient unit names of package transactions: `linuxpilot-apt-` and 16
+/// lowercase hex digits. Nothing else may be queried or released.
+pub fn valid_transaction_id(id: &str) -> bool {
+    id.strip_prefix("linuxpilot-apt-").is_some_and(|hex| {
+        hex.len() == 16
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -383,6 +487,31 @@ impl Operation {
             {
                 return Err("Invalid confined path or prohibited POSIX ACL specification");
             }
+            Self::Packages {
+                action,
+                packages,
+                allow_removals,
+            } => {
+                if action.names_packages() {
+                    if packages.is_empty() || packages.len() > MAX_TRANSACTION_PACKAGES {
+                        return Err("Name 1 to 20 packages");
+                    }
+                } else if !packages.is_empty() {
+                    return Err("This package action does not take package names");
+                }
+                if packages.iter().any(|p| !valid_package_name(p)) {
+                    return Err("Invalid Debian package name");
+                }
+                let unique: HashSet<_> = packages.iter().collect();
+                if unique.len() != packages.len() {
+                    return Err("Each package may be named once");
+                }
+                if allow_removals.len() > MAX_ALLOWED_REMOVALS
+                    || allow_removals.iter().any(|p| !valid_package_name(p))
+                {
+                    return Err("Invalid list of approved removals");
+                }
+            }
             _ => {}
         }
         if let Self::SetPassword { password, .. } = self
@@ -413,6 +542,7 @@ impl Operation {
             Self::Service { .. } => "services.manage",
             Self::Signal { .. } => "processes.manage",
             Self::Chmod { .. } | Self::Chown { .. } | Self::SetAcl { .. } => "permissions.manage",
+            Self::Packages { .. } => "packages.manage",
         }
     }
     pub fn kind(&self) -> &'static str {
@@ -436,6 +566,14 @@ impl Operation {
             Self::Chmod { .. } => "chmod",
             Self::Chown { .. } => "chown",
             Self::SetAcl { .. } => "set_acl",
+            Self::Packages { action, .. } => match action {
+                PackageAction::Refresh => "package_refresh",
+                PackageAction::Upgrade => "package_upgrade",
+                PackageAction::Install => "package_install",
+                PackageAction::Remove => "package_remove",
+                PackageAction::Purge => "package_purge",
+                PackageAction::Repair => "package_repair",
+            },
         }
     }
     /// Safe audit summary: never include passwords, file contents, or tokens.
@@ -461,6 +599,15 @@ impl Operation {
             Self::Signal { pid, .. } => pid.to_string(),
             Self::Chmod { path, .. } | Self::Chown { path, .. } | Self::SetAcl { path, .. } => {
                 path.clone()
+            }
+            Self::Packages {
+                action, packages, ..
+            } => {
+                if packages.is_empty() {
+                    action.as_str().to_string()
+                } else {
+                    packages.join(" ")
+                }
             }
         }
     }
@@ -493,6 +640,15 @@ pub enum HelperRequest {
     Status,
     /// Perform one typed root operation with a live administrator token.
     Operate { token: String, operation: Operation },
+    /// State and output of a package transaction that `Operate` started. It
+    /// needs no token: it changes nothing, and a transaction must stay
+    /// observable after administrative access ends. With `release`, a finished
+    /// transaction's unit is unloaded once its result has been recorded.
+    PackageTransaction {
+        id: String,
+        #[serde(default)]
+        release: bool,
+    },
 }
 // Passwords and tokens must never reach logs through Debug formatting.
 impl std::fmt::Debug for HelperRequest {
@@ -516,6 +672,11 @@ impl std::fmt::Debug for HelperRequest {
                 .debug_struct("Operate")
                 .field("operation", operation)
                 .finish_non_exhaustive(),
+            Self::PackageTransaction { id, release } => f
+                .debug_struct("PackageTransaction")
+                .field("id", id)
+                .field("release", release)
+                .finish(),
         }
     }
 }
@@ -583,6 +744,18 @@ pub fn valid_service(name: &str) -> bool {
         && name
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_@.-".contains(&c))
+}
+/// The state of a package transaction, as the helper reports it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TransactionStatus {
+    /// `running`, `succeeded`, `failed` or `unknown` (no longer known to systemd,
+    /// for example after a reboot).
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// The end of the transaction's output, at most 16 KiB.
+    pub output: String,
 }
 #[cfg(test)]
 mod tests {
@@ -709,6 +882,100 @@ mod tests {
             .permission(),
             "users.delete"
         );
+    }
+    #[test]
+    fn package_operations_validate_strictly() {
+        let op = |action, packages: &[&str], removals: &[&str]| Operation::Packages {
+            action,
+            packages: packages.iter().map(|p| p.to_string()).collect(),
+            allow_removals: removals.iter().map(|p| p.to_string()).collect(),
+        };
+        assert!(
+            op(PackageAction::Install, &["hello"], &[])
+                .validate_input()
+                .is_ok()
+        );
+        assert!(
+            op(PackageAction::Install, &["libc6:arm64"], &[])
+                .validate_input()
+                .is_ok()
+        );
+        assert!(
+            op(PackageAction::Install, &[], &[])
+                .validate_input()
+                .is_err()
+        );
+        assert!(
+            op(PackageAction::Install, &["-oDebug=1"], &[])
+                .validate_input()
+                .is_err()
+        );
+        assert!(
+            op(PackageAction::Install, &["./local.deb"], &[])
+                .validate_input()
+                .is_err()
+        );
+        assert!(
+            op(PackageAction::Install, &["Hello"], &[])
+                .validate_input()
+                .is_err()
+        );
+        assert!(
+            op(PackageAction::Install, &["a b"], &[])
+                .validate_input()
+                .is_err()
+        );
+        assert!(
+            op(PackageAction::Remove, &["hello", "hello"], &[])
+                .validate_input()
+                .is_err()
+        );
+        assert!(
+            op(PackageAction::Upgrade, &[], &[])
+                .validate_input()
+                .is_ok()
+        );
+        assert!(
+            op(PackageAction::Upgrade, &["hello"], &[])
+                .validate_input()
+                .is_err()
+        );
+        assert!(
+            op(PackageAction::Refresh, &[], &["bad name"])
+                .validate_input()
+                .is_err()
+        );
+        let many: Vec<String> = (0..21).map(|i| format!("pkg{i}")).collect();
+        let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(
+            op(PackageAction::Install, &refs, &[])
+                .validate_input()
+                .is_err()
+        );
+        let install = op(PackageAction::Purge, &["hello", "sl"], &["hello"]);
+        assert_eq!(install.permission(), "packages.manage");
+        assert_eq!(install.kind(), "package_purge");
+        assert_eq!(install.target(), "hello sl");
+        assert_eq!(op(PackageAction::Refresh, &[], &[]).target(), "refresh");
+
+        assert!(valid_transaction_id("linuxpilot-apt-0123456789abcdef"));
+        for bad in [
+            "linuxpilot-apt-0123456789ABCDEF",
+            "linuxpilot-apt-0123",
+            "ssh",
+            "linuxpilot-apt-0123456789abcdef.service",
+            "linuxpilot-apt-../../../../etc",
+        ] {
+            assert!(!valid_transaction_id(bad), "{bad}");
+        }
+        let request: HelperRequest = serde_json::from_str(
+            r#"{"request":"package_transaction","id":"linuxpilot-apt-0123456789abcdef"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            request,
+            HelperRequest::PackageTransaction { release: false, .. }
+        ));
     }
     #[test]
     fn expiry_ssh_keys_and_acl_validate_strictly() {

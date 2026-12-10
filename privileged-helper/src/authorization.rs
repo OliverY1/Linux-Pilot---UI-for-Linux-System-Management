@@ -1,4 +1,4 @@
-use linuxpilot_shared::{valid_name, valid_service};
+use linuxpilot_shared::{valid_name, valid_package_name, valid_service};
 use serde::Deserialize;
 use std::{
     io::Read,
@@ -14,6 +14,9 @@ fn default_disallowed_users() -> Vec<String> {
 }
 fn default_socket() -> PathBuf {
     DEFAULT_SOCKET.into()
+}
+fn enabled() -> bool {
+    true
 }
 /// Root-owned helper configuration, reloaded for every connection so that
 /// changes (for example a new service allowlist) apply without a restart.
@@ -36,6 +39,14 @@ pub struct Policy {
     pub disallowed_users: Vec<String>,
     #[serde(default = "default_socket")]
     pub socket: PathBuf,
+    /// Whether administrators may refresh, upgrade, install and remove APT
+    /// packages. Set to false to keep package changes off this server.
+    #[serde(default = "enabled")]
+    pub package_management: bool,
+    /// Packages no transaction may remove, in addition to the built-in list
+    /// (LinuxPilot, APT, dpkg, systemd, sudo, PAM, OpenSSH server and others).
+    #[serde(default)]
+    pub protected_packages: Vec<String>,
     /// Per-actor grants from LinuxPilot 0.1. Administrative access now follows
     /// administrator group membership; the entries are accepted and ignored so
     /// an upgraded host keeps a working helper. `linuxpilot-helper` logs a warning.
@@ -104,6 +115,14 @@ impl Policy {
             "services must hold valid .service unit names"
         );
         anyhow::ensure!(
+            self.protected_packages.len() <= 256
+                && self
+                    .protected_packages
+                    .iter()
+                    .all(|p| valid_package_name(p)),
+            "protected_packages must hold valid Debian package names"
+        );
+        anyhow::ensure!(
             self.socket.is_absolute()
                 && self.socket.file_name().is_some()
                 && self.socket.as_os_str().len() < 100,
@@ -128,6 +147,8 @@ pub fn test_policy(api_uid: u32, file_root: PathBuf) -> Policy {
         admin_groups: default_admin_groups(),
         disallowed_users: default_disallowed_users(),
         socket: default_socket(),
+        package_management: true,
+        protected_packages: vec!["nginx".into()],
         legacy_grants: None,
     }
 }
@@ -142,6 +163,7 @@ mod tests {
         assert!(!p.login_disallowed("alice"));
         assert!(p.is_admin_group("sudo") && !p.is_admin_group("adm"));
         assert_eq!(p.socket, Path::new(DEFAULT_SOCKET));
+        assert!(p.package_management && p.protected_packages.is_empty());
         p.validate().unwrap();
 
         let legacy: Policy = toml::from_str(
@@ -155,6 +177,7 @@ mod tests {
             "api_uid = 991\nfile_root = '/srv'\nadmin_groups = ['Sudo;id']\n",
             "api_uid = 991\nfile_root = '/srv'\nservices = ['../ssh.service']\n",
             "api_uid = 991\nfile_root = '/srv'\nsocket = 'relative.sock'\n",
+            "api_uid = 991\nfile_root = '/srv'\nprotected_packages = ['-oAPT::x']\n",
         ] {
             let p: Policy = toml::from_str(bad).unwrap();
             assert!(p.validate().is_err(), "{bad}");

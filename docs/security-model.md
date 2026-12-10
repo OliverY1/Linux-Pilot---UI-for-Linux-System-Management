@@ -72,6 +72,41 @@ Root/system/API processes are excluded. Delivery is performed by a child that
 drops to the target uid, so the kernel rechecks signal permission if the process
 changes credentials after validation. pidfd availability is required.
 
+## Package transactions
+
+Installing, upgrading and removing packages is root-equivalent: maintainer
+scripts run as root. LinuxPilot narrows how a transaction is chosen, not what an
+installed package may do, so only install packages from sources you trust.
+
+- The request is typed: an action and Debian package names, validated on both
+  sides. There is no field for APT options, `.deb` paths, repositories or
+  downgrades, and names follow `--` on the command line.
+- The helper plans the transaction again with `apt-get -s` and refuses it,
+  changing nothing, if it would remove a protected package or any package the
+  administrator did not see in the preview (`allow_removals`). Protected are
+  LinuxPilot, APT, dpkg, libc, systemd, D-Bus, sudo, PAM, `login`, `passwd`,
+  OpenSSH server and the other packages in `PROTECTED_PACKAGES`, plus
+  `protected_packages` from the helper policy. `apt-get` itself still refuses
+  essential packages, as `--allow-remove-essential` is never passed.
+- When the plan removes nothing, the transaction runs with `--no-remove`, so a
+  plan that changes between preview and run cannot remove anything. A plan that
+  does remove packages can change in that short window (for example when another
+  tool refreshes the package lists); the helper re-plans immediately before it
+  starts, and only one LinuxPilot transaction runs at a time.
+- The helper's own service is sandboxed, so it does not run APT itself. It asks
+  systemd to start one fixed command line as a transient unit,
+  `linuxpilot-apt-<id>.service`, with `DEBIAN_FRONTEND=noninteractive` and
+  dpkg's `--force-confdef --force-confold` (locally changed configuration files are
+  kept). That unit runs as ordinary root, like `apt-get` from a root shell.
+- Reading a transaction's state needs no administrative token, because it changes
+  nothing and a transaction must stay visible when access ends. Ids are checked
+  against `linuxpilot-apt-` and 16 hex digits; nothing else can be queried or
+  unloaded.
+- `package_management = false` in the helper policy turns all of this off.
+
+There is no automatic rollback: Debian archives rarely keep older versions.
+`/var/log/apt/history.log` and the job's stored output record what changed.
+
 ## File access
 
 All browser paths are relative to one configured directory capability. Absolute
@@ -79,7 +114,11 @@ paths, parent traversal, escaped symlinks and special-file text reads are reject
 Regular text reads and uploads are capped at 1 MiB (downloads and copies up to 4 MiB).
 Writes create a private new inode in a resolved parent, sync it, rename within the
 same directory handle, and sync the directory. Replacing a symlink replaces the link,
-not its target. Text saves support SHA-256 optimistic concurrency (`expected_sha256`
+not its target. Saving over an existing regular file keeps its permission bits
+(without setuid, setgid or sticky), owner, group and access ACL. When the service
+account owns the file it is still replaced atomically; otherwise it is written in
+place, which needs write access to the file itself, and the save is refused
+rather than changing the owner. Text saves support SHA-256 optimistic concurrency (`expected_sha256`
 and `create_only`), and moves/copies refuse to overwrite existing destinations.
 Deletes remove only files, symlinks, or empty directories. Managed roots must never
 include application state or executables.
@@ -129,5 +168,5 @@ zeroized. Second factors and one-time codes, signed updates, penetration testing
 and privileged disposable integration verification remain outstanding.
 
 No network/firewall/SSH mutations run without recovery adapters. No root terminal,
-scheduler command execution, package mutations or Docker socket proxy exists.
+scheduler command execution or Docker socket proxy exists.
 See IMPLEMENTATION_STATUS.md for the precise feature matrix.

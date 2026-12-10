@@ -47,6 +47,25 @@ versioned migrations during startup. A migration failure prevents startup.
 Running services are restarted by package hooks; inspect journal errors after
 upgrade and review the helper policy's `services` list.
 
+### Upgrading from 0.2 to 0.3
+
+0.3 adds package management and keeps file metadata on save:
+
+- Migration `0004` adds `transaction_id` and `output` to `operation_jobs`.
+- Administrators get the `packages.manage` permission: on the Packages page they
+  can refresh lists, upgrade, install, remove and purge packages and finish an
+  interrupted dpkg run. It is on by default; set `package_management = false` in
+  `/etc/linuxpilot/helper.toml` to keep package changes off a server, and list
+  packages it cannot do without in `protected_packages`.
+- Package transactions run as transient `linuxpilot-apt-*` units through
+  `systemd-run`. The helper's systemd unit is unchanged.
+- Saving a file in the file manager now keeps its mode, owner, group and ACL.
+  Files owned by other accounts are written in place and need write access for
+  `linuxpilot`.
+- From 0.3 on, LinuxPilot can upgrade itself from the Packages page when its
+  package comes from an APT repository: the transaction outlives the restart of
+  both services, and the job is followed again afterwards.
+
 ### Upgrading from 0.1 to 0.2
 
 0.2 replaces application accounts with Linux account sign-in:

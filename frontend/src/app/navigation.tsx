@@ -123,7 +123,7 @@ export const groups: {
         path: "/packages",
         label: "Packages",
         icon: Package,
-        description: "Installed APT packages from dpkg.",
+        description: "Install, upgrade and remove APT packages.",
       },
       {
         path: "/ssh",

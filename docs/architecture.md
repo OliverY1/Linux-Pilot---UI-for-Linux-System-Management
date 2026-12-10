@@ -34,6 +34,31 @@ validates the typed target again and runs a fixed command. Neither arbitrary
 commands nor shell scripts cross this boundary. Its root-owned policy names the
 API uid, managed file root, controllable services and administrator groups.
 
+Package transactions take a different route, because maintainer scripts need an
+ordinary root environment and a transaction may restart LinuxPilot itself:
+
+```mermaid
+sequenceDiagram
+  participant B as Browser
+  participant A as API
+  participant H as Helper
+  participant S as systemd
+  B->>A: POST /packages/preview
+  A-->>B: apt-get -s plan (installs, removals, protected)
+  B->>A: POST /operations/async (packages, allow_removals)
+  A->>H: Operate (admin token, packages)
+  H->>H: plan again, refuse protected or unapproved removals
+  H->>S: systemd-run linuxpilot-apt-<id> apt-get …
+  H-->>A: transaction id
+  loop every 2 seconds until it ends, also after an API restart
+    A->>H: PackageTransaction (id)
+    H->>S: systemctl show, journalctl
+    H-->>A: state, output
+  end
+  A->>H: PackageTransaction (id, release)
+  B->>A: GET /jobs/{id}
+```
+
 Filesystem access uses capability directory handles, with no ambient user paths.
-Risky networking, package mutation, terminal, Docker control, and disk mutation
-remain disabled until dedicated authorization and recovery implementations exist.
+Risky networking, terminal, Docker control, and disk mutation remain disabled
+until dedicated authorization and recovery implementations exist.

@@ -59,6 +59,7 @@ pub const ADMINISTRATIVE_PERMISSIONS: &[&str] = &[
     "settings.manage",
     "processes.manage",
     "services.manage",
+    "packages.manage",
     "users.create",
     "users.modify",
     "users.delete",

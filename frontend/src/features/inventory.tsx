@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import { Download, Search, RefreshCw } from "lucide-react";
-import { api, mutate } from "../services/api";
+import { api } from "../services/api";
 import type { JsonValue, LogEntry, Logs, Service } from "../types/api";
 import {
   DataTable,
@@ -12,7 +12,6 @@ import {
   Badge,
   bytes,
 } from "../components/common";
-import { Modal } from "../components/dialog";
 import { Button } from "../components/ui/button";
 type RecordValue = Record<string, JsonValue>;
 function object(v: JsonValue | undefined): RecordValue {
@@ -27,56 +26,13 @@ function display(v: JsonValue | undefined) {
 export function Inventory({
   kind,
 }: {
-  kind:
-    | "network"
-    | "firewall"
-    | "storage"
-    | "packages"
-    | "ssh"
-    | "docker"
-    | "scheduler";
+  kind: "network" | "firewall" | "storage" | "ssh" | "docker" | "scheduler";
 }) {
-  const [search, setSearch] = useState(""),
-    [applied, setApplied] = useState(""),
-    [pkgName, setPkgName] = useState<string | null>(null),
-    [preview, setPreview] = useState<RecordValue | null>(null),
-    [previewBusy, setPreviewBusy] = useState(false),
-    [previewError, setPreviewError] = useState("");
   const q = useQuery({
-    queryKey: [kind, applied],
-    queryFn: () =>
-      api<RecordValue>(
-        `/${kind}${kind === "packages" ? `?q=${encodeURIComponent(applied)}` : ""}`,
-      ),
+    queryKey: [kind],
+    queryFn: () => api<RecordValue>(`/${kind}`),
     retry: false,
   });
-  const updates = useQuery({
-    queryKey: ["package-updates"],
-    queryFn: () => api<RecordValue>("/packages/updates"),
-    enabled: kind === "packages",
-    retry: false,
-  });
-  const pkgDetail = useQuery({
-    queryKey: ["package-detail", pkgName],
-    queryFn: () =>
-      api<RecordValue>(`/packages/${encodeURIComponent(pkgName!)}`),
-    enabled: kind === "packages" && !!pkgName,
-    retry: false,
-  });
-  async function runPreview(action: "upgrade" | "install", packages: string[]) {
-    setPreviewBusy(true);
-    setPreviewError("");
-    setPreview(null);
-    try {
-      setPreview(
-        await mutate<RecordValue>("/packages/preview", { action, packages }),
-      );
-    } catch (e) {
-      setPreviewError((e as Error).message);
-    } finally {
-      setPreviewBusy(false);
-    }
-  }
   if (q.isPending) return <Loading />;
   if (q.error)
     return <Failure error={q.error} retry={() => void q.refetch()} />;
@@ -182,179 +138,6 @@ export function Inventory({
               {display(d.raid)}
             </pre>
           </section>
-        </>
-      )}
-      {kind === "packages" && (
-        <>
-          <section className="panel settings-panel">
-            <div className="section-toolbar">
-              <h3>Pending APT simulation updates</h3>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={previewBusy}
-                onClick={() => void runPreview("upgrade", [])}
-              >
-                {previewBusy ? "Simulating…" : "Preview upgrade transaction"}
-              </Button>
-            </div>
-            {previewError && <Notice kind="error">{previewError}</Notice>}
-            {updates.isPending ? (
-              <p className="muted">Checking cached APT lists…</p>
-            ) : updates.error ? (
-              <p className="muted">{updates.error.message}</p>
-            ) : (
-              <>
-                <p>
-                  <strong>{display(updates.data.total)}</strong> upgradable{" "}
-                  {Number(updates.data.total) === 1 ? "package" : "packages"} (
-                  <strong>{display(updates.data.security_count)}</strong>{" "}
-                  security) from {display(updates.data.source)}.
-                </p>
-                {array(updates.data.updates).length > 0 && (
-                  <DataTable
-                    rows={array(updates.data.updates)}
-                    label="pending updates"
-                    columns={[
-                      {
-                        key: "name",
-                        label: "Package",
-                        render: (r) => <strong>{display(r.name)}</strong>,
-                      },
-                      { key: "current", label: "Current" },
-                      { key: "candidate", label: "Candidate" },
-                      {
-                        key: "security",
-                        label: "Class",
-                        render: (r) => (
-                          <Badge tone={r.security ? "warn" : "neutral"}>
-                            {r.security ? "Security" : "Standard"}
-                          </Badge>
-                        ),
-                      },
-                      { key: "origin", label: "Origin" },
-                    ]}
-                  />
-                )}
-              </>
-            )}
-          </section>
-          <form
-            className="package-search"
-            onSubmit={(e) => {
-              e.preventDefault();
-              setApplied(search);
-            }}
-          >
-            <label className="search">
-              <Search size={16} />
-              <input
-                aria-label="Search installed package database"
-                placeholder="Search installed package database"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                maxLength={128}
-              />
-            </label>
-            <Button>Search server</Button>
-          </form>
-          <p className="muted">
-            {display(d.total)} matching packages. Showing up to{" "}
-            {display(d.limit)} results.
-          </p>
-          <DataTable
-            rows={array(d.packages)}
-            label="packages"
-            columns={[
-              {
-                key: "name",
-                label: "Package",
-                render: (r) => (
-                  <button
-                    type="button"
-                    className="text-button"
-                    onClick={() => setPkgName(display(r.name))}
-                  >
-                    <strong>{display(r.name)}</strong>
-                  </button>
-                ),
-              },
-              { key: "version", label: "Installed version" },
-              {
-                key: "status",
-                label: "Status",
-                render: (r) => <Badge tone="good">{display(r.status)}</Badge>,
-              },
-            ]}
-          />
-          <Modal
-            open={pkgName !== null}
-            onOpenChange={(v) => {
-              if (!v) setPkgName(null);
-            }}
-            title={pkgName ?? "Package"}
-            description="Metadata from dpkg-query -s."
-          >
-            {pkgDetail.isPending ? (
-              <Loading />
-            ) : pkgDetail.error ? (
-              <Failure error={pkgDetail.error} />
-            ) : (
-              <>
-                <dl className="details-list">
-                  {Object.entries(pkgDetail.data).map(([k, v]) => (
-                    <div key={k}>
-                      <dt>{k.replaceAll("_", " ")}</dt>
-                      <dd>{display(v)}</dd>
-                    </div>
-                  ))}
-                </dl>
-                {pkgName && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    disabled={previewBusy}
-                    onClick={() => {
-                      const targetPkg = pkgName;
-                      setPkgName(null);
-                      void runPreview("install", [targetPkg]);
-                    }}
-                  >
-                    Simulate APT install/upgrade preview
-                  </Button>
-                )}
-              </>
-            )}
-          </Modal>
-          <Modal
-            open={preview !== null}
-            onOpenChange={(v) => {
-              if (!v) setPreview(null);
-            }}
-            title="APT transaction preview (simulation only)"
-            description="Read-only dry run via apt-get -s. No packages were modified."
-          >
-            {preview && (
-              <>
-                <Notice>{display(object(preview.mutation).reason)}</Notice>
-                <dl className="details-list">
-                  <dt>Action</dt>
-                  <dd>{display(preview.action)}</dd>
-                  <dt>Summary</dt>
-                  <dd>{display(preview.summary) || "No changes calculated"}</dd>
-                  <dt>Packages to install or upgrade</dt>
-                  <dd>{array(preview.install_or_upgrade).length}</dd>
-                  <dt>Packages to remove</dt>
-                  <dd>{array(preview.remove).length}</dd>
-                </dl>
-                <details className="panel raw-details">
-                  <summary>Simulation output</summary>
-                  <pre>{display(preview.output)}</pre>
-                </details>
-              </>
-            )}
-          </Modal>
         </>
       )}
       {kind === "firewall" && (

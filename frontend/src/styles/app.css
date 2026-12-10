@@ -2205,3 +2205,43 @@ select:user-invalid {
     margin-left: 0;
   }
 }
+
+/* ---------- Package transactions ---------- */
+.package-plan h4 {
+  margin: 14px 0 6px;
+  font-size: 13px;
+}
+.package-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 240px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.package-list li {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+.package-list li:last-child {
+  border-bottom: 0;
+}
+.package-list.danger strong {
+  color: #f08a8a;
+}
+.package-progress p {
+  margin: 0 0 8px;
+}
+.package-output {
+  min-height: 220px;
+  max-height: 50vh;
+  padding: 10px 12px;
+  background: var(--input);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}

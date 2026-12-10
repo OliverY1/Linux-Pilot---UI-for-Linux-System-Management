@@ -1,12 +1,15 @@
 # Implementation status
 
-LinuxPilot 0.2.0 is an **incomplete, security-sensitive development release**.
+LinuxPilot 0.3.0 is an **incomplete, security-sensitive development release**.
 It does not yet satisfy the full product definition of done. Updated 2026-12-10.
 
-> **0.2.0 was verified on one Debian 13 (trixie, amd64) server on 2026-12-10.**
-> It replaces application accounts with Linux account sign-in. See
-> [Linux account sign-in](#linux-account-sign-in-020) for exactly what ran.
-> arm64, Ubuntu, upgrades from 0.1.x and removal/purge are still untested.
+> **0.3.0 adds APT package management** and was verified on Debian 12
+> (bookworm, arm64, Raspberry Pi) on 2026-12-10, including an upgrade from 0.2.0
+> and real install and remove transactions through the browser. See
+> [Package management](#package-management-030). 0.2.0 (Linux account sign-in)
+> was verified on Debian 13 amd64 and Debian 12 arm64; see
+> [Linux account sign-in](#linux-account-sign-in-020). Ubuntu, upgrades from
+> 0.1.x and removal/purge are still untested.
 
 ## Completed and verified
 
@@ -27,7 +30,8 @@ It does not yet satisfy the full product definition of done. Updated 2026-12-10.
   unit dependency views, and deep-links to unit logs; journal cursor pagination
   (`next_cursor`) and bounded live `/ws/logs` streaming; iproute2 network, lsblk
   storage, installed dpkg package search/metadata (`dpkg-query -s`), unprivileged
-  `apt-get -s` update classification and transaction previews, and selected
+  `apt-get -s` update classification and transaction previews (upgrade, install,
+  remove, purge), and selected
   main-file SSH directives.
 - File manager (0.2.0): Columns/Icons/List views, keyboard navigation, type-ahead,
   fuzzy filter, preview pane (text and images), context menus, copy/cut/paste,
@@ -57,6 +61,45 @@ It does not yet satisfy the full product definition of done. Updated 2026-12-10.
   explicit opt-in and root).
 - MIT license, architecture/API/security/developer/install/configuration/testing/
   troubleshooting/release/dependency documentation; systemd/deb/CI sources.
+
+## Package management (0.3.0)
+
+- Typed `packages` operation (`packages.manage`, administrative access only):
+  `refresh` (`apt-get update`), `upgrade` (`apt-get upgrade`), `install`,
+  `remove`, `purge` (1–20 validated names) and `repair` (`dpkg --configure -a`).
+  No APT options, `.deb` paths, repositories or downgrades can be requested.
+- The helper plans every transaction again and refuses it if it would remove a
+  protected package (`PROTECTED_PACKAGES` plus the policy's
+  `protected_packages`) or anything not in the confirmed preview
+  (`allow_removals`). Plans without removals run with `--no-remove`.
+- Transactions run as transient units (`linuxpilot-apt-<id>.service`) through
+  `systemd-run`, outside the helper's sandbox, one at a time. The API follows
+  each one, stores its output on the job (migration `0004`), unloads the unit
+  when the result is stored, and follows running transactions again after a
+  restart, so LinuxPilot can upgrade itself.
+- `/packages/updates` reports pending and security updates, when the package
+  lists were refreshed, whether a restart is required (and for which packages),
+  interrupted dpkg runs and whether the helper policy allows package changes
+  (`package_management`, on by default).
+- New Packages page: preview with installs, upgrades and removals, protected
+  removals blocked, live output, and a repair action for interrupted runs.
+- Saving or uploading over a file now keeps its mode, owner, group and access
+  ACL (atomic replacement when the service owns it, in-place write otherwise).
+
+Verified on Debian 12 (bookworm, arm64), Rust 1.100: `cargo fmt --check`,
+Clippy with `-D warnings`, `cargo test --workspace` (58 tests, including the
+transaction planning and refusal rules, command lines, unit state mapping, the
+job resuming after a restart, and keeping a file's mode and ACL on save), Vitest
+(33 tests), Prettier, TypeScript, the Python contract checks, the package build,
+an upgrade of the installed 0.2.0 package to 0.3.0 (migration applied, both
+services restarted), and the browser workflow against that installation with
+two throwaway accounts and `LINUXPILOT_E2E_PACKAGE=hello`: the package was
+installed and removed through the Packages page by real `linuxpilot-apt-*`
+units, and no unit was left behind.
+
+Not yet run: package transactions on amd64, Ubuntu and Debian 13; a full
+`upgrade` on a test machine; an upgrade of LinuxPilot from an APT repository
+(LinuxPilot is not published in one); the self-contained CI browser variant.
 
 ## Linux account sign-in (0.2.0)
 
@@ -99,8 +142,15 @@ directory was opened `O_PATH`, so `fchown` returned `EBADF`); a fresh install di
 not start the API; a click in the file list scrolled the page, so double clicks
 missed and context menus closed at once.
 
+On Debian 12 (bookworm, arm64, Raspberry Pi), with Rust 1.100: `cargo fmt
+--check`, Clippy and `cargo test --workspace` as a regular user, the release
+build, `scripts/build-deb.sh` (the package then needs glibc >= 2.34), a fresh
+install that starts both services, and the refused-sign-in and Origin checks.
+The browser workflow has not run on arm64.
+
 Not yet run: `LINUXPILOT_E2E_SYSTEM=1 npm run test:e2e` (the self-contained CI
-variant), arm64, Ubuntu, upgrades from 0.1.x, removal and purge.
+variant), the browser workflow on arm64, Ubuntu, upgrades from 0.1.x, removal
+and purge.
 
 ## Partially implemented / not root-integration verified
 
@@ -120,9 +170,8 @@ variant), arm64, Ubuntu, upgrades from 0.1.x, removal and purge.
   the API's OS identity. No docker or journal group membership is installed.
 - SSH directives are not effective configuration; timer inventory is loaded units
   only. Missing components/access produce explicit unavailable states.
-- Native amd64 .deb build and metadata/content inspection passed. systemd units
-  passed syntax/dependency validation using temporary copies pointing to existing
-  binaries. No package installation, upgrade, or service activation was performed.
+- Native .deb builds were installed, reinstalled and upgraded on Debian 13 amd64
+  (0.2.0) and Debian 12 arm64 (0.2.0, then 0.3.0); removal and purge were not run.
 - CI declares amd64/arm64 native build jobs; CI has not been run on GitHub.
 
 ## Missing functionality
@@ -132,8 +181,8 @@ variant), arm64, Ubuntu, upgrades from 0.1.x, removal and purge.
   revision history.
 - Job-progress WebSocket streaming (queued jobs use polling via `/jobs/{id}`).
 - Network configuration and connection rollback; firewall and SSH daemon config changes.
-- Privileged APT install/upgrade execution and rollback (read-only simulation
-  classification and transaction previews are implemented).
+- Package rollback (Debian archives rarely keep older versions), held packages,
+  repository management and unattended-upgrades configuration.
 - SMART, mounts/fsck/LVM/RAID administration; Docker lifecycle/resources/logs/images.
 - Scheduled-job CRUD/history/next execution; restricted PTY web terminal.
 - Backup/restore UI and automation; signed releases/automatic updater.
@@ -184,20 +233,20 @@ variant), arm64, Ubuntu, upgrades from 0.1.x, removal and purge.
   tamper-proof. Backups contain session material and need protection.
 - Installed managed files use `/srv/linuxpilot/files`, under a root-owned parent.
   Helper policy rejects symlink roots and writable/non-root-owned ancestors.
-- The native package currently requires glibc >=2.39 (derived from this build);
-  older distributions require building on their own compatible toolchain/OS.
+- The package's glibc requirement comes from the build host (2.39 when built on
+  Debian 13, 2.34 on Debian 12); build on the oldest release you support.
 
 ## Exact next tasks
 
-1. Run disposable amd64/arm64 Debian/Ubuntu VM install/upgrade/remove/purge
-   tests; verify identities, sandbox,
+1. Run disposable amd64/arm64 Debian/Ubuntu VM upgrade/remove/purge tests; verify identities, sandbox,
    PAM sign-in, data preservation and backups.
 2. Execute `scripts/disposable-privileged-test.sh` inside a disposable VM snapshot
    to verify root helper mutations, uid-dropped signals, and service allowlists.
 3. Complete home-directory migration adapters and full configuration restore
    validation with tests before enabling them.
-4. Add privileged APT execution with snapshot/recovery adapters after preview/job
-   workflows are VM-validated.
+4. Run package transactions in disposable amd64 VMs (Debian 13, Ubuntu LTS),
+   including a full upgrade and a LinuxPilot self-upgrade from a local APT
+   repository.
 5. Implement timed rollback and recovery confirmation for firewall/network/SSH.
 6. Finish typed user scheduling and Docker capability policy; implement terminal
    only after restricted OS identity mapping and session lifecycle tests exist.

@@ -73,7 +73,7 @@ impl AppState {
         let files =
             cap_std::fs::Dir::open_ambient_dir(&config.file_root, cap_std::ambient_authority())?;
         let _ = sqlx::query(
-            "UPDATE operation_jobs SET status='failed',code='interrupted',message='Server restarted before job completed',finished_at=? WHERE status IN ('queued','running')",
+            "UPDATE operation_jobs SET status='failed',code='interrupted',message='Server restarted before job completed',finished_at=? WHERE status IN ('queued','running') AND transaction_id IS NULL",
         )
         .bind(database::now())
         .execute(&db)
@@ -96,6 +96,8 @@ impl AppState {
             job_tx,
         };
         tokio::spawn(crate::api::run_job_worker(state.clone(), job_rx));
+        // Package transactions keep running while the API restarts.
+        crate::transactions::resume(&state).await;
         Ok(state)
     }
 }

@@ -669,6 +669,12 @@ pub fn validate(op: &Operation, policy: &Policy, actor: &str) -> anyhow::Result<
                 }
             }
         }
+        Operation::Packages { .. } => {
+            anyhow::ensure!(
+                policy.package_management,
+                "Package management is turned off in the helper policy"
+            );
+        }
     }
     Ok(())
 }
@@ -821,6 +827,15 @@ pub async fn execute(
 ) -> anyhow::Result<Option<serde_json::Value>> {
     validate(&op, policy, actor)?;
     match &op {
+        Operation::Packages {
+            action,
+            packages,
+            allow_removals,
+        } => {
+            return crate::packages::start(*action, packages, allow_removals, policy)
+                .await
+                .map(Some);
+        }
         Operation::SetAdministrator { username, enabled } => {
             if *enabled {
                 let group = &policy.admin_groups[0];

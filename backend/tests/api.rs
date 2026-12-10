@@ -1013,3 +1013,145 @@ async fn file_listing_reports_metadata_for_the_file_manager() {
     let modified = notes["modified"].as_i64().unwrap();
     assert!((now - 60..=now + 60).contains(&modified), "{modified}");
 }
+#[tokio::test]
+async fn saving_a_file_keeps_its_mode_and_acl() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new().await;
+    let admin = f.session(Administrative).await;
+    let path = f.state.config.file_root.join("shared.txt");
+    std::fs::write(&path, "first").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    // A named-user ACL entry, as the ACL editor would set it.
+    let uid = unsafe { libc::getuid() };
+    let setfacl = std::path::Path::new("/usr/bin/setfacl");
+    let has_acl = setfacl.is_file()
+        && std::process::Command::new(setfacl)
+            .args(["-m", &format!("u:{uid}:r"), path.to_str().unwrap()])
+            .status()
+            .is_ok_and(|s| s.success());
+    let (status, opened) = f
+        .call(
+            "GET",
+            "/files/content?path=shared.txt",
+            Some(&admin),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = f
+        .call(
+            "PUT",
+            "/files/content",
+            Some(&admin),
+            json!({"path":"shared.txt","content":"second","confirmed":true,"expected_sha256":opened["sha256"]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    if has_acl {
+        let acl = std::process::Command::new("/usr/bin/getfacl")
+            .args(["--numeric", "--omit-header", path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let acl = String::from_utf8_lossy(&acl.stdout);
+        assert!(acl.contains(&format!("user:{uid}:r--")), "{acl}");
+        // The mask stands in the group bits of a file with an ACL.
+        assert_eq!(mode & 0o707, 0o600);
+    } else {
+        assert_eq!(mode, 0o640);
+    }
+    // A new file is still private to the service account.
+    let (status, _) = f
+        .call(
+            "PUT",
+            "/files/content",
+            Some(&admin),
+            json!({"path":"new.txt","content":"x","confirmed":true,"create_only":true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let mode = std::fs::metadata(f.state.config.file_root.join("new.txt"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+#[tokio::test]
+async fn package_transactions_need_administrative_access_and_survive_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().join("data"),
+        file_root: dir.path().join("files"),
+        helper_socket: dir.path().join("missing-helper.sock"),
+        ..Config::default()
+    };
+    let state = AppState::initialize(cfg.clone()).await.unwrap();
+    let app = router(state.clone());
+    let f = Fixture {
+        _dir: dir,
+        state,
+        app,
+    };
+    let admin = f.session(Administrative).await;
+    let viewer = f.session(Limited).await;
+    let install = json!({
+        "operation": {"operation":"packages","action":"install","packages":["hello"]},
+        "confirmed": true
+    });
+    assert_eq!(
+        f.call("POST", "/operations/async", Some(&viewer), install.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let bad = json!({
+        "operation": {"operation":"packages","action":"install","packages":["-oAPT::Get::Assume-Yes=1"]},
+        "confirmed": true
+    });
+    assert_eq!(
+        f.call("POST", "/operations/async", Some(&admin), bad)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, queued) = f
+        .call("POST", "/operations/async", Some(&admin), install)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert!(queued["job_id"].is_string());
+
+    let (status, updates) = f
+        .call("GET", "/packages/updates", Some(&viewer), Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        updates["management"], false,
+        "no helper, no package management"
+    );
+    assert!(updates["interrupted"].is_boolean());
+    assert!(updates["reboot_required"].is_boolean());
+
+    // A transaction outlives the API: after a restart its job keeps running
+    // and is followed again, unlike other unfinished jobs.
+    sqlx::query(
+        "INSERT INTO operation_jobs(id,actor,permission,operation,target,status,created_at,transaction_id) VALUES('apt-job',?,'packages.manage','package_upgrade','upgrade','running',1,'linuxpilot-apt-0123456789abcdef')",
+    )
+    .bind(&admin.2)
+    .execute(&f.state.db)
+    .await
+    .unwrap();
+    drop(f.app);
+    let recovered = AppState::initialize(cfg).await.unwrap();
+    let (status, code, transaction): (String, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT status,code,transaction_id FROM operation_jobs WHERE id='apt-job'")
+            .fetch_one(&recovered.db)
+            .await
+            .unwrap();
+    assert_eq!(status, "running");
+    assert_ne!(code.as_deref(), Some("interrupted"));
+    assert_eq!(
+        transaction.as_deref(),
+        Some("linuxpilot-apt-0123456789abcdef")
+    );
+}

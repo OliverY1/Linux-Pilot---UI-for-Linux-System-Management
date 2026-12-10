@@ -18,7 +18,9 @@ creates two test accounts and runs the helper as root (see below).
 - `npm test --prefix frontend`: API error/security contract, navigation, table
   search/sort, form constraints, permission-aware rendering, and the file
   manager: paths, kinds, sorting, copy names, fuzzy ranking, keyboard movement,
-  copy/paste, delete confirmation, context menus and read-only mode.
+  copy/paste, delete confirmation, context menus and read-only mode; and the
+  Packages page: read-only mode, preview, confirming exactly the previewed
+  removals, refusing protected removals, live job output and dpkg repair.
 - `LINUXPILOT_E2E_SYSTEM=1 npm run test:e2e --prefix frontend`: one real-server
   Chromium workflow covering refused sign-ins (wrong password, root), limited
   access for a regular account, administrative access for a `sudo` member, making
@@ -60,7 +62,14 @@ deletes files in the managed file root, and changes their mode and ACL.
    replace `docs/screenshots`.
 
 Sign-in is limited to 8 attempts a minute per address, so wait a minute between
-runs. Delete the accounts and the files afterwards.
+runs. Delete the accounts and the files afterwards. The workflow saves a
+sampling interval of 4 seconds in Settings; set it back if that matters.
+
+Set `LINUXPILOT_E2E_PACKAGE` to the name of a small package that is not
+installed and that the server does not need (for example `hello`) to also install
+and remove it through the Packages page. That is a real APT transaction on the
+server: it downloads from the configured sources and runs maintainer scripts.
+Without the variable the workflow only reads the package state.
 
 ## Privileged coverage still required
 

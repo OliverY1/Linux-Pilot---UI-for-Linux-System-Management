@@ -79,7 +79,7 @@ Permissions with limited access: `system.read`, `processes.read`, `users.read`,
 | /firewall | security.read | UFW status, where readable |
 | /storage | storage.read | lsblk tree, swap, RAID information |
 | /packages?q= | packages.read | Installed dpkg packages, up to 500 matches |
-| /packages/updates | packages.read | Pending APT simulation updates and security class |
+| /packages/updates | packages.read | Pending updates from an APT simulation with their security class, `lists_updated` (Unix time of the newest package list), `reboot_required` and `reboot_packages`, `interrupted` (an unfinished dpkg run), `error` (why APT could not simulate, or null) and `management` (whether the helper policy allows package transactions) |
 | /packages/{name} | packages.read | Package metadata from dpkg-query -s |
 | /ssh | ssh.read | Selected main-file sshd directives, not effective config |
 | /docker | docker.read | Local engine container inventory, where accessible |
@@ -94,7 +94,7 @@ Permissions with limited access: `system.read`, `processes.read`, `users.read`,
 | /sessions | authenticated | Own sessions with `current` and `administrative` flags |
 | /audit | audit.read | Latest 200 audit records |
 | /jobs | audit.read | Latest 100 durable privileged operation jobs |
-| /jobs/{id} | owner or audit.read | Status and result metadata for one job |
+| /jobs/{id} | owner or audit.read | Status and result metadata for one job; package transactions add `transaction` (its systemd unit) and `output` (the last 16 KiB) |
 | /capabilities | authenticated | Permissions, username, administrator flags, disabled capabilities |
 
 Log query options: `unit=ssh.service`, `priority=0..7` (that severity and above),
@@ -109,12 +109,12 @@ return newest-first pages with `next_cursor` and `has_more` for older-entry pagi
 | PUT /settings | settings.manage | sample_seconds (2..60), retention_days (1..30) |
 | DELETE /sessions | authenticated | None; end all own sessions and their administrative access |
 | POST /files/directory | files.write | path |
-| PUT /files/content | files.write | path, content, confirmed:true, expected_sha256?, create_only? |
+| PUT /files/content | files.write | path, content, confirmed:true, expected_sha256?, create_only?. An existing file keeps its permission bits, owner, group and access ACL |
 | POST /files/rename | files.write | from, to, confirmed:true |
 | POST /files/copy | files.write | from, to, confirmed:true |
 | POST /files/delete | files.write | path, confirmed:true |
 | POST /files/upload | files.write | Query `path`, `confirmed=true`, `overwrite?`; raw body <= 1 MiB |
-| POST /packages/preview | packages.read | action (`upgrade` or `install`), packages (dry-run simulation) |
+| POST /packages/preview | packages.read | action (`upgrade`, `install`, `remove` or `purge`), packages. A dry run (`apt-get -s`): `install_or_upgrade`, `remove`, `protected` (protected packages it would remove), `summary`, `output` |
 
 Passwords are changed with the `set_password` operation or on the server itself.
 
@@ -151,6 +151,7 @@ policy's `file_root`. No arbitrary command field exists.
 | chmod | path, mode (integer) | permissions.manage |
 | chown | path, uid, gid | permissions.manage |
 | set_acl | path, entries | permissions.manage |
+| packages | action, packages, allow_removals | packages.manage |
 
 `set_administrator` adds or removes a regular account from the first
 administrator group with `gpasswd`. People cannot remove their own rights, and
@@ -162,6 +163,28 @@ Service actions: start, stop, restart, reload, enable, disable; names must end i
 start_time is the epoch-seconds value from `/processes`, not an arbitrary PID.
 Mode is a JSON integer (e.g. 416 decimal equals octal 0640); special/world-write
 bits are prohibited. No recursive chmod exists.
+
+### Package transactions
+
+`packages` runs one APT transaction. `action` is `refresh` (`apt-get update`),
+`upgrade` (`apt-get upgrade`, which never removes or adds packages), `install`,
+`remove`, `purge` or `repair` (`dpkg --configure -a`). `install`, `remove` and
+`purge` take 1 to 20 Debian package names, optionally architecture-qualified
+(`libc6:arm64`); the other actions take none. `allow_removals` lists the packages
+the administrator saw being removed in `POST /packages/preview`.
+
+The helper simulates the transaction again and refuses it, changing nothing, if
+it would remove a protected package or any package that is neither named (for
+`remove` and `purge`) nor in `allow_removals`. It then starts the transaction as
+the transient systemd unit `linuxpilot-apt-<16 hex digits>.service` and answers
+at once; the result's `data` holds `transaction`, `removals` and `changes`. Use
+`POST /operations/async`: the job stays `running` (code `started`) and the API
+follows the unit, storing its output, until it ends as `succeeded` (`completed`)
+or `failed` (`transaction_failed`, `transaction_lost` when systemd no longer knows
+the unit, or `helper_unavailable`). The unit does not depend on the API or the
+helper, so a transaction that upgrades LinuxPilot keeps running while both
+restart, and the API follows it again when it is back. Only one transaction runs
+at a time.
 
 Success returns `result: {ok:true,code:"completed",message:"Operation completed"}`.
 Timeout results are uncertain: inspect OS state and audit before retrying.
@@ -175,7 +198,8 @@ clients should fall back to polling and reconnect with backoff.
 `/ws/logs` requires a valid session cookie, `logs.read`, and exact browser Origin,
 with optional `unit`, `priority`, and `boot` filters. It streams new `journalctl -f`
 entries, revalidates sessions every five seconds, and enforces 16 live slots.
-Terminal and job-progress WebSockets are not implemented.
+Terminal and job-progress WebSockets are not implemented; poll `/jobs/{id}` for
+package transaction progress.
 
 ## Contracts
 
