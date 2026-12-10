@@ -703,6 +703,19 @@ pub fn validate(op: &Operation, policy: &Policy, actor: &str) -> anyhow::Result<
                 }
             }
         }
+        Operation::DockerContainer { .. } => {
+            anyhow::ensure!(
+                policy.docker_management,
+                "Docker container control is disabled by default. Set docker_management = true in /etc/linuxpilot/helper.toml to allow it."
+            );
+        }
+        Operation::DockerLogs { .. } => {}
+        Operation::SchedulerUpsert { .. } | Operation::SchedulerAction { .. } => {
+            anyhow::ensure!(
+                policy.scheduler_management,
+                "Scheduled job management is turned off in the helper policy"
+            );
+        }
     }
     Ok(())
 }
@@ -887,6 +900,20 @@ pub async fn execute(
         Operation::RevertRollback { domain, id } => {
             crate::rollback::revert(*domain, id).await?;
             return Ok(None);
+        }
+        Operation::DockerContainer { container, action } => {
+            return crate::docker::container_action(container, *action, policy).await;
+        }
+        Operation::DockerLogs { container, tail } => {
+            return crate::docker::container_logs(container, *tail)
+                .await
+                .map(Some);
+        }
+        Operation::SchedulerUpsert { job } => {
+            return crate::scheduler::upsert(job, policy).await;
+        }
+        Operation::SchedulerAction { name, action } => {
+            return crate::scheduler::action(name, *action, policy).await;
         }
         Operation::SetAdministrator { username, enabled } => {
             if *enabled {

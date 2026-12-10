@@ -140,6 +140,25 @@ pub enum Operation {
         domain: RollbackDomain,
         id: String,
     },
+    /// Lifecycle action on a Docker container (opt-in `docker_management` policy).
+    DockerContainer {
+        container: String,
+        action: DockerAction,
+    },
+    /// Read bounded logs from a Docker container via the helper.
+    DockerLogs {
+        container: String,
+        tail: u16,
+    },
+    /// Create or update a LinuxPilot-managed systemd user timer (`linuxpilot-job-<name>`).
+    SchedulerUpsert {
+        job: ScheduledJobSpec,
+    },
+    /// Enable, disable, trigger or delete a LinuxPilot-managed systemd timer.
+    SchedulerAction {
+        name: String,
+        action: SchedulerJobAction,
+    },
 }
 // Password-bearing and key-bearing variants must stay safe in debug tracing.
 impl std::fmt::Debug for Operation {
@@ -605,6 +624,143 @@ impl SshConfigUpdate {
         Ok(())
     }
 }
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DockerAction {
+    Start,
+    Stop,
+    Restart,
+    Pause,
+    Unpause,
+    Remove,
+}
+impl DockerAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+            Self::Pause => "pause",
+            Self::Unpause => "unpause",
+            Self::Remove => "remove",
+        }
+    }
+}
+/// Docker container IDs are 12 to 64 lowercase hexadecimal characters.
+pub fn valid_docker_id(id: &str) -> bool {
+    (12..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SchedulerJobAction {
+    Enable,
+    Disable,
+    RunNow,
+    Delete,
+}
+impl SchedulerJobAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Enable => "enable",
+            Self::Disable => "disable",
+            Self::RunNow => "run_now",
+            Self::Delete => "delete",
+        }
+    }
+}
+fn default_true() -> bool {
+    true
+}
+/// Typed definition of a LinuxPilot-managed systemd timer (`linuxpilot-job-<name>`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduledJobSpec {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub user: String,
+    pub on_calendar: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub persistent: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+pub fn valid_on_calendar(expr: &str) -> bool {
+    let trimmed = expr.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && !trimmed.starts_with('-')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"*:.,/~ -".contains(&b))
+}
+pub fn valid_job_command(path: &str) -> bool {
+    path.len() >= 2
+        && path.len() <= 256
+        && path.starts_with('/')
+        && !path.contains("..")
+        && !path.ends_with('/')
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/_.-".contains(&b))
+}
+pub fn valid_job_working_dir(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 256
+        && path.starts_with('/')
+        && !path.contains("..")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/_.-".contains(&b))
+}
+pub fn valid_job_arg(arg: &str) -> bool {
+    arg.len() <= 256 && arg.bytes().all(|b| (0x20..=0x7e).contains(&b) && b != b'%')
+}
+pub fn valid_job_description(desc: &str) -> bool {
+    desc.len() <= 128
+        && desc
+            .bytes()
+            .all(|b| (0x20..=0x7e).contains(&b) && b != b'%')
+}
+impl ScheduledJobSpec {
+    pub fn unit_base(&self) -> String {
+        format!("linuxpilot-job-{}", self.name)
+    }
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !valid_name(&self.name) {
+            return Err("Job name must be 1–32 lowercase letters, digits, '_' or '-'");
+        }
+        if !valid_job_description(&self.description) {
+            return Err("Description must be at most 128 printable ASCII characters without '%'");
+        }
+        if !valid_name(&self.user) || self.user == "root" || self.user == "linuxpilot" {
+            return Err("Job must run as a regular non-root Linux account");
+        }
+        if !valid_on_calendar(&self.on_calendar) {
+            return Err("Invalid systemd OnCalendar schedule expression");
+        }
+        if !valid_job_command(&self.command) {
+            return Err("Command must be a clean absolute executable path");
+        }
+        if self.args.len() > 16 || self.args.iter().any(|a| !valid_job_arg(a)) {
+            return Err("Provide at most 16 printable ASCII arguments without '%'");
+        }
+        if let Some(dir) = &self.working_dir
+            && !valid_job_working_dir(dir)
+        {
+            return Err("Working directory must be a clean absolute path");
+        }
+        Ok(())
+    }
+}
 pub fn valid_confined_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 4096
@@ -938,6 +1094,20 @@ impl Operation {
             {
                 return Err("Invalid rollback identifier");
             }
+            Self::DockerContainer { container, .. } if !valid_docker_id(container) => {
+                return Err("Invalid Docker container identifier");
+            }
+            Self::DockerLogs { container, tail }
+                if !valid_docker_id(container) || !(1..=500).contains(tail) =>
+            {
+                return Err("Provide a valid container ID and tail between 1 and 500 lines");
+            }
+            Self::SchedulerUpsert { job } => {
+                job.validate()?;
+            }
+            Self::SchedulerAction { name, .. } if !valid_name(name) => {
+                return Err("Invalid scheduled job name");
+            }
             _ => {}
         }
         if let Self::SetPassword { password, .. } = self
@@ -977,6 +1147,9 @@ impl Operation {
                     RollbackDomain::Ssh => "ssh.manage",
                 }
             }
+            Self::DockerContainer { .. } => "docker.manage",
+            Self::DockerLogs { .. } => "docker.read",
+            Self::SchedulerUpsert { .. } | Self::SchedulerAction { .. } => "scheduler.manage",
         }
     }
     pub fn kind(&self) -> &'static str {
@@ -1019,6 +1192,22 @@ impl Operation {
             Self::SshConfig { .. } => "ssh_config",
             Self::ConfirmRollback { .. } => "rollback_confirm",
             Self::RevertRollback { .. } => "rollback_revert",
+            Self::DockerContainer { action, .. } => match action {
+                DockerAction::Start => "docker_start",
+                DockerAction::Stop => "docker_stop",
+                DockerAction::Restart => "docker_restart",
+                DockerAction::Pause => "docker_pause",
+                DockerAction::Unpause => "docker_unpause",
+                DockerAction::Remove => "docker_remove",
+            },
+            Self::DockerLogs { .. } => "docker_logs",
+            Self::SchedulerUpsert { .. } => "scheduler_upsert",
+            Self::SchedulerAction { action, .. } => match action {
+                SchedulerJobAction::Enable => "scheduler_enable",
+                SchedulerJobAction::Disable => "scheduler_disable",
+                SchedulerJobAction::RunNow => "scheduler_run",
+                SchedulerJobAction::Delete => "scheduler_delete",
+            },
         }
     }
     /// Safe audit summary: never include passwords, file contents, or tokens.
@@ -1095,6 +1284,11 @@ impl Operation {
             Self::ConfirmRollback { domain, id } | Self::RevertRollback { domain, id } => {
                 format!("{}:{id}", domain.as_str())
             }
+            Self::DockerContainer { container, .. } | Self::DockerLogs { container, .. } => {
+                container.chars().take(12).collect()
+            }
+            Self::SchedulerUpsert { job } => format!("linuxpilot-job-{}.timer", job.name),
+            Self::SchedulerAction { name, .. } => format!("linuxpilot-job-{name}.timer"),
         }
     }
 }
@@ -1140,6 +1334,10 @@ pub enum HelperRequest {
     /// Read-only effective OpenSSH daemon configuration (`sshd -T`), managed
     /// overrides and pending rollback state.
     SshStatus,
+    /// Read-only Docker engine inventory (containers, images, volumes, networks).
+    DockerStatus,
+    /// Read-only systemd timer inventory and LinuxPilot-managed job metadata.
+    SchedulerStatus,
 }
 // Passwords and tokens must never reach logs through Debug formatting.
 impl std::fmt::Debug for HelperRequest {
@@ -1170,6 +1368,8 @@ impl std::fmt::Debug for HelperRequest {
                 .finish(),
             Self::FirewallStatus => f.write_str("FirewallStatus"),
             Self::SshStatus => f.write_str("SshStatus"),
+            Self::DockerStatus => f.write_str("DockerStatus"),
+            Self::SchedulerStatus => f.write_str("SchedulerStatus"),
         }
     }
 }
@@ -1648,5 +1848,115 @@ mod tests {
             .validate_input()
             .is_err()
         );
+    }
+    #[test]
+    fn docker_and_scheduler_operations_validate_strictly() {
+        assert!(valid_docker_id("0123456789ab"));
+        assert!(valid_docker_id(&"a".repeat(64)));
+        assert!(!valid_docker_id("short"));
+        assert!(!valid_docker_id("0123456789AB"));
+        assert!(!valid_docker_id("--privileged"));
+
+        let start = Operation::DockerContainer {
+            container: "0123456789abcdef".into(),
+            action: DockerAction::Restart,
+        };
+        assert!(start.validate_input().is_ok());
+        assert_eq!(start.permission(), "docker.manage");
+        assert_eq!(start.kind(), "docker_restart");
+        assert_eq!(start.target(), "0123456789ab");
+
+        let logs_ok = Operation::DockerLogs {
+            container: "0123456789abcdef".into(),
+            tail: 200,
+        };
+        assert!(logs_ok.validate_input().is_ok());
+        assert_eq!(logs_ok.permission(), "docker.read");
+        assert!(
+            Operation::DockerLogs {
+                container: "0123456789abcdef".into(),
+                tail: 501,
+            }
+            .validate_input()
+            .is_err()
+        );
+
+        let job_ok = Operation::SchedulerUpsert {
+            job: ScheduledJobSpec {
+                name: "nightly-backup".into(),
+                description: "Sync project files".into(),
+                user: "alice".into(),
+                on_calendar: "daily".into(),
+                command: "/usr/bin/rsync".into(),
+                args: vec!["-a".into(), "/srv/data".into(), "/srv/backup".into()],
+                working_dir: Some("/srv/data".into()),
+                persistent: true,
+                enabled: true,
+            },
+        };
+        assert!(job_ok.validate_input().is_ok());
+        assert_eq!(job_ok.permission(), "scheduler.manage");
+        assert_eq!(job_ok.target(), "linuxpilot-job-nightly-backup.timer");
+
+        // Root, shell metacharacters, traversal, and systemd specifiers (%) are refused.
+        for bad in [
+            ScheduledJobSpec {
+                name: "bad".into(),
+                description: "".into(),
+                user: "root".into(),
+                on_calendar: "daily".into(),
+                command: "/usr/bin/true".into(),
+                args: vec![],
+                working_dir: None,
+                persistent: false,
+                enabled: true,
+            },
+            ScheduledJobSpec {
+                name: "bad".into(),
+                description: "".into(),
+                user: "alice".into(),
+                on_calendar: "daily".into(),
+                command: "/bin/sh -c id".into(),
+                args: vec![],
+                working_dir: None,
+                persistent: false,
+                enabled: true,
+            },
+            ScheduledJobSpec {
+                name: "bad".into(),
+                description: "".into(),
+                user: "alice".into(),
+                on_calendar: "daily".into(),
+                command: "/usr/bin/echo".into(),
+                args: vec!["%u".into()],
+                working_dir: None,
+                persistent: false,
+                enabled: true,
+            },
+            ScheduledJobSpec {
+                name: "bad".into(),
+                description: "".into(),
+                user: "alice".into(),
+                on_calendar: "--help".into(),
+                command: "/usr/bin/true".into(),
+                args: vec![],
+                working_dir: None,
+                persistent: false,
+                enabled: true,
+            },
+        ] {
+            assert!(
+                Operation::SchedulerUpsert { job: bad }
+                    .validate_input()
+                    .is_err()
+            );
+        }
+
+        let run_now = Operation::SchedulerAction {
+            name: "nightly-backup".into(),
+            action: SchedulerJobAction::RunNow,
+        };
+        assert!(run_now.validate_input().is_ok());
+        assert_eq!(run_now.kind(), "scheduler_run");
     }
 }

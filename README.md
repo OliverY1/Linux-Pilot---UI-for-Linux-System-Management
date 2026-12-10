@@ -5,12 +5,13 @@ LinuxPilot manages the machine it runs on. It needs no cloud service, Docker
 runtime, AI, or language model.
 
 **Development release:** monitoring, OS inspection, confined text-file workflows,
-APT package management, and rollback-guarded UFW firewall and OpenSSH server
-configuration work today. People sign in with Linux accounts, as in
-cockpit. 0.4.0 adds UFW and OpenSSH management with timed automatic rollback
-plus a neutral UI restyle; 0.3.0 was verified in the browser (including real
-package installs and removals) on Debian 12 (arm64), and sign-in was also
-verified on Debian 13 (amd64).
+APT package management, rollback-guarded UFW firewall and OpenSSH server
+configuration, opt-in Docker inspection/control, and typed systemd scheduled
+user jobs work today. People sign in with Linux accounts, as in cockpit.
+0.5.0 adds helper-backed Docker inspection/control and typed non-root systemd
+scheduled tasks; 0.3.0 was verified in the browser (including real package
+installs and removals) on Debian 12 (arm64), and sign-in was also verified on
+Debian 13 (amd64).
 Most privileged administration has not yet been validated in disposable
 distribution integration tests. This is
 not a complete production release. See [implementation status](IMPLEMENTATION_STATUS.md)
@@ -28,8 +29,18 @@ and the [checkable plan](IMPLEMENTATION_PLAN.md) before installation.
   one collector, authenticated WebSocket updates, SQLite history and charts.
 - Real local Linux account/group inventory, process details, D-Bus systemd units
   and dependencies, bounded system journal queries and JSON export.
-- Network interfaces/routes/DNS/listeners and block-device trees. Docker
-  inventory when available to the OS identity. No mock production data.
+- Network interfaces/routes/DNS/listeners and block-device trees. No mock
+  production data.
+- Helper-backed Docker inspection and opt-in container control: administrators
+  can inspect containers, images, volumes, networks and bounded container logs
+  without adding the API user to the `docker` group; setting
+  `docker_management = true` in `/etc/linuxpilot/helper.toml` unlocks start,
+  stop, restart, pause, unpause and non-forced container removal.
+- Typed Scheduled Tasks (`systemd` timers): inspect system and managed timers
+  with schedules, next/last run times and log links; create, edit, enable,
+  disable, trigger and delete hardened `linuxpilot-job-*` user timers running
+  as non-root accounts with `NoNewPrivileges=yes` and `systemd-analyze calendar`
+  validation.
 - Rollback-guarded UFW firewall management: read live rules, default policies,
   IPv6 and logging state through the helper; add/delete typed rules, update
   defaults/logging, and enable/disable UFW. Every change starts a transient
@@ -57,9 +68,9 @@ and the [checkable plan](IMPLEMENTATION_PLAN.md) before installation.
   fixed set of typed account/group/service/process/file-permission operations,
   each checked against a live administrative session.
 
-Terminal, network interface/route changes, disk mutation, recursive ACLs, home
-directory moves and scheduled-job changes remain unavailable. Each
-corresponding interface explains its actual capability limits.
+Terminal, network interface/route changes, disk mutation, recursive ACLs and home
+directory moves remain unavailable. Each corresponding interface explains its
+actual capability limits.
 
 ## Run from source
 
@@ -116,7 +127,7 @@ that configuration is not evidence of a completed ARM64 release.
 Review the package and status before installing:
 
 ```sh
-sudo scripts/install.sh target/packages/linuxpilot_0.4.0_amd64.deb
+sudo scripts/install.sh target/packages/linuxpilot_0.5.0_amd64.deb
 ```
 
 The API binds to loopback and runs as `linuxpilot`; the helper runs as root and

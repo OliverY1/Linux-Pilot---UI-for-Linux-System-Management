@@ -1291,3 +1291,144 @@ async fn firewall_and_ssh_endpoints_enforce_permissions_and_validation() {
         StatusCode::SERVICE_UNAVAILABLE
     );
 }
+#[tokio::test]
+async fn docker_and_scheduler_endpoints_enforce_permissions_and_validation() {
+    let f = Fixture::new().await;
+    let admin = f.session(Administrative).await;
+    let viewer = f.session(Limited).await;
+
+    // Docker requires administrative access (docker.read); limited sessions get 403.
+    assert_eq!(
+        f.call("GET", "/docker", Some(&viewer), Value::Null).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, docker) = f.call("GET", "/docker", Some(&admin), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(docker["management"], false);
+
+    assert_eq!(
+        f.call(
+            "GET",
+            "/docker/containers/0123456789abcdef/logs",
+            Some(&viewer),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        f.call(
+            "GET",
+            "/docker/containers/not-a-valid-id/logs",
+            Some(&admin),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        f.call(
+            "GET",
+            "/docker/containers/0123456789abcdef/logs?tail=999",
+            Some(&admin),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        f.call(
+            "GET",
+            "/docker/containers/0123456789abcdef/logs?tail=100",
+            Some(&admin),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // Scheduler read works for limited sessions; mutations require administrative access.
+    let (status, sched) = f
+        .call("GET", "/scheduler", Some(&viewer), Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sched["management"], false);
+
+    let docker_op = json!({
+        "operation": {
+            "operation": "docker_container",
+            "container": "0123456789abcdef",
+            "action": "restart"
+        },
+        "confirmed": true
+    });
+    assert_eq!(
+        f.call("POST", "/operations", Some(&viewer), docker_op.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        f.call("POST", "/operations", Some(&admin), docker_op)
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    let sched_op = json!({
+        "operation": {
+            "operation": "scheduler_upsert",
+            "job": {
+                "name": "nightly-backup",
+                "description": "Nightly sync",
+                "user": "alice",
+                "on_calendar": "daily",
+                "command": "/usr/bin/true",
+                "args": [],
+                "persistent": true,
+                "enabled": true
+            }
+        },
+        "confirmed": true
+    });
+    assert_eq!(
+        f.call("POST", "/operations", Some(&viewer), sched_op.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        f.call("POST", "/operations", Some(&admin), sched_op)
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // Root user or systemd specifier (%) in scheduled job is rejected with 400.
+    let bad_sched = json!({
+        "operation": {
+            "operation": "scheduler_upsert",
+            "job": {
+                "name": "bad-job",
+                "description": "",
+                "user": "root",
+                "on_calendar": "daily",
+                "command": "/usr/bin/true",
+                "args": ["%u"],
+                "persistent": false,
+                "enabled": true
+            }
+        },
+        "confirmed": true
+    });
+    assert_eq!(
+        f.call("POST", "/operations", Some(&admin), bad_sched)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+}

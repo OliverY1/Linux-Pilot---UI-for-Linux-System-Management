@@ -1,7 +1,16 @@
 # Implementation status
 
-LinuxPilot 0.4.0 is an **incomplete, security-sensitive development release**.
+LinuxPilot 0.5.0 is an **incomplete, security-sensitive development release**.
 It does not yet satisfy the full product definition of done. Updated 2026-12-10.
+
+> **0.5.0 adds helper-backed Docker management and typed systemd Scheduled Tasks**
+> for general Debian (12/13) and Ubuntu (22.04/24.04+) servers. Docker container
+> lifecycle control is opt-in (`docker_management = false` by default), while
+> read-only Docker inventory and bounded container logs work out of the box for
+> administrators. Scheduled user jobs (`linuxpilot-job-*`) run as regular
+> non-root accounts with `NoNewPrivileges=yes`, empty capabilities and
+> `systemd-analyze calendar` validation. See
+> [Docker and scheduled tasks (0.5.0)](#docker-and-scheduled-tasks-050).
 
 > **0.4.0 adds rollback-guarded UFW firewall and OpenSSH server management**
 > along with the calmer, neutral web interface restyle. Both UFW and OpenSSH
@@ -70,6 +79,34 @@ It does not yet satisfy the full product definition of done. Updated 2026-12-10.
   explicit opt-in and root).
 - MIT license, architecture/API/security/developer/install/configuration/testing/
   troubleshooting/release/dependency documentation; systemd/deb/CI sources.
+
+## Docker and scheduled tasks (0.5.0)
+
+- Helper-backed Docker module (`privileged-helper/src/docker.rs`):
+  - `GET /api/v1/docker` (`docker.read`, administrative access only) inspects
+    engine version, containers, images, volumes and networks over
+    `unix:///var/run/docker.sock` without placing `linuxpilot` in the `docker`
+    group, returning clean unavailable states when Docker is absent or stopped.
+  - `GET /api/v1/docker/containers/{id}/logs` (`docker.read`, live admin token)
+    returns bounded stdout/stderr logs (`tail=1..500`, capped at 32 KiB).
+  - Typed `docker_container` operation (`docker.manage`): `start`, `stop`,
+    `restart`, `pause`, `unpause` and non-forced `remove`. Disabled by default
+    (`docker_management = false` in `/etc/linuxpilot/helper.toml`) because
+    Docker daemon control is root-equivalent.
+- Helper-backed systemd Scheduled Tasks module (`privileged-helper/src/scheduler.rs`):
+  - `GET /api/v1/scheduler` inspects all systemd timers via `systemctl show`
+    (compatible with systemd >= 249 on Ubuntu 22.04+ and Debian 12/13),
+    reporting schedules, next/last triggers, target units, persistence and
+    managed job metadata.
+  - Typed `scheduler_upsert` and `scheduler_action` operations
+    (`scheduler.manage`, `scheduler_management = true` by default): create,
+    edit, enable, disable, trigger (`run_now`) and delete
+    `linuxpilot-job-<name>.{timer,service}` units only. Jobs run as existing
+    regular non-root Linux users (UID 1000–65533) with `NoNewPrivileges=yes`,
+    empty `CapabilityBoundingSet=`, `PrivateTmp=yes`, no shell, no `%`
+    specifiers, and `systemd-analyze calendar` validation.
+- Dedicated Docker and Scheduled Tasks pages with tabbed inventory, bounded
+  container log viewer, timer filters, schedule presets and direct Logs links.
 
 ## Firewall and SSH management (0.4.0)
 
@@ -234,8 +271,8 @@ and purge.
 - Network interface/route configuration and connection rollback.
 - Package rollback (Debian archives rarely keep older versions), held packages,
   repository management and unattended-upgrades configuration.
-- SMART, mounts/fsck/LVM/RAID administration; Docker lifecycle/resources/logs/images.
-- Scheduled-job CRUD/history/next execution; restricted PTY web terminal.
+- SMART, mounts/fsck/LVM/RAID administration; Docker image pulls/compose/exec.
+- Restricted PTY web terminal.
 - Backup/restore UI and automation; signed releases/automatic updater.
 - Generated OpenAPI/TypeScript contracts; current contracts are hand maintained.
 - Fresh Debian/Ubuntu and ARM64/Raspberry Pi OS installation/integration matrix.

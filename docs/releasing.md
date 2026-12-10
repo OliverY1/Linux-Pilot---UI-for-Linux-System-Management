@@ -47,6 +47,20 @@ versioned migrations during startup. A migration failure prevents startup.
 Running services are restarted by package hooks; inspect journal errors after
 upgrade and review the helper policy's `services` list.
 
+### Upgrading from 0.4 to 0.5
+
+0.5 adds opt-in Docker management and typed systemd scheduled user jobs:
+
+- No SQLite migration is required (`0004` remains the latest schema).
+- Administrators get `docker.manage` and `scheduler.manage` permissions.
+- `docker_management` defaults to `false` in `/etc/linuxpilot/helper.toml`
+  (read-only Docker inventory and bounded container logs work out of the box
+  when Docker is installed; set `docker_management = true` to enable container
+  start/stop/restart/pause/unpause/remove).
+- `scheduler_management` defaults to `true`; managed jobs are strictly confined
+  to `linuxpilot-job-*.{timer,service}` units running as regular non-root users
+  with `NoNewPrivileges=yes` and an empty capability bounding set.
+
 ### Upgrading from 0.3 to 0.4
 
 0.4 adds rollback-guarded UFW firewall and OpenSSH server configuration, plus

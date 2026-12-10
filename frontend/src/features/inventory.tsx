@@ -23,11 +23,7 @@ function array(v: JsonValue | undefined): RecordValue[] {
 function display(v: JsonValue | undefined) {
   return typeof v === "object" ? JSON.stringify(v) : String(v ?? "—");
 }
-export function Inventory({
-  kind,
-}: {
-  kind: "network" | "storage" | "docker" | "scheduler";
-}) {
+export function Inventory({ kind }: { kind: "network" | "storage" }) {
   const q = useQuery({
     queryKey: [kind],
     queryFn: () => api<RecordValue>(`/${kind}`),
@@ -139,31 +135,6 @@ export function Inventory({
             </pre>
           </section>
         </>
-      )}
-      {kind === "docker" && (
-        <DataTable
-          rows={array(d.containers)}
-          label="containers"
-          columns={[
-            { key: "Names", label: "Name" },
-            { key: "ID", label: "Container ID" },
-            { key: "Image", label: "Image" },
-            { key: "Status", label: "Status" },
-            { key: "Ports", label: "Ports" },
-          ]}
-        />
-      )}
-      {kind === "scheduler" && (
-        <DataTable
-          rows={array(d.timers)}
-          label="timers"
-          columns={[
-            { key: "name", label: "Timer" },
-            { key: "description", label: "Description" },
-            { key: "active", label: "State" },
-            { key: "sub", label: "Substate" },
-          ]}
-        />
       )}
     </>
   );

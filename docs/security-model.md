@@ -196,6 +196,27 @@ capabilities. PAM and NSS modules are trusted. Secrets are not guaranteed
 zeroized. Second factors and one-time codes, signed updates, penetration testing
 and privileged disposable integration verification remain outstanding.
 
+## Docker and typed scheduled jobs
+
+- **Docker**: The unprivileged `linuxpilot` API user is never added to the
+  `docker` group. Administrators (`docker.read`) inspect containers, images,
+  volumes, networks and bounded container logs (up to 32 KiB, verified by a live
+  admin token) through the helper over `unix:///var/run/docker.sock`. Container
+  lifecycle mutations (`start`, `stop`, `restart`, `pause`, `unpause`, and
+  non-forced `rm`) are **disabled by default** (`docker_management = false` in
+  `/etc/linuxpilot/helper.toml`) and require explicit host-administrator opt-in.
+  Arbitrary `docker run`, `docker exec`, and forced removals are not exposed.
+- **Scheduled Tasks**: LinuxPilot only creates, edits, enables, disables,
+  triggers or deletes systemd units strictly prefixed with `linuxpilot-job-`.
+  System timers are read-only. Every managed job runs as an existing regular
+  non-root Linux account (UID 1000–65533, never `root` or `linuxpilot`) with
+  `NoNewPrivileges=yes`, an empty `CapabilityBoundingSet=`, `PrivateTmp=yes`
+  and `UMask=0077`. Commands must be clean absolute executable paths with
+  separately quoted arguments (no shell, no `%` systemd specifier expansion),
+  and `OnCalendar` expressions are verified by `systemd-analyze calendar` before
+  writing unit files. Set `scheduler_management = false` in
+  `/etc/linuxpilot/helper.toml` to disable job management.
+
 No network interface/route mutations run without a connection rollback adapter.
-No root terminal, scheduler command execution or Docker socket proxy exists.
+No root terminal or arbitrary Docker socket proxy exists.
 See IMPLEMENTATION_STATUS.md for the precise feature matrix.

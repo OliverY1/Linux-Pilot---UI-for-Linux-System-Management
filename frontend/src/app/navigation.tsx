@@ -138,13 +138,15 @@ export const groups: {
         path: "/docker",
         label: "Docker",
         icon: Container,
-        description: "Containers, when LinuxPilot may read the Docker engine.",
+        description:
+          "Docker containers, images, volumes, networks and opt-in container control.",
       },
       {
         path: "/scheduler",
         label: "Scheduled Tasks",
         icon: CalendarClock,
-        description: "systemd timers. Read-only.",
+        description:
+          "systemd timers and hardened LinuxPilot-managed user jobs.",
       },
       {
         path: "/terminal",

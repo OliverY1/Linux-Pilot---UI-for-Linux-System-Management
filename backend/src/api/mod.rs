@@ -175,13 +175,66 @@ pub async fn ssh(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
         Err(e) => Err(e),
     }
 }
-pub async fn docker(a: Auth) -> ApiResult<Json<Value>> {
+pub async fn docker(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
     a.require("docker.read")?;
-    Ok(Json(inventory::docker().await?))
+    match helper::call(&s, HelperRequest::DockerStatus).await {
+        Ok(resp) => Ok(Json(resp.data.unwrap_or_else(|| json!({})))),
+        Err(e) if e.1 == "helper_unavailable" => Ok(Json(json!({
+            "installed": null,
+            "running": false,
+            "containers": [],
+            "images": [],
+            "volumes": [],
+            "networks": [],
+            "management": false,
+            "helper_available": false,
+            "reason": "The LinuxPilot helper service is not running. Start linuxpilot-helper.service to inspect Docker.",
+        }))),
+        Err(e) => Err(e),
+    }
 }
-pub async fn scheduler(a: Auth) -> ApiResult<Json<Value>> {
+#[derive(Default, Deserialize)]
+pub struct DockerLogsQuery {
+    pub tail: Option<u16>,
+}
+pub async fn docker_logs(
+    State(s): State<AppState>,
+    a: Auth,
+    Path(id): Path<String>,
+    ApiQuery(q): ApiQuery<DockerLogsQuery>,
+) -> ApiResult<Json<Value>> {
+    a.require("docker.read")?;
+    let tail = q.tail.unwrap_or(200);
+    if !linuxpilot_shared::valid_docker_id(&id) || !(1..=500).contains(&tail) {
+        return Err(ApiError::bad(
+            "Provide a valid container ID and tail between 1 and 500 lines",
+        ));
+    }
+    let result = privileged(
+        &s,
+        &a,
+        Operation::DockerLogs {
+            container: id,
+            tail,
+        },
+    )
+    .await?;
+    Ok(Json(result.data.unwrap_or_else(|| json!({"output": ""}))))
+}
+pub async fn scheduler(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
     a.require("scheduler.read")?;
-    Ok(Json(inventory::scheduler().await?))
+    match helper::call(&s, HelperRequest::SchedulerStatus).await {
+        Ok(resp) => Ok(Json(resp.data.unwrap_or_else(|| json!({})))),
+        Err(e) if e.1 == "helper_unavailable" => {
+            let mut fallback = inventory::scheduler()
+                .await
+                .unwrap_or_else(|_| json!({"timers": []}));
+            fallback["management"] = json!(false);
+            fallback["helper_available"] = json!(false);
+            Ok(Json(fallback))
+        }
+        Err(e) => Err(e),
+    }
 }
 #[derive(Deserialize)]
 pub struct LogQuery {
@@ -450,7 +503,7 @@ pub async fn operate_async(
 }
 pub async fn capabilities(a: Auth) -> Json<Value> {
     Json(
-        json!({"permissions":a.permissions,"username":a.username,"administrator":a.administrator,"can_administer":a.can_administer,"privileged_operations":"Require administrative access: a helper-issued token for a member of the administrator group","disabled":{"terminal":"PTY OS identity isolation has not been implemented","network_changes":"Connection rollback adapter pending","disk_changes":"Device identity and recovery guards pending","scheduler_changes":"Typed user-job adapter pending","docker_control":"Independent root-equivalent authorization pending","sudo_policies":"Restricted policy validation pending"}}),
+        json!({"permissions":a.permissions,"username":a.username,"administrator":a.administrator,"can_administer":a.can_administer,"privileged_operations":"Require administrative access: a helper-issued token for a member of the administrator group","disabled":{"terminal":"PTY OS identity isolation has not been implemented","network_changes":"Connection rollback adapter pending","disk_changes":"Device identity and recovery guards pending","sudo_policies":"Restricted policy validation pending"}}),
     )
 }
 pub async fn settings(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {

@@ -36,8 +36,10 @@ import {
   Unsupported,
 } from "../features/administration";
 import { Files } from "../features/files";
+import { Docker } from "../features/docker";
 import { Firewall } from "../features/firewall";
 import { Packages } from "../features/packages";
+import { Scheduler } from "../features/scheduler";
 import { Ssh } from "../features/ssh";
 import { Inventory, LogViewer } from "../features/inventory";
 import { Settings, Security } from "../features/settings";
@@ -234,15 +236,15 @@ function Layout({ auth, refresh }: { auth: Auth; refresh: () => void }) {
               <Route path="/packages" element={<Packages />} />
               <Route path="/firewall" element={<Firewall />} />
               <Route path="/ssh" element={<Ssh />} />
-              {(["network", "storage", "docker", "scheduler"] as const).map(
-                (kind) => (
-                  <Route
-                    key={kind}
-                    path={`/${kind}`}
-                    element={<Inventory kind={kind} />}
-                  />
-                ),
-              )}
+              <Route path="/docker" element={<Docker />} />
+              <Route path="/scheduler" element={<Scheduler />} />
+              {(["network", "storage"] as const).map((kind) => (
+                <Route
+                  key={kind}
+                  path={`/${kind}`}
+                  element={<Inventory kind={kind} />}
+                />
+              ))}
               <Route
                 path="/terminal"
                 element={

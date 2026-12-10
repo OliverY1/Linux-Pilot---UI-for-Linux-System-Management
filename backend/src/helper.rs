@@ -76,7 +76,7 @@ pub async fn call(s: &AppState, request: HelperRequest) -> ApiResult<HelperRespo
         written?;
         let mut line = String::new();
         BufReader::new(socket)
-            .take(65536)
+            .take(262_144)
             .read_line(&mut line)
             .await?;
         if line.is_empty() {

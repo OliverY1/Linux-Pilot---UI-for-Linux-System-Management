@@ -30,6 +30,16 @@ services = []
 # validated with sshd -t and guarded by timed automatic rollback). Set to false to turn it off.
 # ssh_management = true
 
+# Docker container lifecycle control (start, stop, restart, pause, unpause,
+# non-forced remove) on the Docker page. Off by default because Docker control
+# is root-equivalent; set to true to opt in on hosts where administrators
+# manage containers through LinuxPilot.
+# docker_management = false
+
+# Typed user scheduled tasks (linuxpilot-job-*.timer/service) on the Scheduled
+# Tasks page. Jobs run as a regular non-root user with NoNewPrivileges=yes.
+# scheduler_management = true
+
 # Packages no transaction may remove, in addition to the built-in list
 # (linuxpilot, apt, dpkg, libc6, systemd, dbus, sudo, PAM, login, passwd,
 # openssh-server and others). List what this server cannot run without.

@@ -58,7 +58,7 @@ Permissions with limited access: `system.read`, `processes.read`, `users.read`,
 `groups.read`, `services.read`, `network.read`, `storage.read`, `packages.read`,
 `ssh.read`, `scheduler.read`, `security.read`. Administrative access adds
 `logs.read`, `files.read`, `files.write`, `permissions.read`, `permissions.manage`,
-`docker.read`, `audit.read`, `settings.manage`, `processes.manage`,
+`docker.read`, `docker.manage`, `scheduler.manage`, `audit.read`, `settings.manage`, `processes.manage`,
 `services.manage`, `packages.manage`, `firewall.manage`, `ssh.manage`,
 `users.create`, `users.modify`, `users.delete`, `groups.manage`.
 
@@ -83,8 +83,9 @@ Permissions with limited access: `system.read`, `processes.read`, `users.read`,
 | /packages/updates | packages.read | Pending updates from an APT simulation with their security class, `lists_updated` (Unix time of the newest package list), `reboot_required` and `reboot_packages`, `interrupted` (an unfinished dpkg run), `error` (why APT could not simulate, or null) and `management` (whether the helper policy allows package transactions) |
 | /packages/{name} | packages.read | Package metadata from dpkg-query -s |
 | /ssh | ssh.read | Effective OpenSSH settings (`sshd -T`), systemd service/socket activation state, managed drop-in overrides (`00-linuxpilot.conf`), management flag, and any pending timed rollback |
-| /docker | docker.read | Local engine container inventory, where accessible |
-| /scheduler | scheduler.read | Loaded systemd timers |
+| /docker | docker.read | Helper-backed Docker engine inventory (version, containers, images, volumes, networks, opt-in `management` flag) |
+| /docker/containers/{id}/logs | docker.read | Bounded stdout/stderr logs for one container (`?tail=1..500`, default 200, capped at 32 KiB) |
+| /scheduler | scheduler.read | Systemd timer inventory (schedule, next/last run, target unit, enabled state) and LinuxPilot-managed job metadata |
 | /security/overview | security.read | Explained deterministic findings, UID 0 accounts |
 | /files?path=. | files.read | Up to 2000 entries with name, directory, symlink, size, mode, uid, gid and `modified` (Unix seconds) |
 | /files/content?path=relative | files.read | UTF-8 text up to 1 MiB and SHA-256 digest |
@@ -157,6 +158,10 @@ policy's `file_root`. No arbitrary command field exists.
 | ssh_config | settings, rollback_seconds? | ssh.manage |
 | confirm_rollback | domain (`firewall` \| `ssh`), id | firewall.manage / ssh.manage |
 | revert_rollback | domain (`firewall` \| `ssh`), id | firewall.manage / ssh.manage |
+| docker_container | container (12–64 hex ID), action (`start` \| `stop` \| `restart` \| `pause` \| `unpause` \| `remove`) | docker.manage |
+| docker_logs | container (12–64 hex ID), tail (1..500) | docker.read |
+| scheduler_upsert | job (`name`, `description`, `user`, `on_calendar`, `command`, `args`, `working_dir?`, `persistent`, `enabled`) | scheduler.manage |
+| scheduler_action | name, action (`enable` \| `disable` \| `run_now` \| `delete`) | scheduler.manage |
 
 `set_administrator` adds or removes a regular account from the first
 administrator group with `gpasswd`. People cannot remove their own rights, and

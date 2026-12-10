@@ -23,7 +23,7 @@ limitations are in IMPLEMENTATION_STATUS.md.
 - [x] Privileged APT transactions (refresh, upgrade, install, remove, purge, dpkg repair) with re-planned removal checks, transient systemd units and job recovery (0.3.0; verified on Debian 12 arm64).
 - [ ] OpenAPI schema generation.
 - [ ] Rollback-based firewall, network and SSH configuration (0.4.0: rollback-guarded UFW firewall and OpenSSH drop-in configuration implemented; network interface/route rollback pending).
-- [ ] Storage administration, complete Docker and typed scheduled jobs.
+- [ ] Storage administration, complete Docker and typed scheduled jobs (0.5.0: opt-in helper-backed Docker inventory/logs/container lifecycle and hardened typed systemd user timers implemented; storage administration pending).
 - [ ] Restricted OS identity and PTY terminal lifecycle.
 - [ ] Second-factor sign-in, backup/restore UI.
 - [ ] Independent security review, signed releases and final production validation.

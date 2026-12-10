@@ -46,6 +46,8 @@ mode 0600), read again for every request:
 | package_management | true | Whether administrators may refresh, upgrade, install and remove APT packages |
 | firewall_management | true | Whether administrators may change UFW firewall rules, defaults, logging and state |
 | ssh_management | true | Whether administrators may change managed OpenSSH overrides in `/etc/ssh/sshd_config.d/00-linuxpilot.conf` |
+| docker_management | false | Opt-in Docker container lifecycle control (`start`, `stop`, `restart`, `pause`, `unpause`, non-forced `rm`). Off by default because Docker access is root-equivalent |
+| scheduler_management | true | Whether administrators may create, edit, enable, disable, trigger or delete LinuxPilot-managed systemd timers (`linuxpilot-job-*`) |
 | protected_packages | [] | Packages no transaction may remove, in addition to the built-in list (LinuxPilot, APT, dpkg, libc, systemd, sudo, PAM, OpenSSH server and others) |
 
 The example is shipped as `/usr/share/linuxpilot/helper.toml.example`.

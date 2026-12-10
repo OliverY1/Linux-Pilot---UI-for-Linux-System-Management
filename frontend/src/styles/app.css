@@ -2078,6 +2078,16 @@ select:user-invalid {
 .inline-link:hover {
   text-decoration: underline;
 }
+.inline-select {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+.inline-select select {
+  width: auto;
+  padding: 5px 8px;
+}
 @media (max-width: 900px) {
   .overview-grid {
     grid-template-columns: minmax(0, 1fr);

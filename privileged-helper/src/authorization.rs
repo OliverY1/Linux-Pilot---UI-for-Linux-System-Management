@@ -49,6 +49,14 @@ pub struct Policy {
     /// Whether administrators may change managed OpenSSH server overrides.
     #[serde(default = "enabled")]
     pub ssh_management: bool,
+    /// Whether administrators may start, stop, restart, pause or remove Docker
+    /// containers. Disabled by default because Docker control is root-equivalent.
+    #[serde(default)]
+    pub docker_management: bool,
+    /// Whether administrators may create, edit, trigger or delete LinuxPilot-managed
+    /// systemd timers (`linuxpilot-job-*`).
+    #[serde(default = "enabled")]
+    pub scheduler_management: bool,
     /// Packages no transaction may remove, in addition to the built-in list
     /// (LinuxPilot, APT, dpkg, systemd, sudo, PAM, OpenSSH server and others).
     #[serde(default)]
@@ -156,6 +164,8 @@ pub fn test_policy(api_uid: u32, file_root: PathBuf) -> Policy {
         package_management: true,
         firewall_management: true,
         ssh_management: true,
+        docker_management: false,
+        scheduler_management: true,
         protected_packages: vec!["nginx".into()],
         legacy_grants: None,
     }
@@ -175,6 +185,8 @@ mod tests {
             p.package_management
                 && p.firewall_management
                 && p.ssh_management
+                && !p.docker_management
+                && p.scheduler_management
                 && p.protected_packages.is_empty()
         );
         p.validate().unwrap();

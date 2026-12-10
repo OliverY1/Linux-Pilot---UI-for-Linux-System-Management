@@ -234,7 +234,107 @@ export type Operation =
       operation: "revert_rollback";
       domain: RollbackDomain;
       id: string;
+    }
+  | {
+      operation: "docker_container";
+      container: string;
+      action: DockerAction;
+    }
+  | {
+      operation: "docker_logs";
+      container: string;
+      tail: number;
+    }
+  | {
+      operation: "scheduler_upsert";
+      job: ScheduledJobSpec;
+    }
+  | {
+      operation: "scheduler_action";
+      name: string;
+      action: SchedulerJobAction;
     };
+export type DockerAction =
+  "start" | "stop" | "restart" | "pause" | "unpause" | "remove";
+export interface DockerContainer {
+  id: string;
+  short_id: string;
+  name: string;
+  image: string;
+  state: string;
+  status: string;
+  ports: string;
+  created_at: string;
+  running_for: string;
+}
+export interface DockerImage {
+  id: string;
+  repository: string;
+  tag: string;
+  size: string;
+  created_since: string;
+}
+export interface DockerVolume {
+  name: string;
+  driver: string;
+  mountpoint: string;
+}
+export interface DockerNetwork {
+  id: string;
+  name: string;
+  driver: string;
+  scope: string;
+}
+export interface DockerStatus {
+  installed: boolean | null;
+  running: boolean;
+  version?: string;
+  containers: DockerContainer[];
+  images: DockerImage[];
+  volumes: DockerVolume[];
+  networks: DockerNetwork[];
+  management: boolean;
+  helper_available?: boolean;
+  reason?: string;
+}
+export interface DockerLogsResponse {
+  container: string;
+  tail: number;
+  output: string;
+  truncated: boolean;
+}
+export type SchedulerJobAction = "enable" | "disable" | "run_now" | "delete";
+export interface ScheduledJobSpec {
+  name: string;
+  description: string;
+  user: string;
+  on_calendar: string;
+  command: string;
+  args: string[];
+  working_dir?: string | null;
+  persistent: boolean;
+  enabled: boolean;
+}
+export interface TimerEntry {
+  name: string;
+  description: string;
+  active: string;
+  sub: string;
+  enabled: string;
+  unit: string;
+  next_run: string | null;
+  last_run: string | null;
+  persistent: boolean;
+  schedule: string;
+  managed: boolean;
+  job_name: string | null;
+  spec?: ScheduledJobSpec;
+}
+export interface SchedulerStatus {
+  timers: TimerEntry[];
+  management: boolean;
+  helper_available?: boolean;
+}
 export type RollbackDomain = "firewall" | "ssh";
 export interface PendingRollback {
   id: string;

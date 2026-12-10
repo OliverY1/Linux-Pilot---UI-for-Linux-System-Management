@@ -130,6 +130,7 @@ pub fn router(s: AppState) -> Router {
         .route("/packages/{name}", get(crate::api::package_detail))
         .route("/ssh", get(crate::api::ssh))
         .route("/docker", get(crate::api::docker))
+        .route("/docker/containers/{id}/logs", get(crate::api::docker_logs))
         .route("/scheduler", get(crate::api::scheduler))
         .route("/security/overview", get(crate::api::security))
         .route("/files", get(crate::modules::filesystem::list))

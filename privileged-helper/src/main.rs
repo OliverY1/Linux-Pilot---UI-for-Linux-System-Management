@@ -1,10 +1,12 @@
 mod authorization;
+mod docker;
 mod firewall;
 mod nss;
 mod operations;
 mod packages;
 mod pam;
 mod rollback;
+mod scheduler;
 mod sessions;
 mod ssh;
 use authorization::Policy;
@@ -234,6 +236,8 @@ async fn dispatch(policy: &Policy, state: &State, request: HelperRequest) -> Hel
             "package_management": policy.package_management,
             "firewall_management": policy.firewall_management,
             "ssh_management": policy.ssh_management,
+            "docker_management": policy.docker_management,
+            "scheduler_management": policy.scheduler_management,
         }))),
         HelperRequest::Revoke { token } => {
             state.sessions.lock().unwrap().revoke(&token);
@@ -250,6 +254,14 @@ async fn dispatch(policy: &Policy, state: &State, request: HelperRequest) -> Hel
             Err(e) => denied(codes::OPERATION_REJECTED, e.to_string()),
         },
         HelperRequest::SshStatus => match ssh::status(policy).await {
+            Ok(data) => completed(Some(data)),
+            Err(e) => denied(codes::OPERATION_REJECTED, e.to_string()),
+        },
+        HelperRequest::DockerStatus => match docker::status(policy).await {
+            Ok(data) => completed(Some(data)),
+            Err(e) => denied(codes::OPERATION_REJECTED, e.to_string()),
+        },
+        HelperRequest::SchedulerStatus => match scheduler::status(policy).await {
             Ok(data) => completed(Some(data)),
             Err(e) => denied(codes::OPERATION_REJECTED, e.to_string()),
         },
