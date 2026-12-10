@@ -9,7 +9,6 @@ import {
   Play,
   Square,
   KeyRound,
-  Info,
   Pencil,
   Trash2,
   CalendarClock,
@@ -270,9 +269,6 @@ export function Users() {
             label: "Account",
             render: (u) => (
               <div className="name-cell">
-                <span className="avatar">
-                  {u.name.slice(0, 2).toUpperCase()}
-                </span>
                 <div>
                   <strong>{u.name}</strong>
                   <small>{u.description || "—"}</small>
@@ -296,14 +292,7 @@ export function Users() {
             label: "Server administrator",
             value: (u) => (u.administrator ? 1 : 0),
             render: (u) =>
-              u.administrator ? (
-                <Badge tone="good">
-                  <ShieldCheck size={13} />
-                  Administrator
-                </Badge>
-              ) : (
-                "—"
-              ),
+              u.administrator ? <Badge tone="good">Administrator</Badge> : "—",
           },
           { key: "shell", label: "Shell" },
           { key: "home", label: "Home directory" },
@@ -1111,12 +1100,11 @@ export function Services() {
 export function Unsupported({ reason }: { reason: string }) {
   return (
     <div className="panel unsupported">
-      <Info size={32} />
-      <h2>Capability not enabled</h2>
+      <h2>Not available yet</h2>
       <p>{reason}</p>
       <p className="muted">
-        This operation remains disabled until its OS authorization and recovery
-        safeguards are implemented.
+        It stays disabled until its authorization and recovery safeguards are
+        implemented.
       </p>
     </div>
   );

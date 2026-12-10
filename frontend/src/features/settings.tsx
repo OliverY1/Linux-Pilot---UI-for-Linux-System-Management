@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Download, Save, ShieldCheck, UserRound } from "lucide-react";
+import { Download, Save } from "lucide-react";
 import { api, mutate } from "../services/api";
 import type {
   Settings as AppSettings,
@@ -155,10 +155,7 @@ export function Settings() {
         </section>
       </div>
       <section className="panel settings-panel">
-        <h3>
-          <UserRound size={17} />
-          Your Linux account
-        </h3>
+        <h3>Your Linux account</h3>
         <p>
           {auth.username}{" "}
           <Badge tone={auth.administrator ? "good" : "neutral"}>
@@ -265,16 +262,20 @@ export function Security() {
         These findings explain deterministic configuration checks and capability
         limits. They are not confirmed vulnerabilities.
       </Notice>
-      <div className="security-findings">
-        {q.data.findings.map((f) => (
-          <section className="panel" key={f.title}>
-            <ShieldCheck size={22} />
-            <Badge>{f.level}</Badge>
-            <h3>{f.title}</h3>
-            <p className="muted">{f.reason}</p>
-          </section>
-        ))}
-      </div>
+      <section className="panel">
+        <div className="panel-heading">
+          <h3>Checks</h3>
+        </div>
+        <ul className="findings">
+          {q.data.findings.map((f) => (
+            <li key={f.title}>
+              <Badge>{f.level}</Badge>
+              <strong>{f.title}</strong>
+              <p className="muted">{f.reason}</p>
+            </li>
+          ))}
+        </ul>
+      </section>
       <section className="panel settings-panel">
         <h3>Access configuration</h3>
         <p>

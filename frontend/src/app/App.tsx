@@ -18,9 +18,8 @@ import {
   Sun,
   RefreshCw,
   LogOut,
-  ChevronRight,
+  ChevronDown,
   UserRound,
-  Radio,
 } from "lucide-react";
 import { api, ApiError, setCsrf } from "../services/api";
 import type { Auth, AuthStatus } from "../types/api";
@@ -39,7 +38,7 @@ import { Files } from "../features/files";
 import { Packages } from "../features/packages";
 import { Inventory, LogViewer } from "../features/inventory";
 import { Settings, Security } from "../features/settings";
-import { Loading, Failure, Badge } from "../components/common";
+import { Loading, Failure } from "../components/common";
 import { Button } from "../components/ui/button";
 import { SessionContext } from "./context";
 import { ActionsProvider } from "../components/dialog";
@@ -114,8 +113,9 @@ function Layout({ auth, refresh }: { auth: Auth; refresh: () => void }) {
     localStorage.setItem("linuxpilot-theme", theme);
   }, [theme]);
   useEffect(() => {
-    document.title = `${item?.label ?? "Not found"} · LinuxPilot`;
-  }, [item?.label]);
+    const host = metrics.data?.hostname;
+    document.title = `${item?.label ?? "Not found"}${host ? ` · ${host}` : ""} · LinuxPilot`;
+  }, [item?.label, metrics.data?.hostname]);
   async function logout() {
     try {
       await api("/auth/logout", { method: "POST" });
@@ -148,9 +148,10 @@ function Layout({ auth, refresh }: { auth: Auth; refresh: () => void }) {
             >
               <Menu size={20} />
             </Button>
-            <span className="breadcrumb">Workspace</span>
-            <ChevronRight size={13} />
-            <strong>{item?.label ?? "Not found"}</strong>
+            <span className="topbar-host">
+              <strong>{metrics.data?.hostname ?? "…"}</strong>
+              {metrics.data && <span>{metrics.data.os}</span>}
+            </span>
           </div>
           <div className="topbar-right">
             <span className="connection">
@@ -177,17 +178,13 @@ function Layout({ auth, refresh }: { auth: Auth; refresh: () => void }) {
             </Button>
             <AccessSwitch />
             <details className="user-menu">
-              <summary>
-                <span className="avatar">
-                  {auth.username.slice(0, 2).toUpperCase()}
-                </span>
+              <summary aria-label={`Account ${auth.username}`}>
+                <UserRound size={16} />
                 <span>{auth.username}</span>
+                <ChevronDown size={14} />
               </summary>
               <div className="user-dropdown">
-                <p>
-                  <UserRound size={16} />
-                  Linux account · UID {auth.uid}
-                </p>
+                <p>Linux account, UID {auth.uid}</p>
                 <Button variant="ghost" onClick={() => void logout()}>
                   <LogOut size={15} />
                   Sign out
@@ -198,17 +195,8 @@ function Layout({ auth, refresh }: { auth: Auth; refresh: () => void }) {
         </header>
         <main>
           <div className="page-heading">
-            <div>
-              <div className="eyebrow">
-                LINUXPILOT / {metrics.data?.hostname ?? "SERVER"}
-              </div>
-              <h1>{item?.label ?? "Page not found"}</h1>
-              <p>{item?.description ?? "This location does not exist."}</p>
-            </div>
-            <Badge>
-              <Radio size={13} />
-              Self-hosted
-            </Badge>
+            <h1>{item?.label ?? "Page not found"}</h1>
+            <p>{item?.description ?? "This location does not exist."}</p>
           </div>
           {logoutError && <Failure error={logoutError} />}
           <Suspense fallback={<Loading />}>
@@ -272,13 +260,6 @@ function Layout({ auth, refresh }: { auth: Auth; refresh: () => void }) {
             </Routes>
           </Suspense>
         </main>
-        <footer>
-          LinuxPilot{" "}
-          <span>
-            Native Linux administration · Linux accounts and sudo membership,
-            enforced by the server
-          </span>
-        </footer>
       </div>
     </div>
   );

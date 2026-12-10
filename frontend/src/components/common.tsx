@@ -1,12 +1,13 @@
 import { useMemo, useState, type ReactNode } from "react";
 import {
   AlertCircle,
+  AlertTriangle,
   Check,
-  Search,
   ChevronLeft,
   ChevronRight,
+  Info,
   LoaderCircle,
-  ShieldOff,
+  Search,
   ArrowUpDown,
 } from "lucide-react";
 import { ApiError } from "../services/api";
@@ -16,20 +17,20 @@ export function Notice({
   kind = "info",
 }: {
   children: ReactNode;
-  kind?: "info" | "error" | "success";
+  kind?: "info" | "warning" | "error" | "success";
 }) {
+  const Icon = {
+    info: Info,
+    warning: AlertTriangle,
+    error: AlertCircle,
+    success: Check,
+  }[kind];
   return (
     <div
       className={`notice ${kind}`}
       role={kind === "error" ? "alert" : "status"}
     >
-      {kind === "error" ? (
-        <AlertCircle size={18} />
-      ) : kind === "success" ? (
-        <Check size={18} />
-      ) : (
-        <ShieldOff size={18} />
-      )}
+      <Icon size={16} />
       <div>{children}</div>
     </div>
   );
@@ -37,7 +38,7 @@ export function Notice({
 export function Loading() {
   return (
     <div className="state">
-      <LoaderCircle className="spin" size={24} />
+      <LoaderCircle className="spin" size={20} />
       <p>Reading server data…</p>
     </div>
   );
@@ -77,7 +78,6 @@ export function Empty({
 }) {
   return (
     <div className="state">
-      <Search size={24} />
       <p>{children}</p>
     </div>
   );

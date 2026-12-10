@@ -1,14 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
 import {
-  Cpu,
-  MemoryStick,
-  ArrowDownUp,
-  Clock,
-  HardDrive,
-  Activity,
-  ArrowUpRight,
-} from "lucide-react";
-import {
   AreaChart,
   Area,
   XAxis,
@@ -24,10 +15,18 @@ import {
   Failure,
   bytes,
   duration,
-  Badge,
   Notice,
   DataTable,
 } from "../components/common";
+/** CPU or memory use above this share is shown as a warning. */
+const HIGH = 90;
+function Meter({ percent }: { percent: number }) {
+  return (
+    <div className={`meter ${percent > HIGH ? "high" : ""}`}>
+      <span style={{ width: `${Math.min(100, percent)}%` }} />
+    </div>
+  );
+}
 export function Dashboard({
   metrics,
   monitoring = false,
@@ -59,75 +58,57 @@ export function Dashboard({
     cpu: h.cpu_percent,
     memory: h.memory_total ? (h.memory_used / h.memory_total) * 100 : 0,
   }));
+  const high = [
+    m.cpu_percent > HIGH && `CPU use is ${m.cpu_percent.toFixed(0)}%`,
+    used > HIGH && `memory use is ${used.toFixed(0)}%`,
+  ].filter(Boolean);
   return (
     <>
-      <div className="host-banner">
-        <div className="host-symbol">
-          <Activity size={24} />
+      {high.length > 0 && (
+        <Notice kind="warning">
+          {high.join(" and ").replace(/^./, (c) => c.toUpperCase())}.
+        </Notice>
+      )}
+      <dl className="panel summary" aria-label="Current usage">
+        <div>
+          <dt>CPU</dt>
+          <dd>
+            <strong>{m.cpu_percent.toFixed(1)}%</strong>
+            <small>{m.cores.length} cores</small>
+            <Meter percent={m.cpu_percent} />
+          </dd>
         </div>
         <div>
-          <div className="eyebrow">CONNECTED HOST</div>
-          <h2>{m.hostname}</h2>
-          <span className="muted">
-            {m.os} <span className="separator">/</span> {m.architecture}
-          </span>
+          <dt>Memory</dt>
+          <dd>
+            <strong>{bytes(m.memory_used)}</strong>
+            <small>
+              of {bytes(m.memory_total)}, {used.toFixed(0)}%
+            </small>
+            <Meter percent={used} />
+          </dd>
         </div>
-        <Badge tone={m.cpu_percent > 90 || used > 90 ? "warn" : "good"}>
-          {m.cpu_percent > 90 || used > 90
-            ? "Elevated resource usage"
-            : "Resources within thresholds"}
-        </Badge>
-      </div>
-      <div className="stat-grid">
-        {[
-          {
-            label: "CPU USAGE",
-            value: `${m.cpu_percent.toFixed(1)}%`,
-            sub: `${m.cores.length} logical cores`,
-            icon: Cpu,
-            percent: m.cpu_percent,
-          },
-          {
-            label: "MEMORY",
-            value: bytes(m.memory_used),
-            sub: `of ${bytes(m.memory_total)} · ${used.toFixed(1)}%`,
-            icon: MemoryStick,
-            percent: used,
-          },
-          {
-            label: "NETWORK I/O",
-            value: `${bytes(rx)}/s`,
-            sub: `↑ ${bytes(tx)}/s outbound`,
-            icon: ArrowDownUp,
-          },
-          {
-            label: "UPTIME",
-            value: duration(m.uptime),
-            sub: `${m.process_count.toLocaleString()} active processes`,
-            icon: Clock,
-          },
-        ].map((s) => (
-          <div className="panel stat" key={s.label}>
-            <div className="stat-label">
-              {s.label}
-              <s.icon size={17} />
-            </div>
-            <strong>{s.value}</strong>
-            <span className="muted">{s.sub}</span>
-            {s.percent !== undefined && (
-              <div className="meter">
-                <span style={{ width: `${Math.min(100, s.percent)}%` }} />
-              </div>
-            )}
-          </div>
-        ))}
-      </div>
+        <div>
+          <dt>Network</dt>
+          <dd>
+            <strong>{bytes(rx)}/s</strong>
+            <small>in, {bytes(tx)}/s out</small>
+          </dd>
+        </div>
+        <div>
+          <dt>Uptime</dt>
+          <dd>
+            <strong>{duration(m.uptime)}</strong>
+            <small>{m.process_count.toLocaleString()} processes</small>
+          </dd>
+        </div>
+      </dl>
       <div className="chart-grid">
         <section className="panel chart-panel">
           <div className="panel-heading">
             <div>
               <h3>Resource activity</h3>
-              <p>Persisted samples · latest 360 readings</p>
+              <p>CPU and memory, last 360 samples</p>
             </div>
             <div className="chart-legend">
               <span>
@@ -148,12 +129,6 @@ export function Dashboard({
                 data={data}
                 margin={{ left: 0, right: 10, top: 16, bottom: 0 }}
               >
-                <defs>
-                  <linearGradient id="cpu-fill" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor="#18b8a0" stopOpacity={0.25} />
-                    <stop offset="100%" stopColor="#18b8a0" stopOpacity={0} />
-                  </linearGradient>
-                </defs>
                 <CartesianGrid
                   stroke="var(--line)"
                   strokeDasharray="3 5"
@@ -178,7 +153,7 @@ export function Dashboard({
                   contentStyle={{
                     background: "var(--panel)",
                     border: "1px solid var(--line)",
-                    borderRadius: 8,
+                    borderRadius: 6,
                   }}
                   formatter={(v) => `${Number(v).toFixed(1)}%`}
                 />
@@ -186,18 +161,18 @@ export function Dashboard({
                   type="monotone"
                   dataKey="cpu"
                   name="CPU"
-                  stroke="#18b8a0"
-                  fill="url(#cpu-fill)"
-                  strokeWidth={2}
+                  stroke="var(--accent)"
+                  fill="transparent"
+                  strokeWidth={1.5}
                   isAnimationActive={false}
                 />
                 <Area
                   type="monotone"
                   dataKey="memory"
                   name="Memory"
-                  stroke="#7d8ef1"
+                  stroke="#8f9bb3"
                   fill="transparent"
-                  strokeWidth={2}
+                  strokeWidth={1.5}
                   isAnimationActive={false}
                 />
               </AreaChart>
@@ -206,25 +181,26 @@ export function Dashboard({
             <Loading />
           )}
         </section>
-        <section className="panel server-info">
+        <section className="panel">
           <div className="panel-heading">
-            <h3>System details</h3>
-            <Cpu size={17} />
+            <h3>System</h3>
           </div>
-          <dl>
+          <dl className="facts">
+            <dt>Host name</dt>
+            <dd>{m.hostname}</dd>
+            <dt>Operating system</dt>
+            <dd>{m.os}</dd>
+            <dt>Kernel</dt>
+            <dd>
+              {m.kernel} ({m.architecture})
+            </dd>
             <dt>Processor</dt>
             <dd>{m.cpu_model}</dd>
-            <dt>Kernel</dt>
-            <dd>{m.kernel}</dd>
-            <dt>Load average · 1 / 5 / 15 min</dt>
-            <dd className="load-values">
-              {m.load.map((v, i) => (
-                <span key={i}>{v.toFixed(2)}</span>
-              ))}
-            </dd>
+            <dt>Load, 1/5/15 min</dt>
+            <dd>{m.load.map((v) => v.toFixed(2)).join(", ")}</dd>
             <dt>Swap</dt>
             <dd>
-              {bytes(m.swap_used)} / {bytes(m.swap_total)}
+              {bytes(m.swap_used)} of {bytes(m.swap_total)}
             </dd>
             <dt>Running services</dt>
             <dd>
@@ -240,11 +216,8 @@ export function Dashboard({
       <div className="chart-grid">
         <section className="panel">
           <div className="panel-heading">
-            <h3>
-              <HardDrive size={17} />
-              Mounted filesystems
-            </h3>
-            <span className="muted">{m.disks.length} volumes</span>
+            <h3>Filesystems</h3>
+            <span className="muted">{m.disks.length} mounted</span>
           </div>
           <div className="disk-list">
             {m.disks.map((d, i) => {
@@ -261,9 +234,7 @@ export function Dashboard({
                     <div className="disk-percent">
                       {p.toFixed(1)}%<small>{bytes(d.available)} free</small>
                     </div>
-                    <div className="meter">
-                      <span style={{ width: `${p}%` }} />
-                    </div>
+                    <Meter percent={p} />
                   </div>
                 </div>
               );
@@ -275,8 +246,7 @@ export function Dashboard({
         </section>
         <section className="panel">
           <div className="panel-heading">
-            <h3>Hardware sensors</h3>
-            <ArrowUpRight size={17} />
+            <h3>Temperatures</h3>
           </div>
           <div className="sensor-list">
             {m.temperatures.length ? (
@@ -291,10 +261,9 @@ export function Dashboard({
                 </div>
               ))
             ) : (
-              <Notice>
-                No temperature sensors are visible to this operating system
-                identity.
-              </Notice>
+              <p className="muted sensor-empty">
+                No temperature sensors are visible to LinuxPilot.
+              </p>
             )}
           </div>
         </section>
@@ -303,7 +272,7 @@ export function Dashboard({
         <>
           <section className="panel">
             <div className="panel-heading">
-              <h3>Per-core utilization</h3>
+              <h3>CPU cores</h3>
             </div>
             <div className="cores">
               {m.cores.map((v, i) => (
@@ -312,9 +281,7 @@ export function Dashboard({
                     CPU {i}
                     <b>{v.toFixed(0)}%</b>
                   </span>
-                  <div className="meter">
-                    <span style={{ width: `${v}%` }} />
-                  </div>
+                  <Meter percent={v} />
                 </div>
               ))}
             </div>
@@ -342,9 +309,8 @@ export function Dashboard({
         </>
       )}
       <p className="footnote">
-        Last collected {new Date(m.timestamp * 1000).toLocaleTimeString()}.
-        Threshold guidance uses CPU or memory above 90%; it is not a health or
-        vulnerability scan.
+        Updated {new Date(m.timestamp * 1000).toLocaleTimeString()}. A warning
+        appears when CPU or memory use is above {HIGH}%.
       </p>
     </>
   );

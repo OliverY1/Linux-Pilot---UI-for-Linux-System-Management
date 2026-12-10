@@ -11,6 +11,13 @@ It does not yet satisfy the full product definition of done. Updated 2026-12-10.
 > [Linux account sign-in](#linux-account-sign-in-020). Ubuntu, upgrades from
 > 0.1.x and removal/purge are still untested.
 
+> **Unreleased:** the web interface was restyled after 0.3.0 (neutral palette,
+> plainer layout and wording, a compact overview and a single-column sign-in
+> page). The change is visual only; the API and permissions are unchanged. It
+> passes type checks, unit tests and the production build but has not yet been
+> run through the browser workflow on a real host, and
+> `docs/screenshots/overview.png` still shows the 0.3.0 design.
+
 ## Completed and verified
 
 - Native Rust workspace; unprivileged Axum API and compiled React SPA; SQLite

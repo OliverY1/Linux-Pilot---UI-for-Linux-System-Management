@@ -34,90 +34,90 @@ export const groups: {
   }[];
 }[] = [
   {
-    label: "WORKSPACE",
+    label: "Status",
     items: [
       {
         path: "/",
         label: "Overview",
         icon: LayoutDashboard,
-        description:
-          "Your server at a glance. Live readings, directly from Linux.",
+        description: "Current resource use, disks and sensors.",
       },
       {
         path: "/monitoring",
         label: "Monitoring",
         icon: Activity,
-        description: "Track resource usage and recent history.",
+        description: "Resource history, per-core load and network interfaces.",
       },
       {
         path: "/processes",
         label: "Processes",
         icon: Cpu,
-        description: "Inspect running processes and send controlled signals.",
+        description: "Running processes. Administrators can send signals.",
       },
     ],
   },
   {
-    label: "ACCESS & FILES",
+    label: "Access and files",
     items: [
       {
         path: "/users",
         label: "Users",
         icon: Users,
-        description: "Linux accounts from the operating system.",
+        description: "Local Linux accounts.",
       },
       {
         path: "/groups",
         label: "Groups",
         icon: UsersRound,
-        description: "Inspect groups and manage regular memberships.",
+        description: "Local groups and their members.",
       },
       {
         path: "/permissions",
         label: "Permissions",
         icon: KeyRound,
-        description: "Inspect and change access within the managed file root.",
+        description: "Mode, owner and ACLs in the managed directory.",
       },
       {
         path: "/files",
         label: "File Manager",
         icon: FolderOpen,
-        description: "Browse and edit files in the configured directory.",
+        description: "Files in the managed directory.",
       },
     ],
   },
   {
-    label: "SYSTEM",
+    label: "System",
     items: [
       {
         path: "/services",
         label: "Services",
         icon: Boxes,
-        description: "Inspect systemd services and control permitted units.",
+        description:
+          "systemd units. Administrators can control the allowed ones.",
       },
       {
         path: "/logs",
         label: "Logs",
         icon: ScrollText,
-        description: "Read journal entries available to this OS identity.",
+        description: "The systemd journal.",
       },
       {
         path: "/network",
         label: "Network",
         icon: Network,
-        description: "Interfaces, addresses, routes, and listening sockets.",
+        description: "Interfaces, addresses, routes and listening sockets.",
       },
       {
         path: "/firewall",
         label: "Firewall",
         icon: Shield,
-        description: "Inspect the installed firewall backend.",
+        description: "Firewall status. Read-only.",
       },
       {
         path: "/storage",
         label: "Storage",
         icon: HardDrive,
-        description: "Block devices, filesystems, and capacity.",
+        description: "Block devices, filesystems and capacity.",
       },
       {
         path: "/packages",
@@ -129,44 +129,42 @@ export const groups: {
         path: "/ssh",
         label: "SSH",
         icon: KeySquare,
-        description: "Inspect selected OpenSSH configuration directives.",
+        description: "Selected OpenSSH server settings. Read-only.",
       },
       {
         path: "/docker",
         label: "Docker",
         icon: Container,
-        description:
-          "Container inventory when local engine access is permitted.",
+        description: "Containers, when LinuxPilot may read the Docker engine.",
       },
       {
         path: "/scheduler",
         label: "Scheduled Tasks",
         icon: CalendarClock,
-        description: "Inspect loaded systemd timer units.",
+        description: "systemd timers. Read-only.",
       },
       {
         path: "/terminal",
         label: "Terminal",
         icon: SquareTerminal,
-        description: "Restricted browser terminal capability.",
+        description: "Not available yet.",
       },
     ],
   },
   {
-    label: "ADMINISTRATION",
+    label: "LinuxPilot",
     items: [
       {
         path: "/security",
         label: "Security",
         icon: ShieldCheck,
-        description: "Deterministic security guidance and audit history.",
+        description: "Configuration checks and the audit log.",
       },
       {
         path: "/settings",
         label: "Settings",
         icon: Settings,
-        description:
-          "Your Linux account, sessions, and monitoring preferences.",
+        description: "Your account, sessions and monitoring preferences.",
       },
     ],
   },
@@ -175,10 +173,9 @@ export function Sidebar({ close }: { close?: () => void }) {
   return (
     <>
       <NavLink to="/" className="brand" onClick={close}>
-        <Radar size={28} />
-        Linux<span>Pilot</span>
+        <Radar size={20} />
+        LinuxPilot
       </NavLink>
-      <div className="sidebar-caption">SERVER WORKSPACE</div>
       <nav aria-label="Main navigation">
         {groups.map((g) => (
           <details key={g.label} open>
@@ -203,10 +200,7 @@ export function Sidebar({ close }: { close?: () => void }) {
           </details>
         ))}
       </nav>
-      <div className="sidebar-bottom">
-        <span className="status-dot" />
-        Single host · Local control<small>LinuxPilot {version}</small>
-      </div>
+      <div className="sidebar-bottom">LinuxPilot {version}</div>
     </>
   );
 }
