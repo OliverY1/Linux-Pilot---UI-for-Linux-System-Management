@@ -1,7 +1,17 @@
 # Implementation status
 
-LinuxPilot 0.5.0 is an **incomplete, security-sensitive development release**.
+LinuxPilot 0.6.0 is an **incomplete, security-sensitive development release**.
 It does not yet satisfy the full product definition of done. Updated 2026-12-10.
+
+> **0.6.0 adds Storage Administration, SMART Disk Health & APT Repository Management**
+> for general Debian (12/13) and Ubuntu (22.04/24.04+) servers. The Storage page
+> now presents hierarchical block devices, SMART health telemetry (`smartctl` when
+> `smartmontools` is installed, graceful unavailable notice otherwise), `/etc/fstab`
+> & active mount tables, swap/RAID panels, and confirmed `mount`, `unmount`,
+> `remount_ro` and `fstrim` actions executed via short-lived `systemd-run` units
+> while protecting core OS mount points. Packages adds APT repository inventory
+> and third-party `.list`/`.sources` toggling alongside `NO_PUBKEY` failure
+> diagnostics.
 
 > **0.5.0 adds helper-backed Docker management and typed systemd Scheduled Tasks**
 > for general Debian (12/13) and Ubuntu (22.04/24.04+) servers. Docker container

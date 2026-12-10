@@ -57,6 +57,7 @@ pub const ADMINISTRATIVE_PERMISSIONS: &[&str] = &[
     "docker.read",
     "docker.manage",
     "scheduler.manage",
+    "storage.manage",
     "audit.read",
     "settings.manage",
     "processes.manage",

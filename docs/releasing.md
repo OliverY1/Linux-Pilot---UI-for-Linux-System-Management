@@ -47,6 +47,16 @@ versioned migrations during startup. A migration failure prevents startup.
 Running services are restarted by package hooks; inspect journal errors after
 upgrade and review the helper policy's `services` list.
 
+### Upgrading from 0.5 to 0.6
+
+0.6 adds Storage administration, SMART disk health telemetry, and APT repository diagnostics/toggling:
+
+- No SQLite migration is required (`0004` remains the latest schema).
+- Administrators get `storage.manage` permission (`storage_management = true` by default in `/etc/linuxpilot/helper.toml`).
+- `GET /api/v1/storage` inspects `lsblk`, `/etc/fstab`, `/proc/mounts`, `/proc/swaps`, `/proc/mdstat`, and SMART health via `smartctl` (when `smartmontools` is installed) using short-lived `systemd-run --wait` units without adding `CAP_SYS_ADMIN` or `CAP_SYS_RAWIO` to `linuxpilot-helper.service`.
+- `storage_mount` supports `mount` (fstab-configured targets only), `unmount`, `remount_ro`, and `fstrim`, strictly protecting core OS mount points (`/`, `/boot`, `/boot/efi`, `/etc`, `/usr`, `/var`, `/home`, `/proc`, `/sys`, `/dev`, `/run`, `/snap`).
+- Packages adds `GET /api/v1/packages/sources` and `set_apt_source` to inspect and toggle third-party `.list` / DEB822 `.sources` drop-ins under `/etc/apt/sources.list.d/` without ever bypassing GPG verification.
+
 ### Upgrading from 0.4 to 0.5
 
 0.5 adds opt-in Docker management and typed systemd scheduled user jobs:

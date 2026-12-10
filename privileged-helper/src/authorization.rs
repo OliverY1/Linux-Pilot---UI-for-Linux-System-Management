@@ -57,6 +57,10 @@ pub struct Policy {
     /// systemd timers (`linuxpilot-job-*`).
     #[serde(default = "enabled")]
     pub scheduler_management: bool,
+    /// Whether administrators may mount, unmount, remount read-only, or TRIM
+    /// non-protected filesystems.
+    #[serde(default = "enabled")]
+    pub storage_management: bool,
     /// Packages no transaction may remove, in addition to the built-in list
     /// (LinuxPilot, APT, dpkg, systemd, sudo, PAM, OpenSSH server and others).
     #[serde(default)]
@@ -166,6 +170,7 @@ pub fn test_policy(api_uid: u32, file_root: PathBuf) -> Policy {
         ssh_management: true,
         docker_management: false,
         scheduler_management: true,
+        storage_management: true,
         protected_packages: vec!["nginx".into()],
         legacy_grants: None,
     }
@@ -187,6 +192,7 @@ mod tests {
                 && p.ssh_management
                 && !p.docker_management
                 && p.scheduler_management
+                && p.storage_management
                 && p.protected_packages.is_empty()
         );
         p.validate().unwrap();

@@ -9,6 +9,7 @@ mod rollback;
 mod scheduler;
 mod sessions;
 mod ssh;
+mod storage;
 mod userfs;
 use authorization::Policy;
 use linuxpilot_shared::{
@@ -243,6 +244,7 @@ async fn dispatch(policy: &Policy, state: &State, request: HelperRequest) -> Hel
             "ssh_management": policy.ssh_management,
             "docker_management": policy.docker_management,
             "scheduler_management": policy.scheduler_management,
+            "storage_management": policy.storage_management,
         }))),
         HelperRequest::Revoke { token } => {
             state.sessions.lock().unwrap().revoke(&token);
@@ -267,6 +269,10 @@ async fn dispatch(policy: &Policy, state: &State, request: HelperRequest) -> Hel
             Err(e) => denied(codes::OPERATION_REJECTED, e.to_string()),
         },
         HelperRequest::SchedulerStatus => match scheduler::status(policy).await {
+            Ok(data) => completed(Some(data)),
+            Err(e) => denied(codes::OPERATION_REJECTED, e.to_string()),
+        },
+        HelperRequest::StorageStatus => match storage::status(policy).await {
             Ok(data) => completed(Some(data)),
             Err(e) => denied(codes::OPERATION_REJECTED, e.to_string()),
         },

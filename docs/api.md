@@ -58,7 +58,7 @@ Permissions with limited access: `system.read`, `processes.read`, `users.read`,
 `groups.read`, `services.read`, `network.read`, `storage.read`, `packages.read`,
 `ssh.read`, `scheduler.read`, `security.read`. Administrative access adds
 `logs.read`, `files.read`, `files.write`, `permissions.read`, `permissions.manage`,
-`docker.read`, `docker.manage`, `scheduler.manage`, `audit.read`, `settings.manage`, `processes.manage`,
+`docker.read`, `docker.manage`, `scheduler.manage`, `storage.manage`, `audit.read`, `settings.manage`, `processes.manage`,
 `services.manage`, `packages.manage`, `firewall.manage`, `ssh.manage`,
 `users.create`, `users.modify`, `users.delete`, `groups.manage`.
 
@@ -78,7 +78,7 @@ Permissions with limited access: `system.read`, `processes.read`, `users.read`,
 | /logs | logs.read | Up to 200 visible journal entries with cursors |
 | /network | network.read | iproute2 interfaces/routes, DNS, listeners |
 | /firewall | security.read | Structured UFW status, defaults, logging, numbered rules (or staged rules when inactive), management flag, and any pending timed rollback |
-| /storage | storage.read | lsblk tree, swap, RAID information |
+| /storage | storage.read | Block device tree (`lsblk`), SMART disk health (when `smartmontools` is installed), `/etc/fstab` entries, active mounts, swap devices, `/proc/mdstat` RAID state and `management` flag |
 | /packages?q= | packages.read | Installed dpkg packages, up to 500 matches |
 | /packages/updates | packages.read | Pending updates from an APT simulation with their security class, `lists_updated` (Unix time of the newest package list), `reboot_required` and `reboot_packages`, `interrupted` (an unfinished dpkg run), `error` (why APT could not simulate, or null) and `management` (whether the helper policy allows package transactions) |
 | /packages/sources | packages.read | Configured APT repositories from `/etc/apt/sources.list` and `/etc/apt/sources.list.d/*.{list,sources}` (`file`, `format`, `enabled`, `protected`, `uris`, `suites`, `components`, `signed_by`, `keyring_exists`, `management`) |
@@ -156,6 +156,7 @@ policy's `file_root`. No arbitrary command field exists.
 | set_acl | path, entries | permissions.manage |
 | packages | action, packages, allow_removals | packages.manage |
 | set_apt_source | file, enabled:boolean | packages.manage |
+| storage_mount | target (clean absolute mount path), action (`mount` \| `unmount` \| `remount_ro` \| `fstrim`) | storage.manage |
 | firewall | change, rollback_seconds? | firewall.manage |
 | ssh_config | settings, rollback_seconds? | ssh.manage |
 | confirm_rollback | domain (`firewall` \| `ssh`), id | firewall.manage / ssh.manage |

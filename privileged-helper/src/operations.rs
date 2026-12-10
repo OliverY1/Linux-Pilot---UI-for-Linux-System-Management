@@ -716,6 +716,12 @@ pub fn validate(op: &Operation, policy: &Policy, actor: &str) -> anyhow::Result<
                 "Scheduled job management is turned off in the helper policy"
             );
         }
+        Operation::StorageMount { .. } => {
+            anyhow::ensure!(
+                policy.storage_management,
+                "Storage management is turned off in the helper policy"
+            );
+        }
     }
     Ok(())
 }
@@ -918,6 +924,10 @@ pub async fn execute(
         }
         Operation::SchedulerAction { name, action } => {
             return crate::scheduler::action(name, *action, policy).await;
+        }
+        Operation::StorageMount { target, action } => {
+            crate::storage::mount_action(target, *action, policy).await?;
+            return Ok(None);
         }
         Operation::SetAdministrator { username, enabled } => {
             if *enabled {

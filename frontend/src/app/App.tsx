@@ -41,6 +41,7 @@ import { Firewall } from "../features/firewall";
 import { Packages } from "../features/packages";
 import { Scheduler } from "../features/scheduler";
 import { Ssh } from "../features/ssh";
+import { Storage } from "../features/storage";
 import { Inventory, LogViewer } from "../features/inventory";
 import { Settings, Security } from "../features/settings";
 import { Loading, Failure } from "../components/common";
@@ -241,13 +242,8 @@ function Layout({ auth, refresh }: { auth: Auth; refresh: () => void }) {
               <Route path="/ssh" element={<Ssh />} />
               <Route path="/docker" element={<Docker />} />
               <Route path="/scheduler" element={<Scheduler />} />
-              {(["network", "storage"] as const).map((kind) => (
-                <Route
-                  key={kind}
-                  path={`/${kind}`}
-                  element={<Inventory kind={kind} />}
-                />
-              ))}
+              <Route path="/network" element={<Inventory kind="network" />} />
+              <Route path="/storage" element={<Storage />} />
               <Route
                 path="/terminal"
                 element={

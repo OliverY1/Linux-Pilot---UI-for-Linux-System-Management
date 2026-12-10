@@ -139,9 +139,13 @@ pub async fn network(a: Auth) -> ApiResult<Json<Value>> {
     a.require("network.read")?;
     Ok(Json(inventory::network().await?))
 }
-pub async fn storage(a: Auth) -> ApiResult<Json<Value>> {
+pub async fn storage(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
     a.require("storage.read")?;
-    Ok(Json(inventory::storage().await?))
+    match helper::call(&s, HelperRequest::StorageStatus).await {
+        Ok(resp) => Ok(Json(resp.data.unwrap_or_else(|| json!({})))),
+        Err(e) if e.1 == "helper_unavailable" => Ok(Json(inventory::storage().await?)),
+        Err(e) => Err(e),
+    }
 }
 pub async fn firewall(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
     a.require("security.read")?;

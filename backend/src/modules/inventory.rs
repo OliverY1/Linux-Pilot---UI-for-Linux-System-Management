@@ -57,6 +57,108 @@ pub async fn network() -> ApiResult<Value> {
         json!({"interfaces":serde_json::from_str::<Value>(&address).unwrap_or(json!([])),"routes":serde_json::from_str::<Value>(&routes).unwrap_or(json!([])),"dns":dns,"listeners":listeners.unwrap_or_else(|_|"Socket inventory unavailable".into()),"configuration":{"supported":false,"reason":"Network changes require a tested connection rollback adapter"}}),
     )
 }
+fn parse_fstab_fallback(content: &str) -> Vec<Value> {
+    content
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return None;
+            }
+            let p: Vec<&str> = trimmed.split_whitespace().collect();
+            if p.len() < 4 {
+                return None;
+            }
+            let target = p[1].replace("\\040", " ");
+            let fstype = p[2];
+            let protected =
+                fstype == "swap" || linuxpilot_shared::is_protected_mount_target(&target);
+            Some(json!({
+                "source": p[0].replace("\\040", " "),
+                "target": target,
+                "fstype": fstype,
+                "options": p[3],
+                "dump": p.get(4).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0),
+                "pass": p.get(5).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0),
+                "protected": protected,
+            }))
+        })
+        .collect()
+}
+fn parse_mounts_fallback(content: &str) -> Vec<Value> {
+    const VIRTUAL_FS: &[&str] = &[
+        "proc",
+        "sysfs",
+        "devtmpfs",
+        "devpts",
+        "tmpfs",
+        "cgroup",
+        "cgroup2",
+        "pstore",
+        "securityfs",
+        "debugfs",
+        "tracefs",
+        "configfs",
+        "fusectl",
+        "hugetlbfs",
+        "mqueue",
+        "autofs",
+        "efivarfs",
+        "bpf",
+        "overlay",
+        "nsfs",
+        "ramfs",
+        "rpc_pipefs",
+        "binfmt_misc",
+        "fuse.portal",
+        "fuse.gvfsd-fuse",
+        "squashfs",
+    ];
+    let mut seen = std::collections::HashSet::new();
+    content
+        .lines()
+        .filter_map(|line| {
+            let p: Vec<&str> = line.split_whitespace().collect();
+            if p.len() < 4 || VIRTUAL_FS.contains(&p[2]) {
+                return None;
+            }
+            let target = p[1].replace("\\040", " ");
+            if target.starts_with("/snap/") || !seen.insert(target.clone()) {
+                return None;
+            }
+            let read_only = p[3].split(',').any(|o| o == "ro");
+            Some(json!({
+                "source": p[0].replace("\\040", " "),
+                "target": target,
+                "fstype": p[2],
+                "options": p[3],
+                "read_only": read_only,
+                "protected": linuxpilot_shared::is_protected_mount_target(&target),
+            }))
+        })
+        .collect()
+}
+fn parse_swaps_fallback(content: &str) -> Vec<Value> {
+    content
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let p: Vec<&str> = line.split_whitespace().collect();
+            if p.len() < 5 {
+                return None;
+            }
+            let size_kib = p[2].parse::<u64>().unwrap_or(0);
+            let used_kib = p[3].parse::<u64>().unwrap_or(0);
+            Some(json!({
+                "filename": p[0],
+                "kind": p[1],
+                "size_bytes": size_kib.saturating_mul(1024),
+                "used_bytes": used_kib.saturating_mul(1024),
+                "priority": p[4].parse::<i32>().unwrap_or(0),
+            }))
+        })
+        .collect()
+}
 pub async fn storage() -> ApiResult<Value> {
     let data = command(
         "/usr/bin/lsblk",
@@ -64,13 +166,34 @@ pub async fn storage() -> ApiResult<Value> {
             "--json",
             "--bytes",
             "--output",
-            "NAME,TYPE,SIZE,FSTYPE,MOUNTPOINTS,MODEL,RO",
+            "NAME,KNAME,TYPE,SIZE,FSTYPE,UUID,LABEL,MOUNTPOINTS,MODEL,SERIAL,RO,RM,TRAN,DISC-GRAN",
         ],
     )
     .await?;
-    Ok(
-        json!({"devices":serde_json::from_str::<Value>(&data).unwrap_or(json!({})),"swap":tokio::fs::read_to_string("/proc/swaps").await.unwrap_or_default(),"raid":tokio::fs::read_to_string("/proc/mdstat").await.unwrap_or_default(),"mutation":{"supported":false,"reason":"Mount and device mutation are not enabled"}}),
-    )
+    let fstab_raw = tokio::fs::read_to_string("/etc/fstab")
+        .await
+        .unwrap_or_default();
+    let mounts_raw = tokio::fs::read_to_string("/proc/mounts")
+        .await
+        .unwrap_or_default();
+    let swap_raw = tokio::fs::read_to_string("/proc/swaps")
+        .await
+        .unwrap_or_default();
+    let raid_raw = tokio::fs::read_to_string("/proc/mdstat")
+        .await
+        .unwrap_or_default();
+    Ok(json!({
+        "devices": serde_json::from_str::<Value>(&data).unwrap_or(json!({})),
+        "fstab": parse_fstab_fallback(&fstab_raw),
+        "mounts": parse_mounts_fallback(&mounts_raw),
+        "swaps": parse_swaps_fallback(&swap_raw),
+        "swap": swap_raw,
+        "raid": raid_raw,
+        "smart_available": false,
+        "smart": [],
+        "management": false,
+        "helper_available": false,
+    }))
 }
 pub async fn packages(search: &str) -> ApiResult<Value> {
     let data = command(

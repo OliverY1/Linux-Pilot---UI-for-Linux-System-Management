@@ -123,6 +123,11 @@ pub enum Operation {
         file: String,
         enabled: bool,
     },
+    /// Mount, unmount, remount read-only, or discard-trim a configured or active filesystem mount.
+    StorageMount {
+        target: String,
+        action: StorageMountAction,
+    },
     /// A UFW firewall change protected by a timed dead-man's-switch rollback.
     Firewall {
         change: FirewallChange,
@@ -299,6 +304,59 @@ pub fn valid_apt_source_file(file: &str) -> bool {
         && file
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageMountAction {
+    Mount,
+    Unmount,
+    RemountRo,
+    Fstrim,
+}
+impl StorageMountAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mount => "mount",
+            Self::Unmount => "unmount",
+            Self::RemountRo => "remount_ro",
+            Self::Fstrim => "fstrim",
+        }
+    }
+}
+/// Core OS mount points that LinuxPilot refuses to unmount or remount read-only.
+pub const PROTECTED_MOUNT_TARGETS: &[&str] = &[
+    "/",
+    "/boot",
+    "/boot/efi",
+    "/etc",
+    "/usr",
+    "/var",
+    "/home",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/run",
+    "/snap",
+];
+pub fn is_protected_mount_target(path: &str) -> bool {
+    let normalized = if path.len() > 1 {
+        path.trim_end_matches('/')
+    } else {
+        path
+    };
+    PROTECTED_MOUNT_TARGETS.contains(&normalized)
+}
+/// Clean absolute mount path (no traversal, whitespace, control characters, or shell characters).
+pub fn valid_mount_target(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 256
+        && path.starts_with('/')
+        && !path.contains("..")
+        && (path == "/" || !path.ends_with('/'))
+        && !path.contains("//")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/_.-+".contains(&b))
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1072,6 +1130,20 @@ impl Operation {
                     return Err("Primary OS package repositories cannot be disabled");
                 }
             }
+            Self::StorageMount { target, action } => {
+                if !valid_mount_target(target) {
+                    return Err("Mount target must be a clean absolute path");
+                }
+                if matches!(
+                    action,
+                    StorageMountAction::Unmount | StorageMountAction::RemountRo
+                ) && is_protected_mount_target(target)
+                {
+                    return Err(
+                        "Core operating system mounts cannot be unmounted or remounted read-only",
+                    );
+                }
+            }
             Self::Firewall {
                 change,
                 rollback_seconds,
@@ -1175,6 +1247,7 @@ impl Operation {
             Self::Signal { .. } => "processes.manage",
             Self::Chmod { .. } | Self::Chown { .. } | Self::SetAcl { .. } => "permissions.manage",
             Self::Packages { .. } | Self::SetAptSource { .. } => "packages.manage",
+            Self::StorageMount { .. } => "storage.manage",
             Self::Firewall { .. } => "firewall.manage",
             Self::SshConfig { .. } => "ssh.manage",
             Self::ConfirmRollback { domain, .. } | Self::RevertRollback { domain, .. } => {
@@ -1218,6 +1291,7 @@ impl Operation {
                 PackageAction::Repair => "package_repair",
             },
             Self::SetAptSource { .. } => "set_apt_source",
+            Self::StorageMount { .. } => "storage_mount",
             Self::Firewall { change, .. } => match change {
                 FirewallChange::Enable => "firewall_enable",
                 FirewallChange::Disable => "firewall_disable",
@@ -1282,6 +1356,9 @@ impl Operation {
             }
             Self::SetAptSource { file, enabled } => {
                 format!("{file}:{}", if *enabled { "enabled" } else { "disabled" })
+            }
+            Self::StorageMount { target, action } => {
+                format!("{}:{target}", action.as_str())
             }
             Self::Firewall { change, .. } => match change {
                 FirewallChange::Enable => "enable".into(),
@@ -1378,6 +1455,8 @@ pub enum HelperRequest {
     DockerStatus,
     /// Read-only systemd timer inventory and LinuxPilot-managed job metadata.
     SchedulerStatus,
+    /// Read-only block devices, SMART disk health, fstab, mounts, swaps, and RAID state.
+    StorageStatus,
     /// User-scoped home-directory filesystem action executed by a privilege-dropped
     /// worker running as the signed-in user identified by `token`.
     UserFs { token: String, action: UserFsAction },
@@ -1413,6 +1492,7 @@ impl std::fmt::Debug for HelperRequest {
             Self::SshStatus => f.write_str("SshStatus"),
             Self::DockerStatus => f.write_str("DockerStatus"),
             Self::SchedulerStatus => f.write_str("SchedulerStatus"),
+            Self::StorageStatus => f.write_str("StorageStatus"),
             Self::UserFs { action, .. } => f
                 .debug_struct("UserFs")
                 .field("action", &action.kind())
@@ -2188,6 +2268,59 @@ mod tests {
                 Operation::SetAptSource {
                     file: bad.into(),
                     enabled: false,
+                }
+                .validate_input()
+                .is_err(),
+                "{bad}"
+            );
+        }
+    }
+    #[test]
+    fn storage_mount_validates_targets_and_protects_os_mounts() {
+        let mnt = Operation::StorageMount {
+            target: "/mnt/data-1".into(),
+            action: StorageMountAction::Unmount,
+        };
+        assert!(mnt.validate_input().is_ok());
+        assert_eq!(mnt.permission(), "storage.manage");
+        assert_eq!(mnt.kind(), "storage_mount");
+        assert_eq!(mnt.target(), "unmount:/mnt/data-1");
+
+        // Fstrim is permitted on mounted system filesystems such as /,
+        // while unmount and remount_ro are blocked.
+        assert!(
+            Operation::StorageMount {
+                target: "/".into(),
+                action: StorageMountAction::Fstrim,
+            }
+            .validate_input()
+            .is_ok()
+        );
+        for protected in ["/", "/boot", "/boot/efi", "/etc", "/usr", "/var", "/home"] {
+            for blocked in [StorageMountAction::Unmount, StorageMountAction::RemountRo] {
+                assert!(
+                    Operation::StorageMount {
+                        target: protected.into(),
+                        action: blocked,
+                    }
+                    .validate_input()
+                    .is_err(),
+                    "{protected}"
+                );
+            }
+        }
+        for bad in [
+            "",
+            "mnt/data",
+            "/mnt/../etc",
+            "/mnt/data/",
+            "/mnt/a b",
+            "/mnt/a;id",
+        ] {
+            assert!(
+                Operation::StorageMount {
+                    target: bad.into(),
+                    action: StorageMountAction::Mount,
                 }
                 .validate_input()
                 .is_err(),

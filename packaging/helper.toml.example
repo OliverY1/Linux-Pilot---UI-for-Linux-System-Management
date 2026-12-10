@@ -40,6 +40,10 @@ services = []
 # Tasks page. Jobs run as a regular non-root user with NoNewPrivileges=yes.
 # scheduler_management = true
 
+# Storage mount/unmount/remount-ro and fstrim actions on the Storage page.
+# Core OS mounts (/, /boot, /etc, /usr, /var, /home, etc.) are always protected.
+# storage_management = true
+
 # Packages no transaction may remove, in addition to the built-in list
 # (linuxpilot, apt, dpkg, libc6, systemd, dbus, sudo, PAM, login, passwd,
 # openssh-server and others). List what this server cannot run without.

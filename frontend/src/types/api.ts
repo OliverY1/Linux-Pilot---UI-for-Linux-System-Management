@@ -223,6 +223,11 @@ export type Operation =
       enabled: boolean;
     }
   | {
+      operation: "storage_mount";
+      target: string;
+      action: StorageMountAction;
+    }
+  | {
       operation: "firewall";
       change: FirewallChange;
       rollback_seconds?: number;
@@ -502,4 +507,68 @@ export interface AptSource {
 export interface AptSourcesResponse {
   sources: AptSource[];
   management: boolean;
+}
+export type StorageMountAction = "mount" | "unmount" | "remount_ro" | "fstrim";
+export interface BlockDevice {
+  name: string;
+  kname?: string;
+  type: string;
+  size: number | string;
+  fstype?: string | null;
+  uuid?: string | null;
+  label?: string | null;
+  mountpoints?: (string | null)[];
+  model?: string | null;
+  serial?: string | null;
+  ro?: boolean | number;
+  rm?: boolean | number;
+  tran?: string | null;
+  "disc-gran"?: number | string | null;
+  children?: BlockDevice[];
+}
+export interface FstabEntry {
+  source: string;
+  target: string;
+  fstype: string;
+  options: string;
+  dump: number;
+  pass: number;
+  protected: boolean;
+}
+export interface MountEntry {
+  source: string;
+  target: string;
+  fstype: string;
+  options: string;
+  read_only: boolean;
+  protected: boolean;
+}
+export interface SwapEntry {
+  filename: string;
+  kind: string;
+  size_bytes: number;
+  used_bytes: number;
+  priority: number;
+}
+export interface SmartHealth {
+  device: string;
+  model?: string | null;
+  serial?: string | null;
+  passed?: boolean | null;
+  temperature_c?: number | null;
+  power_on_hours?: number | null;
+  wear_percent?: number | null;
+  reallocated_sectors?: number | null;
+}
+export interface StorageStatus {
+  devices: { blockdevices?: BlockDevice[] };
+  fstab: FstabEntry[];
+  mounts: MountEntry[];
+  swaps?: SwapEntry[];
+  swap: string;
+  raid: string;
+  smart_available: boolean;
+  smart: SmartHealth[];
+  management: boolean;
+  helper_available?: boolean;
 }
