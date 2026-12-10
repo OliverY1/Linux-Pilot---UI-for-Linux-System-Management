@@ -25,6 +25,11 @@ fn refusal(response: HelperResponse) -> ApiError {
         codes::PASSWORD_EXPIRED => (StatusCode::FORBIDDEN, "password_expired"),
         codes::NOT_ADMINISTRATOR => (StatusCode::FORBIDDEN, "not_administrator"),
         codes::ADMIN_SESSION_INVALID => (StatusCode::FORBIDDEN, "admin_session_invalid"),
+        codes::FILE_EXISTS => (StatusCode::CONFLICT, "file_exists"),
+        codes::EDIT_CONFLICT => (StatusCode::CONFLICT, "edit_conflict"),
+        codes::NOT_FOUND => (StatusCode::NOT_FOUND, "not_found"),
+        codes::PERMISSION_DENIED => (StatusCode::FORBIDDEN, "permission_denied"),
+        codes::BAD_REQUEST => (StatusCode::BAD_REQUEST, "bad_request"),
         "account_unavailable" => (StatusCode::FORBIDDEN, "account_unavailable"),
         "authentication_unsupported" => (StatusCode::FORBIDDEN, "authentication_unsupported"),
         "authentication_error" => (StatusCode::SERVICE_UNAVAILABLE, "authentication_error"),
@@ -76,7 +81,7 @@ pub async fn call(s: &AppState, request: HelperRequest) -> ApiResult<HelperRespo
         written?;
         let mut line = String::new();
         BufReader::new(socket)
-            .take(262_144)
+            .take(8 * 1024 * 1024)
             .read_line(&mut line)
             .await?;
         if line.is_empty() {

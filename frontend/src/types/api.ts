@@ -96,9 +96,11 @@ export interface FileEntry {
   /** Last modification, Unix seconds. */
   modified?: number;
 }
+export type FileScope = "home" | "managed";
 export interface FileList {
   path: string;
   root: string;
+  scope?: FileScope;
   entries: FileEntry[];
   truncated: boolean;
 }

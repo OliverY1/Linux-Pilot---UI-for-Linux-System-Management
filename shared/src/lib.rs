@@ -1338,6 +1338,9 @@ pub enum HelperRequest {
     DockerStatus,
     /// Read-only systemd timer inventory and LinuxPilot-managed job metadata.
     SchedulerStatus,
+    /// User-scoped home-directory filesystem action executed by a privilege-dropped
+    /// worker running as the signed-in user identified by `token`.
+    UserFs { token: String, action: UserFsAction },
 }
 // Passwords and tokens must never reach logs through Debug formatting.
 impl std::fmt::Debug for HelperRequest {
@@ -1370,6 +1373,10 @@ impl std::fmt::Debug for HelperRequest {
             Self::SshStatus => f.write_str("SshStatus"),
             Self::DockerStatus => f.write_str("DockerStatus"),
             Self::SchedulerStatus => f.write_str("SchedulerStatus"),
+            Self::UserFs { action, .. } => f
+                .debug_struct("UserFs")
+                .field("action", &action.kind())
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -1400,6 +1407,151 @@ pub mod codes {
     pub const NOT_ADMINISTRATOR: &str = "not_administrator";
     pub const ADMIN_SESSION_INVALID: &str = "admin_session_invalid";
     pub const OPERATION_REJECTED: &str = "operation_rejected";
+    pub const FILE_EXISTS: &str = "file_exists";
+    pub const EDIT_CONFLICT: &str = "edit_conflict";
+    pub const NOT_FOUND: &str = "not_found";
+    pub const PERMISSION_DENIED: &str = "permission_denied";
+    pub const BAD_REQUEST: &str = "bad_request";
+}
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileScope {
+    #[default]
+    Managed,
+    Home,
+}
+impl FileScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Managed => "managed",
+            Self::Home => "home",
+        }
+    }
+}
+/// Filesystem operations performed inside the signed-in Linux user's home
+/// directory under their real UID, GID and supplementary groups.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UserFsAction {
+    List {
+        path: String,
+    },
+    Read {
+        path: String,
+    },
+    Write {
+        path: String,
+        content: String,
+        #[serde(default)]
+        expected_sha256: Option<String>,
+        #[serde(default)]
+        create_only: bool,
+    },
+    Mkdir {
+        path: String,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
+    Copy {
+        from: String,
+        to: String,
+    },
+    Delete {
+        path: String,
+    },
+    Download {
+        path: String,
+    },
+    Upload {
+        path: String,
+        data_b64: String,
+        #[serde(default)]
+        overwrite: bool,
+    },
+}
+impl UserFsAction {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::List { .. } => "list",
+            Self::Read { .. } => "read",
+            Self::Write { .. } => "write",
+            Self::Mkdir { .. } => "mkdir",
+            Self::Rename { .. } => "rename",
+            Self::Copy { .. } => "copy",
+            Self::Delete { .. } => "delete",
+            Self::Download { .. } => "download",
+            Self::Upload { .. } => "upload",
+        }
+    }
+}
+/// Standard RFC 4648 base64 encoder (no external dependency).
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+/// Standard RFC 4648 base64 decoder (strict, rejects non-base64 input).
+pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    fn val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let (chunks, _) = bytes.as_chunks::<4>();
+    let mut out = Vec::with_capacity(chunks.len() * 3);
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let pad1 = chunk[2] == b'=';
+        let pad2 = chunk[3] == b'=';
+        if (pad1 || pad2) && !is_last {
+            return None;
+        }
+        if pad1 && !pad2 {
+            return None;
+        }
+        let c = if pad1 { 0 } else { val(chunk[2])? };
+        let d = if pad2 { 0 } else { val(chunk[3])? };
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((n >> 16) & 0xff) as u8);
+        if !pad1 {
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        if !pad2 {
+            out.push((n & 0xff) as u8);
+        }
+    }
+    Some(out)
 }
 /// Administrator tokens are 256-bit random values in lowercase hex.
 pub fn valid_admin_token(token: &str) -> bool {
@@ -1958,5 +2110,15 @@ mod tests {
         };
         assert!(run_now.validate_input().is_ok());
         assert_eq!(run_now.kind(), "scheduler_run");
+    }
+    #[test]
+    fn base64_round_trips_and_rejects_invalid_input() {
+        for sample in [b"".as_slice(), b"a", b"ab", b"abc", b"LinuxPilot\x00\xff!"] {
+            let encoded = base64_encode(sample);
+            assert_eq!(base64_decode(&encoded).as_deref(), Some(sample));
+        }
+        assert!(base64_decode("abc").is_none());
+        assert!(base64_decode("@@@@").is_none());
+        assert!(base64_decode("ab=c").is_none());
     }
 }

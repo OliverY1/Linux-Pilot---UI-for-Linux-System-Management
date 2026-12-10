@@ -1,7 +1,7 @@
 import { useCallback, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../../services/api";
-import type { FileList, Group, LinuxUser } from "../../types/api";
+import type { FileList, FileScope, Group, LinuxUser } from "../../types/api";
 import type { Sort } from "./model";
 
 export type ViewMode = "columns" | "icons" | "list";
@@ -55,13 +55,16 @@ export function usePreferences() {
   return [prefs, update] as const;
 }
 
-export function directoryKey(path: string) {
-  return ["files", path];
+export function directoryKey(path: string, scope: FileScope = "home") {
+  return ["files", scope, path];
 }
-export function useDirectory(path: string | null) {
+export function useDirectory(path: string | null, scope: FileScope = "home") {
   return useQuery({
-    queryKey: directoryKey(path ?? ""),
-    queryFn: () => api<FileList>(`/files?path=${encodeURIComponent(path!)}`),
+    queryKey: directoryKey(path ?? "", scope),
+    queryFn: () =>
+      api<FileList>(
+        `/files?path=${encodeURIComponent(path!)}&scope=${encodeURIComponent(scope)}`,
+      ),
     enabled: path !== null,
     retry: false,
   });

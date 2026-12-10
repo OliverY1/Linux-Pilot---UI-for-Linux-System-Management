@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Download, RefreshCw, Save, Trash2 } from "lucide-react";
-import type { AclEntry, AclSubjectType } from "../../types/api";
+import type { AclEntry, AclSubjectType, FileScope } from "../../types/api";
 import { api, ApiError, mutate } from "../../services/api";
 import { Modal, useActions } from "../../components/dialog";
 import { Button } from "../../components/ui/button";
@@ -17,11 +17,13 @@ export interface EditorTarget {
 }
 export function EditorDialog({
   target,
+  scope,
   canWrite,
   onClose,
   onSaved,
 }: {
   target: EditorTarget | null;
+  scope: FileScope;
   canWrite: boolean;
   onClose: () => void;
   onSaved: (path: string) => void;
@@ -43,7 +45,7 @@ export function EditorDialog({
     setConflict(false);
     try {
       const data = await api<{ content: string; sha256: string }>(
-        `/files/content?path=${encodeURIComponent(path)}`,
+        `/files/content?path=${encodeURIComponent(path)}&scope=${encodeURIComponent(scope)}`,
       );
       setContent(data.content);
       setOriginal(data.content);
@@ -79,6 +81,7 @@ export function EditorDialog({
           path: target.path,
           content,
           confirmed: true,
+          scope,
           ...(sha256 ? { expected_sha256: sha256 } : {}),
           ...(target.isNew && !sha256 ? { create_only: true } : {}),
         },

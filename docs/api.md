@@ -87,9 +87,9 @@ Permissions with limited access: `system.read`, `processes.read`, `users.read`,
 | /docker/containers/{id}/logs | docker.read | Bounded stdout/stderr logs for one container (`?tail=1..500`, default 200, capped at 32 KiB) |
 | /scheduler | scheduler.read | Systemd timer inventory (schedule, next/last run, target unit, enabled state) and LinuxPilot-managed job metadata |
 | /security/overview | security.read | Explained deterministic findings, UID 0 accounts |
-| /files?path=. | files.read | Up to 2000 entries with name, directory, symlink, size, mode, uid, gid and `modified` (Unix seconds) |
-| /files/content?path=relative | files.read | UTF-8 text up to 1 MiB and SHA-256 digest |
-| /files/download?path=relative | files.read | Raw confined regular file download up to 4 MiB |
+| /files?path=.&scope=managed | files.read | Up to 2000 entries with name, directory, symlink, size, mode, uid, gid and `modified` (Unix seconds). `scope` is `managed` (default, server `file_root`) or `home` (signed-in user's Linux home directory via privilege-dropped helper worker) |
+| /files/content?path=relative&scope=managed | files.read | UTF-8 text up to 1 MiB and SHA-256 digest |
+| /files/download?path=relative&scope=managed | files.read | Raw confined regular file download up to 4 MiB |
 | /files/acl?path=relative | files.read | Regular file POSIX ACL entries via getfacl |
 | /settings | system.read | Configuration and effective monitoring preferences |
 | /settings/export | settings.manage + audit.read | Sanitized configuration and monitoring settings |

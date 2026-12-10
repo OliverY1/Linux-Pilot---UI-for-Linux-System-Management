@@ -7,7 +7,7 @@ import {
   type Ref,
 } from "react";
 import { ChevronRight, ArrowDown, ArrowUp } from "lucide-react";
-import type { FileEntry } from "../../types/api";
+import type { FileEntry, FileScope } from "../../types/api";
 import { bytes } from "../../components/common";
 import { FileIcon, Highlight } from "./icons";
 import type { FuzzyMatch } from "./fuzzy";
@@ -185,6 +185,7 @@ export function IconsView(p: ViewProps) {
  */
 export function ColumnsView(
   p: ViewProps & {
+    scope: FileScope;
     ancestors: string[];
     showHidden: boolean;
     onActivate: (dir: string, name: string) => void;
@@ -208,6 +209,7 @@ export function ColumnsView(
         <PassiveColumn
           key={dir}
           dir={dir}
+          scope={p.scope}
           open={p.ancestors[i + 1]}
           showHidden={p.showHidden}
           onActivate={p.onActivate}
@@ -240,6 +242,7 @@ export function ColumnsView(
         <PassiveColumn
           key={`peek:${peek}`}
           dir={peek}
+          scope={p.scope}
           showHidden={p.showHidden}
           onActivate={p.onActivate}
           onContextMenu={p.onContextMenu}
@@ -252,6 +255,7 @@ export function ColumnsView(
 
 function PassiveColumn({
   dir,
+  scope,
   open,
   showHidden,
   peek = false,
@@ -259,13 +263,14 @@ function PassiveColumn({
   onContextMenu,
 }: {
   dir: string;
+  scope: FileScope;
   open?: string;
   showHidden: boolean;
   peek?: boolean;
   onActivate: (dir: string, name: string) => void;
   onContextMenu: ViewProps["onContextMenu"];
 }) {
-  const q = useDirectory(dir);
+  const q = useDirectory(dir, scope);
   const openName = open?.slice(open.lastIndexOf("/") + 1);
   const entries = (q.data?.entries ?? []).filter(
     (e) => showHidden || !e.name.startsWith("."),

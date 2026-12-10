@@ -1,0 +1,670 @@
+//! User-scoped home-directory filesystem operations.
+//!
+//! Instead of accessing a user's home directory as root or as the `linuxpilot`
+//! service account, the helper spawns a short-lived child process
+//! (`linuxpilot-helper --fs-worker <user> <uid> <gid> <home>`) that irrevocably
+//! drops privileges (`initgroups` + `setgid` + `setuid`) to the signed-in Linux
+//! user identified by the live administrator token. The Linux kernel then
+//! enforces real Unix DAC permissions, group memberships and ownership, while
+//! `cap_std::fs::Dir` confines every path inside that user's home directory.
+use cap_std::fs::{OpenOptions, OpenOptionsExt, PermissionsExt};
+use linuxpilot_shared::{
+    HelperResponse, UserFsAction, base64_decode, base64_encode, codes, valid_name,
+};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::{CStr, CString, OsStr},
+    io::{Read, Write},
+    path::{Component, Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
+
+const MAX_TEXT_BYTES: usize = 1024 * 1024;
+const MAX_BINARY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_WORKER_RESPONSE: usize = 8 * 1024 * 1024;
+
+fn err_resp(code: &str, message: impl Into<String>) -> HelperResponse {
+    HelperResponse {
+        ok: false,
+        code: code.into(),
+        message: message.into(),
+        data: None,
+    }
+}
+
+fn ok_resp(data: serde_json::Value) -> HelperResponse {
+    HelperResponse {
+        ok: true,
+        code: "completed".into(),
+        message: "Operation completed".into(),
+        data: Some(data),
+    }
+}
+
+fn map_io_error(err: std::io::Error) -> HelperResponse {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => err_resp(codes::NOT_FOUND, "File or folder not found"),
+        std::io::ErrorKind::PermissionDenied => err_resp(
+            codes::PERMISSION_DENIED,
+            "Permission denied by the operating system",
+        ),
+        std::io::ErrorKind::AlreadyExists => err_resp(
+            codes::FILE_EXISTS,
+            "A file or folder already exists at this path",
+        ),
+        _ => err_resp(
+            codes::OPERATION_REJECTED,
+            format!("Filesystem operation failed: {err}"),
+        ),
+    }
+}
+
+fn validate_rel(path: &str) -> Result<(), HelperResponse> {
+    if path.len() > 4096
+        || path.contains('\0')
+        || Path::new(path)
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(err_resp(
+            codes::BAD_REQUEST,
+            "Use a relative path within your home directory",
+        ));
+    }
+    Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn split_parent_and_name<'a>(
+    root: &cap_std::fs::Dir,
+    rel: &'a str,
+) -> Result<(cap_std::fs::Dir, &'a OsStr), HelperResponse> {
+    validate_rel(rel)?;
+    let path = Path::new(rel);
+    let name = path
+        .file_name()
+        .ok_or_else(|| err_resp(codes::BAD_REQUEST, "A file or folder name is required"))?;
+    let parent_rel = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = root.open_dir(parent_rel).map_err(map_io_error)?;
+    Ok((parent, name))
+}
+
+fn open_regular_bytes(
+    dir: &cap_std::fs::Dir,
+    name: &OsStr,
+    max_bytes: usize,
+    nofollow: bool,
+) -> Result<Vec<u8>, HelperResponse> {
+    let mut flags = libc::O_NONBLOCK;
+    if nofollow {
+        flags |= libc::O_NOFOLLOW;
+    }
+    let f = dir
+        .open_with(name, OpenOptions::new().read(true).custom_flags(flags))
+        .map_err(map_io_error)?;
+    let meta = f.metadata().map_err(map_io_error)?;
+    if !meta.is_file() {
+        return Err(err_resp(
+            codes::BAD_REQUEST,
+            "Only regular files are supported",
+        ));
+    }
+    let mut data = Vec::new();
+    f.take(max_bytes as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(map_io_error)?;
+    if data.len() > max_bytes {
+        return Err(err_resp(
+            codes::BAD_REQUEST,
+            format!("File exceeds the {} MiB limit", max_bytes / (1024 * 1024)),
+        ));
+    }
+    Ok(data)
+}
+
+fn atomic_write_bytes(
+    parent: &cap_std::fs::Dir,
+    name: &OsStr,
+    data: &[u8],
+) -> Result<(), HelperResponse> {
+    use cap_std::fs::MetadataExt;
+    let existing_mode = parent
+        .symlink_metadata(name)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.mode() & 0o777);
+    let mode = existing_mode.unwrap_or(0o644);
+    let suffix = crate::sessions::random_token()
+        .map(|t| t[..16].to_string())
+        .unwrap_or_else(|_| format!("{:016x}", std::process::id()));
+    let temp = format!(".linuxpilot-{suffix}.tmp");
+    let mut file = parent
+        .open_with(
+            &temp,
+            OpenOptions::new().write(true).create_new(true).mode(mode),
+        )
+        .map_err(map_io_error)?;
+    let res = (|| -> std::io::Result<()> {
+        file.write_all(data)?;
+        file.set_permissions(cap_std::fs::Permissions::from_mode(mode))?;
+        file.sync_all()?;
+        parent.rename(&temp, parent, name)?;
+        Ok(())
+    })();
+    if let Err(err) = res {
+        let _ = parent.remove_file(&temp);
+        return Err(map_io_error(err));
+    }
+    Ok(())
+}
+
+/// Execute a `UserFsAction` strictly confined to `root`.
+pub fn run_action_in_dir(
+    root: &cap_std::fs::Dir,
+    root_display: &Path,
+    action: UserFsAction,
+) -> HelperResponse {
+    match action {
+        UserFsAction::List { path } => {
+            if let Err(e) = validate_rel(&path) {
+                return e;
+            }
+            let dir = match root.open_dir(&path) {
+                Ok(d) => d,
+                Err(e) => return map_io_error(e),
+            };
+            let entries = match dir.entries() {
+                Ok(e) => e,
+                Err(e) => return map_io_error(e),
+            };
+            let mut items = Vec::new();
+            for entry in entries.take(2001) {
+                let Ok(e) = entry else {
+                    continue;
+                };
+                // Skip entries whose metadata cannot be read (e.g. FUSE/GVFS mounts).
+                let Ok(m) = e.metadata() else {
+                    continue;
+                };
+                use cap_std::fs::MetadataExt;
+                items.push(json!({
+                    "name": e.file_name().to_string_lossy(),
+                    "directory": m.is_dir(),
+                    "symlink": m.is_symlink(),
+                    "size": m.len(),
+                    "mode": format!("{:04o}", m.mode() & 0o7777),
+                    "uid": m.uid(),
+                    "gid": m.gid(),
+                    "modified": m.mtime(),
+                }));
+            }
+            let truncated = items.len() > 2000;
+            items.truncate(2000);
+            items.sort_by_key(|v| {
+                (
+                    v["directory"] != true,
+                    v["name"].as_str().unwrap_or("").to_lowercase(),
+                )
+            });
+            ok_resp(json!({
+                "path": path,
+                "root": root_display,
+                "scope": "home",
+                "entries": items,
+                "truncated": truncated,
+            }))
+        }
+        UserFsAction::Read { path } => {
+            let (parent, name) = match split_parent_and_name(root, &path) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let data = match open_regular_bytes(&parent, name, MAX_TEXT_BYTES, false) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let sha256 = sha256_hex(&data);
+            let text = match String::from_utf8(data) {
+                Ok(t) => t,
+                Err(_) => return err_resp(codes::BAD_REQUEST, "This file is not UTF-8 text"),
+            };
+            ok_resp(json!({"path": path, "content": text, "sha256": sha256}))
+        }
+        UserFsAction::Write {
+            path,
+            content,
+            expected_sha256,
+            create_only,
+        } => {
+            if content.len() > MAX_TEXT_BYTES {
+                return err_resp(codes::BAD_REQUEST, "Maximum file size is 1 MiB");
+            }
+            let (parent, name) = match split_parent_and_name(root, &path) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            if create_only && parent.symlink_metadata(name).is_ok() {
+                return err_resp(
+                    codes::FILE_EXISTS,
+                    "A file or directory already exists at this path",
+                );
+            }
+            if let Some(expected) = expected_sha256 {
+                let current = match open_regular_bytes(&parent, name, MAX_TEXT_BYTES, false) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return err_resp(
+                            codes::EDIT_CONFLICT,
+                            "The target changed or was removed on disk. Reload before saving.",
+                        );
+                    }
+                };
+                if sha256_hex(&current) != expected {
+                    return err_resp(
+                        codes::EDIT_CONFLICT,
+                        "The file was modified on disk since you opened it. Reload before saving.",
+                    );
+                }
+            }
+            if let Err(e) = atomic_write_bytes(&parent, name, content.as_bytes()) {
+                return e;
+            }
+            ok_resp(json!({"ok": true, "sha256": sha256_hex(content.as_bytes())}))
+        }
+        UserFsAction::Mkdir { path } => {
+            if let Err(e) = validate_rel(&path) {
+                return e;
+            }
+            if let Err(e) = root.create_dir(&path) {
+                return map_io_error(e);
+            }
+            ok_resp(json!({"ok": true}))
+        }
+        UserFsAction::Rename { from, to } => {
+            if from == to {
+                return err_resp(
+                    codes::BAD_REQUEST,
+                    "Source and destination paths must be distinct",
+                );
+            }
+            let (from_parent, from_name) = match split_parent_and_name(root, &from) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let (to_parent, to_name) = match split_parent_and_name(root, &to) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            if let Err(e) = from_parent.symlink_metadata(from_name) {
+                return map_io_error(e);
+            }
+            if to_parent.symlink_metadata(to_name).is_ok() {
+                return err_resp(codes::FILE_EXISTS, "Destination already exists");
+            }
+            if let Err(e) = from_parent.rename(from_name, &to_parent, to_name) {
+                return map_io_error(e);
+            }
+            ok_resp(json!({"ok": true}))
+        }
+        UserFsAction::Copy { from, to } => {
+            if from == to {
+                return err_resp(
+                    codes::BAD_REQUEST,
+                    "Source and destination paths must be distinct",
+                );
+            }
+            let (from_parent, from_name) = match split_parent_and_name(root, &from) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let (to_parent, to_name) = match split_parent_and_name(root, &to) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            if to_parent.symlink_metadata(to_name).is_ok() {
+                return err_resp(codes::FILE_EXISTS, "Destination already exists");
+            }
+            let data = match open_regular_bytes(&from_parent, from_name, MAX_BINARY_BYTES, true) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            if let Err(e) = atomic_write_bytes(&to_parent, to_name, &data) {
+                return e;
+            }
+            ok_resp(json!({"ok": true}))
+        }
+        UserFsAction::Delete { path } => {
+            let (parent, name) = match split_parent_and_name(root, &path) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let meta = match parent.symlink_metadata(name) {
+                Ok(m) => m,
+                Err(e) => return map_io_error(e),
+            };
+            let res = if meta.is_dir() {
+                parent.remove_dir(name)
+            } else {
+                parent.remove_file(name)
+            };
+            if let Err(e) = res {
+                return map_io_error(e);
+            }
+            ok_resp(json!({"ok": true}))
+        }
+        UserFsAction::Download { path } => {
+            let (parent, name) = match split_parent_and_name(root, &path) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let data = match open_regular_bytes(&parent, name, MAX_BINARY_BYTES, true) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            ok_resp(json!({
+                "name": name.to_string_lossy(),
+                "data_b64": base64_encode(&data),
+            }))
+        }
+        UserFsAction::Upload {
+            path,
+            data_b64,
+            overwrite,
+        } => {
+            let Some(data) = base64_decode(&data_b64) else {
+                return err_resp(codes::BAD_REQUEST, "Invalid upload payload");
+            };
+            if data.len() > MAX_TEXT_BYTES {
+                return err_resp(codes::BAD_REQUEST, "Maximum upload size is 1 MiB");
+            }
+            let (parent, name) = match split_parent_and_name(root, &path) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            if !overwrite && parent.symlink_metadata(name).is_ok() {
+                return err_resp(
+                    codes::FILE_EXISTS,
+                    "Destination already exists; confirm overwrite to replace it",
+                );
+            }
+            if let Err(e) = atomic_write_bytes(&parent, name, &data) {
+                return e;
+            }
+            ok_resp(json!({
+                "ok": true,
+                "size": data.len(),
+                "sha256": sha256_hex(&data),
+            }))
+        }
+    }
+}
+
+fn lookup_user_home(username: &str, expected_uid: u32) -> anyhow::Result<(u32, u32, PathBuf)> {
+    anyhow::ensure!(valid_name(username), "Invalid Linux account name");
+    let c_name = CString::new(username)?;
+    let mut buf = vec![0u8; 16384];
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwnam_r(
+            c_name.as_ptr(),
+            &mut pwd,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    anyhow::ensure!(rc == 0 && !result.is_null(), "Linux account not found");
+    anyhow::ensure!(
+        pwd.pw_uid == expected_uid && (1000..65534).contains(&pwd.pw_uid),
+        "Home file access is only permitted for regular user accounts"
+    );
+    let home_str = unsafe { CStr::from_ptr(pwd.pw_dir) }.to_str()?;
+    let home = PathBuf::from(home_str);
+    anyhow::ensure!(
+        home.is_absolute() && home != Path::new("/") && home != Path::new("/root"),
+        "Account does not have a standard home directory"
+    );
+    let meta = std::fs::metadata(&home)?;
+    anyhow::ensure!(meta.is_dir(), "Home directory does not exist");
+    Ok((pwd.pw_uid, pwd.pw_gid, home))
+}
+
+/// Spawn a privilege-dropped worker as the authenticated user to run `action`.
+pub async fn execute(username: &str, expected_uid: u32, action: UserFsAction) -> HelperResponse {
+    let (uid, gid, home) = match lookup_user_home(username, expected_uid) {
+        Ok(v) => v,
+        Err(e) => return err_resp(codes::OPERATION_REJECTED, e.to_string()),
+    };
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => return err_resp(codes::OPERATION_REJECTED, e.to_string()),
+    };
+    let payload = match serde_json::to_vec(&action) {
+        Ok(v) => v,
+        Err(_) => return err_resp(codes::BAD_REQUEST, "Could not encode filesystem request"),
+    };
+    let mut child = match Command::new(exe)
+        .args([
+            "--fs-worker",
+            username,
+            &uid.to_string(),
+            &gid.to_string(),
+            &home.to_string_lossy(),
+        ])
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return err_resp(
+                codes::OPERATION_REJECTED,
+                format!("Worker spawn failed: {e}"),
+            );
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take()
+        && stdin.write_all(&payload).await.is_err()
+    {
+        return err_resp(
+            codes::OPERATION_REJECTED,
+            "Failed writing to filesystem worker",
+        );
+    }
+    let stdout = child.stdout.take().unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut buf = Vec::new();
+        let mut reader = stdout.take((MAX_WORKER_RESPONSE + 1) as u64);
+        reader.read_to_end(&mut buf).await?;
+        let status = child.wait().await?;
+        Ok::<_, anyhow::Error>((buf, status))
+    })
+    .await;
+    let Ok(Ok((buf, status))) = result else {
+        return err_resp(codes::OPERATION_REJECTED, "Filesystem worker timed out");
+    };
+    if !status.success() || buf.len() > MAX_WORKER_RESPONSE {
+        return err_resp(codes::OPERATION_REJECTED, "Filesystem worker failed");
+    }
+    serde_json::from_slice::<HelperResponse>(&buf)
+        .unwrap_or_else(|_| err_resp(codes::OPERATION_REJECTED, "Invalid worker response"))
+}
+
+/// Entrypoint for `linuxpilot-helper --fs-worker <user> <uid> <gid> <home>`.
+pub fn worker(args: &[String]) -> Option<anyhow::Result<()>> {
+    if args.get(1).map(String::as_str) != Some("--fs-worker") {
+        return None;
+    }
+    Some(run_worker(args))
+}
+
+fn run_worker(args: &[String]) -> anyhow::Result<()> {
+    let username = args
+        .get(2)
+        .ok_or_else(|| anyhow::anyhow!("Missing username"))?;
+    let uid: u32 = args
+        .get(3)
+        .ok_or_else(|| anyhow::anyhow!("Missing uid"))?
+        .parse()?;
+    let gid: u32 = args
+        .get(4)
+        .ok_or_else(|| anyhow::anyhow!("Missing gid"))?
+        .parse()?;
+    let home = PathBuf::from(
+        args.get(5)
+            .ok_or_else(|| anyhow::anyhow!("Missing home directory"))?,
+    );
+    anyhow::ensure!(
+        valid_name(username) && (1000..65534).contains(&uid) && gid != 0,
+        "Refusing non-regular user identity"
+    );
+    let c_user = CString::new(username.as_str())?;
+    // SAFETY: irrevocably drop all root privileges to the signed-in user before touching files.
+    unsafe {
+        if libc::geteuid() == 0 {
+            anyhow::ensure!(
+                libc::initgroups(c_user.as_ptr(), gid as libc::gid_t) == 0,
+                "initgroups failed"
+            );
+            anyhow::ensure!(libc::setgid(gid) == 0, "setgid failed");
+            anyhow::ensure!(libc::setuid(uid) == 0, "setuid failed");
+        }
+        anyhow::ensure!(
+            libc::geteuid() == uid && libc::getuid() == uid,
+            "Failed to drop privileges"
+        );
+        libc::umask(0o022);
+    }
+    let mut input = Vec::new();
+    std::io::stdin()
+        .take(2 * 1024 * 1024)
+        .read_to_end(&mut input)?;
+    let action: UserFsAction = serde_json::from_slice(&input)?;
+    let resp = match cap_std::fs::Dir::open_ambient_dir(&home, cap_std::ambient_authority()) {
+        Ok(dir) => run_action_in_dir(&dir, &home, action),
+        Err(e) => map_io_error(e),
+    };
+    let out = serde_json::to_vec(&resp)?;
+    std::io::stdout().write_all(&out)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confined_user_fs_lifecycle_and_traversal_guards_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir =
+            cap_std::fs::Dir::open_ambient_dir(tmp.path(), cap_std::ambient_authority()).unwrap();
+
+        let mk = run_action_in_dir(
+            &dir,
+            tmp.path(),
+            UserFsAction::Mkdir {
+                path: "docs".into(),
+            },
+        );
+        assert!(mk.ok);
+
+        let w = run_action_in_dir(
+            &dir,
+            tmp.path(),
+            UserFsAction::Write {
+                path: "docs/note.txt".into(),
+                content: "hello home".into(),
+                expected_sha256: None,
+                create_only: true,
+            },
+        );
+        assert!(w.ok);
+        let sha = w.data.unwrap()["sha256"].as_str().unwrap().to_string();
+
+        // Duplicate create_only returns file_exists.
+        let dup = run_action_in_dir(
+            &dir,
+            tmp.path(),
+            UserFsAction::Write {
+                path: "docs/note.txt".into(),
+                content: "overwrite".into(),
+                expected_sha256: None,
+                create_only: true,
+            },
+        );
+        assert!(!dup.ok && dup.code == codes::FILE_EXISTS);
+
+        // Stale SHA-256 returns edit_conflict.
+        let stale = run_action_in_dir(
+            &dir,
+            tmp.path(),
+            UserFsAction::Write {
+                path: "docs/note.txt".into(),
+                content: "updated".into(),
+                expected_sha256: Some("0".repeat(64)),
+                create_only: false,
+            },
+        );
+        assert!(!stale.ok && stale.code == codes::EDIT_CONFLICT);
+
+        // Matching SHA-256 succeeds.
+        let upd = run_action_in_dir(
+            &dir,
+            tmp.path(),
+            UserFsAction::Write {
+                path: "docs/note.txt".into(),
+                content: "updated".into(),
+                expected_sha256: Some(sha),
+                create_only: false,
+            },
+        );
+        assert!(upd.ok);
+
+        let listed = run_action_in_dir(&dir, tmp.path(), UserFsAction::List { path: ".".into() });
+        assert!(listed.ok);
+        assert_eq!(listed.data.as_ref().unwrap()["scope"], "home");
+        assert_eq!(listed.data.as_ref().unwrap()["entries"][0]["name"], "docs");
+
+        let dl = run_action_in_dir(
+            &dir,
+            tmp.path(),
+            UserFsAction::Download {
+                path: "docs/note.txt".into(),
+            },
+        );
+        assert!(dl.ok);
+        assert_eq!(
+            base64_decode(dl.data.unwrap()["data_b64"].as_str().unwrap()).unwrap(),
+            b"updated"
+        );
+
+        // Parent traversal is rejected.
+        let esc = run_action_in_dir(
+            &dir,
+            tmp.path(),
+            UserFsAction::Read {
+                path: "../etc/passwd".into(),
+            },
+        );
+        assert!(!esc.ok && esc.code == codes::BAD_REQUEST);
+    }
+}

@@ -83,7 +83,8 @@ export const groups: {
         path: "/files",
         label: "File Manager",
         icon: FolderOpen,
-        description: "Files in the managed directory.",
+        description:
+          "Browse and edit files in your Linux home directory or the managed area.",
       },
     ],
   },

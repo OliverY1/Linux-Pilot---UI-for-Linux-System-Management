@@ -9,6 +9,7 @@ mod rollback;
 mod scheduler;
 mod sessions;
 mod ssh;
+mod userfs;
 use authorization::Policy;
 use linuxpilot_shared::{
     AuthenticationResult, HelperRequest, HelperResponse, Identity, Operation, codes,
@@ -149,7 +150,11 @@ fn auth_response(identity: Identity, admin_token: Option<String>) -> HelperRespo
 /// Resolve a live administrator token to the account it was issued to. The
 /// account must still be able to sign in and still be an administrator now:
 /// removing someone from `sudo` ends their administrative access immediately.
-fn administrator(policy: &Policy, state: &State, token: &str) -> Result<String, HelperResponse> {
+fn administrator(
+    policy: &Policy,
+    state: &State,
+    token: &str,
+) -> Result<(String, u32), HelperResponse> {
     let invalid = || {
         denied(
             codes::ADMIN_SESSION_INVALID,
@@ -167,7 +172,7 @@ fn administrator(policy: &Policy, state: &State, token: &str) -> Result<String, 
         .ok_or_else(invalid)?;
     match nss::login_identity(policy, &grant.username) {
         Ok(Some(identity)) if identity.uid == grant.uid && identity.can_administer => {
-            Ok(identity.username)
+            Ok((identity.username, identity.uid))
         }
         Ok(_) => {
             state.sessions.lock().unwrap().revoke_user(&grant.username);
@@ -265,8 +270,15 @@ async fn dispatch(policy: &Policy, state: &State, request: HelperRequest) -> Hel
             Ok(data) => completed(Some(data)),
             Err(e) => denied(codes::OPERATION_REJECTED, e.to_string()),
         },
+        HelperRequest::UserFs { token, action } => {
+            let (username, uid) = match administrator(policy, state, &token) {
+                Ok(v) => v,
+                Err(response) => return response,
+            };
+            userfs::execute(&username, uid, action).await
+        }
         HelperRequest::Operate { token, operation } => {
-            let actor = match administrator(policy, state, &token) {
+            let (actor, _) = match administrator(policy, state, &token) {
                 Ok(actor) => actor,
                 Err(response) => return response,
             };
@@ -312,11 +324,13 @@ pub async fn handle_connection(
     }
     let mut line = String::new();
     let read = tokio::time::timeout(
-        Duration::from_secs(3),
-        BufReader::new(&mut stream).take(16385).read_line(&mut line),
+        Duration::from_secs(10),
+        BufReader::new(&mut stream)
+            .take(2 * 1024 * 1024 + 1)
+            .read_line(&mut line),
     )
     .await;
-    if !matches!(read, Ok(Ok(n)) if n > 0 && n <= 16384) || !line.ends_with('\n') {
+    if !matches!(read, Ok(Ok(n)) if n > 0 && n <= 2 * 1024 * 1024) || !line.ends_with('\n') {
         return Ok(());
     }
     let request: HelperRequest = match serde_json::from_str(&line) {
@@ -329,7 +343,7 @@ pub async fn handle_connection(
     let response = dispatch(policy, state, request).await;
     let mut response = serde_json::to_vec(&response)?;
     response.push(b'\n');
-    let _ = tokio::time::timeout(Duration::from_secs(2), stream.write_all(&response)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), stream.write_all(&response)).await;
     Ok(())
 }
 fn api_primary_gid(api_uid: u32) -> Option<u32> {
@@ -392,6 +406,9 @@ async fn main() -> anyhow::Result<()> {
         std::process::exit(code);
     }
     if let Some(result) = operations::signal_worker(&args) {
+        return result;
+    }
+    if let Some(result) = userfs::worker(&args) {
         return result;
     }
     if let Some(result) = rollback::worker(&args).await {
@@ -579,10 +596,10 @@ mod tests {
                 action: ServiceAction::Restart,
             },
         });
-        // Oversized (> 16 KiB), malformed, or legacy actor-style requests close
+        // Oversized (> 2 MiB), malformed, or legacy actor-style requests close
         // without a response.
         assert!(
-            round_trip(&policy, &state, &vec![b'a'; 16500])
+            round_trip(&policy, &state, &vec![b'a'; 2 * 1024 * 1024 + 100])
                 .await
                 .is_none()
         );

@@ -24,6 +24,7 @@ import {
   FolderOpen,
   FolderPlus,
   HardDrive,
+  Home,
   Keyboard,
   KeyRound,
   LayoutGrid,
@@ -42,9 +43,9 @@ import {
   UserCheck,
   X,
 } from "lucide-react";
-import type { FileEntry, FileList } from "../../types/api";
+import type { FileEntry, FileList, FileScope } from "../../types/api";
 import { api, mutate } from "../../services/api";
-import { useAllowed } from "../../app/context";
+import { useAllowed, useSession } from "../../app/context";
 import { useActions } from "../../components/dialog";
 import { Button } from "../../components/ui/button";
 import { Failure, Loading, Notice, bytes } from "../../components/common";
@@ -130,6 +131,9 @@ const VIEWS: [ViewMode, string, typeof List][] = [
  */
 export function Files({ permissions = false }: { permissions?: boolean }) {
   const [prefs, setPrefs] = usePreferences();
+  const [scope, setScope] = useState<FileScope>(
+    permissions ? "managed" : "home",
+  );
   const [dir, setDir] = useState(ROOT),
     [back, setBack] = useState<string[]>([]),
     [forward, setForward] = useState<string[]>([]),
@@ -170,11 +174,12 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
     typeahead = useRef({ text: "", at: 0 }),
     dragDepth = useRef(0);
   const client = useQueryClient(),
+    { auth } = useSession(),
     { notify } = useActions(),
     owners = useOwners(),
     canWrite = useAllowed("files.write"),
-    canManage = useAllowed("permissions.manage");
-  const q = useDirectory(dir);
+    canManage = useAllowed("permissions.manage") && scope === "managed";
+  const q = useDirectory(dir, scope);
 
   /* ---------- Derived state ---------- */
 
@@ -264,6 +269,27 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
     },
     [dir],
   );
+  const switchScope = useCallback(
+    (next: FileScope) => {
+      if (next === scope) {
+        navigate(ROOT);
+        return;
+      }
+      setMenu(null);
+      setFilter("");
+      setLocation(null);
+      setProblem("");
+      setClipboard(null);
+      setBack([]);
+      setForward([]);
+      setSelected(new Set());
+      setCursor(null);
+      setAnchor(null);
+      setDir(ROOT);
+      setScope(next);
+    },
+    [scope, navigate],
+  );
   function goBack() {
     const target = back.at(-1);
     if (target === undefined) return;
@@ -352,7 +378,7 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
     )
       setEditor({ path: join(dir, entry.name), isNew: false });
     else if (entry.size <= MAX_PREVIEW_IMAGE)
-      window.location.assign(downloadUrl(join(dir, entry.name)));
+      window.location.assign(downloadUrl(join(dir, entry.name), scope));
     else
       setProblem(
         `${entry.name} is larger than 4 MiB and cannot be opened or downloaded here.`,
@@ -363,8 +389,11 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
 
   async function listing(path: string) {
     return client.fetchQuery({
-      queryKey: directoryKey(path),
-      queryFn: () => api<FileList>(`/files?path=${encodeURIComponent(path)}`),
+      queryKey: directoryKey(path, scope),
+      queryFn: () =>
+        api<FileList>(
+          `/files?path=${encodeURIComponent(path)}&scope=${encodeURIComponent(scope)}`,
+        ),
       staleTime: 0,
     });
   }
@@ -414,6 +443,7 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
             from,
             to: join(target, to),
             confirmed: true,
+            scope,
           });
           existing.add(to);
           done++;
@@ -464,6 +494,7 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
             path: join(target, file.name),
             confirmed: "true",
             overwrite: String(clash),
+            scope,
           });
           await api(`/files/upload?${params}`, {
             method: "POST",
@@ -487,7 +518,7 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
     await busy(async () => {
       for (const path of paths) {
         try {
-          await mutate("/files/delete", { path, confirmed: true });
+          await mutate("/files/delete", { path, confirmed: true, scope });
         } catch (e) {
           failures.push(`${basename(path)}: ${(e as Error).message}`);
         }
@@ -507,7 +538,7 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
       action: "Create folder",
       taken,
       submit: async (name) => {
-        await mutate("/files/directory", { path: join(dir, name) });
+        await mutate("/files/directory", { path: join(dir, name), scope });
         pendingFocus.current = { name };
         await refresh();
         notify(`Created folder “${name}”.`);
@@ -531,6 +562,7 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
             content: "",
             confirmed: true,
             create_only: true,
+            scope,
           },
           "PUT",
         );
@@ -555,6 +587,7 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
           from: join(dir, name),
           to: join(dir, next),
           confirmed: true,
+          scope,
         });
         pendingFocus.current = { name: next };
         await refresh();
@@ -825,7 +858,7 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
         label: "Download",
         icon: <Download size={15} />,
         onSelect: () =>
-          window.location.assign(downloadUrl(join(dir, regular.name))),
+          window.location.assign(downloadUrl(join(dir, regular.name), scope)),
       });
     items.push(null);
     if (canWrite)
@@ -1107,8 +1140,17 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
                   onClick={() => navigate(path)}
                   {...folderDrop(path)}
                 >
-                  {i === 0 && <HardDrive size={14} aria-hidden="true" />}
-                  {i === 0 ? rootName : basename(path)}
+                  {i === 0 &&
+                    (scope === "home" ? (
+                      <Home size={14} aria-hidden="true" />
+                    ) : (
+                      <HardDrive size={14} aria-hidden="true" />
+                    ))}
+                  {i === 0
+                    ? scope === "home"
+                      ? `Home (${auth.username})`
+                      : rootName
+                    : basename(path)}
                 </button>
               </span>
             ))}
@@ -1261,12 +1303,25 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
           <h3>Places</h3>
           <button
             type="button"
-            aria-current={dir === ROOT ? "location" : undefined}
-            onClick={() => navigate(ROOT)}
-            {...folderDrop(ROOT)}
+            aria-current={
+              scope === "home" && dir === ROOT ? "location" : undefined
+            }
+            onClick={() => switchScope("home")}
+            {...(scope === "home" ? folderDrop(ROOT) : {})}
+          >
+            <Home size={15} />
+            <span>Home ({auth.username})</span>
+          </button>
+          <button
+            type="button"
+            aria-current={
+              scope === "managed" && dir === ROOT ? "location" : undefined
+            }
+            onClick={() => switchScope("managed")}
+            {...(scope === "managed" ? folderDrop(ROOT) : {})}
           >
             <HardDrive size={15} />
-            <span>{rootName}</span>
+            <span>Managed files</span>
           </button>
           {prefs.pins.length > 0 && <h3>Pinned</h3>}
           {prefs.pins.map((pin) => (
@@ -1319,9 +1374,20 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
           ) : q.error ? (
             <div className="fm-view-error">
               <Failure error={q.error} retry={() => void q.refetch()} />
-              <Button variant="outline" onClick={() => navigate(ROOT)}>
-                Go to {rootName}
-              </Button>
+              <div className="row-actions">
+                <Button variant="outline" onClick={() => navigate(ROOT)}>
+                  Go to{" "}
+                  {scope === "home" ? `Home (${auth.username})` : rootName}
+                </Button>
+                {scope === "home" && (
+                  <Button
+                    variant="outline"
+                    onClick={() => switchScope("managed")}
+                  >
+                    Open Managed files
+                  </Button>
+                )}
+              </div>
             </div>
           ) : (
             <>
@@ -1346,6 +1412,7 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
               {prefs.view === "columns" && (
                 <ColumnsView
                   {...viewProps}
+                  scope={scope}
                   ancestors={ancestry(dir)}
                   showHidden={prefs.showHidden}
                   onActivate={(folder, name) => navigate(folder, { name })}
@@ -1374,6 +1441,7 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
         {prefs.showPreview && (
           <PreviewPanel
             dir={dir}
+            scope={scope}
             entries={focusEntries}
             owner={owners.user}
             group={owners.group}
@@ -1421,6 +1489,7 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
       )}
       <EditorDialog
         target={editor}
+        scope={scope}
         canWrite={canWrite}
         onClose={() => setEditor(null)}
         onSaved={(path) => {

@@ -1,10 +1,18 @@
 # File manager
 
-The **File Manager** page browses and edits the managed file area
-(`file_root`, `/srv/linuxpilot/files` in the package). Every path is relative to
-that directory and is confined by the server; nothing outside it can be reached,
-and symbolic links are shown but never followed. The page needs administrative
-access, because the files belong to the server rather than to one person.
+The **File Manager** page browses and edits files in two confined roots:
+
+- **Home (`~`)** (default on File Manager): the signed-in Linux user's home
+  directory (e.g. `/home/<username>`). Operations run in a short-lived helper
+  worker that drops privileges to that user's real UID, GID and supplementary
+  groups, so the Linux kernel enforces normal Unix permissions and newly created
+  files belong to that user.
+- **Managed files** (`file_root`, `/srv/linuxpilot/files` in the package; default
+  on the **Permissions** page): the shared server-managed directory where
+  privileged mode, ownership and POSIX ACL editors apply.
+
+Every path is relative to the active root and confined by `cap-std` directory
+handles; symbolic links are shown but never followed outside the root.
 
 Its interaction design follows [Strata](https://github.com/lgse/strata), the
 keyboard-first Linux desktop file manager (MIT licence): Columns, Icons and List

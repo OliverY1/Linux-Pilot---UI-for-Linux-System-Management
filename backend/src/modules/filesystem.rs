@@ -1,9 +1,10 @@
 use crate::error::{ApiJson, ApiQuery};
 use crate::{
     app::AppState,
-    auth::Auth,
+    auth::{self, Auth},
     database,
     error::{ApiError, ApiResult},
+    helper,
 };
 use axum::{
     Json,
@@ -13,6 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use cap_std::fs::{OpenOptions, OpenOptionsExt};
+use linuxpilot_shared::{FileScope, HelperRequest, UserFsAction, base64_decode, base64_encode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -228,9 +230,19 @@ fn write_preserving(parent: &cap_std::fs::Dir, name: &OsStr, data: &[u8]) -> Api
 pub struct PathQuery {
     #[serde(default = "dot")]
     pub path: String,
+    #[serde(default)]
+    pub scope: FileScope,
 }
 fn dot() -> String {
     ".".into()
+}
+async fn call_userfs(s: &AppState, a: &Auth, action: UserFsAction) -> ApiResult<Value> {
+    let token = a.admin_token()?;
+    let result = helper::call(s, HelperRequest::UserFs { token, action }).await;
+    if matches!(&result, Err(e) if e.1 == "admin_session_invalid") {
+        auth::forget_admin(s, &a.session_hash);
+    }
+    Ok(result?.data.unwrap_or_else(|| json!({})))
 }
 pub async fn list(
     State(s): State<AppState>,
@@ -239,11 +251,20 @@ pub async fn list(
 ) -> ApiResult<Json<Value>> {
     a.require("files.read")?;
     validate(&q.path)?;
+    if q.scope == FileScope::Home {
+        return Ok(Json(
+            call_userfs(&s, &a, UserFsAction::List { path: q.path }).await?,
+        ));
+    }
     let dir = s.files.open_dir(&q.path)?;
     let mut items = Vec::new();
     for entry in dir.entries()?.take(2001) {
-        let e = entry?;
-        let m = e.metadata()?;
+        let Ok(e) = entry else {
+            continue;
+        };
+        let Ok(m) = e.metadata() else {
+            continue;
+        };
         use cap_std::fs::MetadataExt;
         items.push(json!({"name":e.file_name().to_string_lossy(),"directory":m.is_dir(),"symlink":m.is_symlink(),"size":m.len(),"mode":format!("{:04o}",m.mode()&0o7777),"uid":m.uid(),"gid":m.gid(),"modified":m.mtime()}));
     }
@@ -256,7 +277,7 @@ pub async fn list(
         )
     });
     Ok(Json(
-        json!({"path":q.path,"root":s.config.file_root,"entries":items,"truncated":truncated}),
+        json!({"path":q.path,"root":s.config.file_root,"scope":"managed","entries":items,"truncated":truncated}),
     ))
 }
 pub async fn read(
@@ -265,6 +286,12 @@ pub async fn read(
     ApiQuery(q): ApiQuery<PathQuery>,
 ) -> ApiResult<Json<Value>> {
     a.require("files.read")?;
+    if q.scope == FileScope::Home {
+        validate(&q.path)?;
+        return Ok(Json(
+            call_userfs(&s, &a, UserFsAction::Read { path: q.path }).await?,
+        ));
+    }
     let (parent, name) = split_parent_and_name(&s, &q.path)?;
     let data = open_regular_bytes(&parent, name, MAX_TEXT_BYTES, false)?;
     let sha256 = sha256_hex(&data);
@@ -281,6 +308,8 @@ pub struct WriteFile {
     pub expected_sha256: Option<String>,
     #[serde(default)]
     pub create_only: bool,
+    #[serde(default)]
+    pub scope: FileScope,
 }
 pub async fn write(
     State(s): State<AppState>,
@@ -290,6 +319,29 @@ pub async fn write(
     a.require("files.write")?;
     if !body.confirmed || body.content.len() > MAX_TEXT_BYTES {
         return Err(ApiError::bad("Confirm the write; maximum size is 1 MiB"));
+    }
+    if body.scope == FileScope::Home {
+        validate(&body.path)?;
+        let res = call_userfs(
+            &s,
+            &a,
+            UserFsAction::Write {
+                path: body.path.clone(),
+                content: body.content,
+                expected_sha256: body.expected_sha256,
+                create_only: body.create_only,
+            },
+        )
+        .await?;
+        database::audit(
+            &s.db,
+            Some(&a.username),
+            "files.write",
+            &format!("home:{}", body.path),
+            "success",
+        )
+        .await?;
+        return Ok(Json(res));
     }
     let (parent, name) = split_parent_and_name(&s, &body.path)?;
     if body.create_only && parent.symlink_metadata(name).is_ok() {
@@ -329,6 +381,8 @@ pub async fn write(
 #[serde(deny_unknown_fields)]
 pub struct NewDirectory {
     pub path: String,
+    #[serde(default)]
+    pub scope: FileScope,
 }
 pub async fn mkdir(
     State(s): State<AppState>,
@@ -337,6 +391,25 @@ pub async fn mkdir(
 ) -> ApiResult<Json<Value>> {
     a.require("files.write")?;
     validate(&body.path)?;
+    if body.scope == FileScope::Home {
+        let res = call_userfs(
+            &s,
+            &a,
+            UserFsAction::Mkdir {
+                path: body.path.clone(),
+            },
+        )
+        .await?;
+        database::audit(
+            &s.db,
+            Some(&a.username),
+            "files.mkdir",
+            &format!("home:{}", body.path),
+            "success",
+        )
+        .await?;
+        return Ok(Json(res));
+    }
     s.files.create_dir(&body.path)?;
     database::audit(
         &s.db,
@@ -354,6 +427,8 @@ pub struct MoveOrCopy {
     pub from: String,
     pub to: String,
     pub confirmed: bool,
+    #[serde(default)]
+    pub scope: FileScope,
 }
 pub async fn rename_entry(
     State(s): State<AppState>,
@@ -365,6 +440,28 @@ pub async fn rename_entry(
         return Err(ApiError::bad(
             "Confirm the rename or move with distinct source and target paths",
         ));
+    }
+    if body.scope == FileScope::Home {
+        validate(&body.from)?;
+        validate(&body.to)?;
+        let res = call_userfs(
+            &s,
+            &a,
+            UserFsAction::Rename {
+                from: body.from.clone(),
+                to: body.to.clone(),
+            },
+        )
+        .await?;
+        database::audit(
+            &s.db,
+            Some(&a.username),
+            "files.rename",
+            &format!("home:{} -> {}", body.from, body.to),
+            "success",
+        )
+        .await?;
+        return Ok(Json(res));
     }
     let (from_parent, from_name) = split_parent_and_name(&s, &body.from)?;
     let (to_parent, to_name) = split_parent_and_name(&s, &body.to)?;
@@ -397,6 +494,28 @@ pub async fn copy_entry(
             "Confirm the copy with distinct source and target paths",
         ));
     }
+    if body.scope == FileScope::Home {
+        validate(&body.from)?;
+        validate(&body.to)?;
+        let res = call_userfs(
+            &s,
+            &a,
+            UserFsAction::Copy {
+                from: body.from.clone(),
+                to: body.to.clone(),
+            },
+        )
+        .await?;
+        database::audit(
+            &s.db,
+            Some(&a.username),
+            "files.copy",
+            &format!("home:{} -> {}", body.from, body.to),
+            "success",
+        )
+        .await?;
+        return Ok(Json(res));
+    }
     let (from_parent, from_name) = split_parent_and_name(&s, &body.from)?;
     let (to_parent, to_name) = split_parent_and_name(&s, &body.to)?;
     if to_parent.symlink_metadata(to_name).is_ok() {
@@ -422,6 +541,8 @@ pub async fn copy_entry(
 pub struct DeleteEntry {
     pub path: String,
     pub confirmed: bool,
+    #[serde(default)]
+    pub scope: FileScope,
 }
 pub async fn delete_entry(
     State(s): State<AppState>,
@@ -431,6 +552,26 @@ pub async fn delete_entry(
     a.require("files.write")?;
     if !body.confirmed {
         return Err(ApiError::bad("Explicit confirmation is required"));
+    }
+    if body.scope == FileScope::Home {
+        validate(&body.path)?;
+        let res = call_userfs(
+            &s,
+            &a,
+            UserFsAction::Delete {
+                path: body.path.clone(),
+            },
+        )
+        .await?;
+        database::audit(
+            &s.db,
+            Some(&a.username),
+            "files.delete",
+            &format!("home:{}", body.path),
+            "success",
+        )
+        .await?;
+        return Ok(Json(res));
     }
     let (parent, name) = split_parent_and_name(&s, &body.path)?;
     let meta = parent.symlink_metadata(name)?;
@@ -455,10 +596,21 @@ pub async fn download(
     ApiQuery(q): ApiQuery<PathQuery>,
 ) -> ApiResult<Response> {
     a.require("files.read")?;
-    let (parent, name) = split_parent_and_name(&s, &q.path)?;
-    let data = open_regular_bytes(&parent, name, MAX_BINARY_BYTES, true)?;
-    let safe_name: String = name
-        .to_string_lossy()
+    let (raw_name, data) = if q.scope == FileScope::Home {
+        validate(&q.path)?;
+        let res = call_userfs(&s, &a, UserFsAction::Download { path: q.path }).await?;
+        let name = res["name"].as_str().unwrap_or("download").to_string();
+        let bytes = res["data_b64"]
+            .as_str()
+            .and_then(base64_decode)
+            .ok_or_else(|| ApiError::bad("Invalid file download payload"))?;
+        (name, bytes)
+    } else {
+        let (parent, name) = split_parent_and_name(&s, &q.path)?;
+        let bytes = open_regular_bytes(&parent, name, MAX_BINARY_BYTES, true)?;
+        (name.to_string_lossy().into_owned(), bytes)
+    };
+    let safe_name: String = raw_name
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
@@ -494,6 +646,8 @@ pub struct UploadQuery {
     pub confirmed: bool,
     #[serde(default)]
     pub overwrite: bool,
+    #[serde(default)]
+    pub scope: FileScope,
 }
 pub async fn upload(
     State(s): State<AppState>,
@@ -504,6 +658,28 @@ pub async fn upload(
     a.require("files.write")?;
     if !q.confirmed || body.len() > MAX_TEXT_BYTES {
         return Err(ApiError::bad("Confirm the upload; maximum size is 1 MiB"));
+    }
+    if q.scope == FileScope::Home {
+        validate(&q.path)?;
+        let res = call_userfs(
+            &s,
+            &a,
+            UserFsAction::Upload {
+                path: q.path.clone(),
+                data_b64: base64_encode(&body),
+                overwrite: q.overwrite,
+            },
+        )
+        .await?;
+        database::audit(
+            &s.db,
+            Some(&a.username),
+            "files.upload",
+            &format!("home:{}", q.path),
+            "success",
+        )
+        .await?;
+        return Ok(Json(res));
     }
     let (parent, name) = split_parent_and_name(&s, &q.path)?;
     if !q.overwrite && parent.symlink_metadata(name).is_ok() {

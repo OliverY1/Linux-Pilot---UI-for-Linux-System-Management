@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Download, FolderOpen, Pencil } from "lucide-react";
-import type { FileEntry } from "../../types/api";
+import type { FileEntry, FileScope } from "../../types/api";
 import { api } from "../../services/api";
 import { Button } from "../../components/ui/button";
 import { bytes } from "../../components/common";
@@ -20,13 +20,13 @@ import { useDirectory } from "./store";
 
 const TEXT_LINES = 400;
 
-export function downloadUrl(path: string) {
-  return `/api/v1/files/download?path=${encodeURIComponent(path)}`;
+export function downloadUrl(path: string, scope: FileScope = "home") {
+  return `/api/v1/files/download?path=${encodeURIComponent(path)}&scope=${encodeURIComponent(scope)}`;
 }
 
 /** Image bytes as a data: URL, which the page's Content-Security-Policy allows. */
-async function imageData(path: string, type: string) {
-  const response = await fetch(downloadUrl(path), {
+async function imageData(path: string, scope: FileScope, type: string) {
+  const response = await fetch(downloadUrl(path, scope), {
     credentials: "same-origin",
   });
   if (!response.ok) throw new Error("The image could not be loaded");
@@ -39,12 +39,20 @@ async function imageData(path: string, type: string) {
   });
 }
 
-function TextPreview({ path, size }: { path: string; size: number }) {
+function TextPreview({
+  path,
+  scope,
+  size,
+}: {
+  path: string;
+  scope: FileScope;
+  size: number;
+}) {
   const q = useQuery({
-    queryKey: ["file-preview", path, size],
+    queryKey: ["file-preview", scope, path, size],
     queryFn: () =>
       api<{ content: string }>(
-        `/files/content?path=${encodeURIComponent(path)}`,
+        `/files/content?path=${encodeURIComponent(path)}&scope=${encodeURIComponent(scope)}`,
       ),
     retry: false,
     staleTime: 10_000,
@@ -64,17 +72,19 @@ function TextPreview({ path, size }: { path: string; size: number }) {
 
 function ImagePreview({
   path,
+  scope,
   name,
   size,
 }: {
   path: string;
+  scope: FileScope;
   name: string;
   size: number;
 }) {
   const type = PREVIEW_IMAGE_TYPES[extension(name)];
   const q = useQuery({
-    queryKey: ["file-image", path, size],
-    queryFn: () => imageData(path, type),
+    queryKey: ["file-image", scope, path, size],
+    queryFn: () => imageData(path, scope, type),
     retry: false,
     staleTime: 60_000,
   });
@@ -83,8 +93,8 @@ function ImagePreview({
   return <img className="fm-preview-image" src={q.data} alt={name} />;
 }
 
-function FolderSummary({ path }: { path: string }) {
-  const q = useDirectory(path);
+function FolderSummary({ path, scope }: { path: string; scope: FileScope }) {
+  const q = useDirectory(path, scope);
   if (q.isPending) return <div className="fm-preview-note">Loading…</div>;
   if (q.error) return <div className="fm-preview-note">{q.error.message}</div>;
   const folders = q.data.entries.filter((e) => e.directory).length;
@@ -100,6 +110,7 @@ function FolderSummary({ path }: { path: string }) {
 
 export function PreviewPanel({
   dir,
+  scope,
   entries,
   owner,
   group,
@@ -108,6 +119,7 @@ export function PreviewPanel({
   onEdit,
 }: {
   dir: string;
+  scope: FileScope;
   /** Selected entries, or the cursor's entry. */
   entries: FileEntry[];
   owner: (uid: number) => string;
@@ -159,11 +171,18 @@ export function PreviewPanel({
         <span className="muted">{KIND_LABELS[kind]}</span>
       </div>
       <div className="fm-preview-body">
-        {entry.directory && !entry.symlink && <FolderSummary path={path} />}
-        {image && (
-          <ImagePreview path={path} name={entry.name} size={entry.size} />
+        {entry.directory && !entry.symlink && (
+          <FolderSummary path={path} scope={scope} />
         )}
-        {text && <TextPreview path={path} size={entry.size} />}
+        {image && (
+          <ImagePreview
+            path={path}
+            scope={scope}
+            name={entry.name}
+            size={entry.size}
+          />
+        )}
+        {text && <TextPreview path={path} scope={scope} size={entry.size} />}
         {regular && !image && !text && (
           <div className="fm-preview-note">
             No preview for this kind of file.
@@ -227,7 +246,7 @@ export function PreviewPanel({
         {regular && entry.size <= MAX_PREVIEW_IMAGE && (
           <a
             className="btn btn-outline btn-sm"
-            href={downloadUrl(path)}
+            href={downloadUrl(path, scope)}
             download={entry.name}
           >
             <Download size={14} />

@@ -41,16 +41,20 @@ const ADMIN = [
   "groups.read",
 ];
 
-function setup(permissions = ADMIN) {
+function setup(permissions = ADMIN, props: { permissions?: boolean } = {}) {
   const listed: string[] = [];
+  const scopes: string[] = [];
   vi.spyOn(apiClient, "api").mockImplementation(async (path: string) => {
     const url = new URL(path, "http://test");
     if (url.pathname === "/files") {
       const dir = url.searchParams.get("path") ?? ".";
+      const scope = url.searchParams.get("scope") ?? "managed";
       listed.push(dir);
+      scopes.push(scope);
       return {
         path: dir,
-        root: "/srv/linuxpilot/files",
+        root: scope === "home" ? "/home/alice" : "/srv/linuxpilot/files",
+        scope: scope as "home" | "managed",
         entries: TREE[dir] ?? [],
         truncated: false,
       } satisfies FileList as never;
@@ -72,12 +76,12 @@ function setup(permissions = ADMIN) {
     <QueryClientProvider client={new QueryClient()}>
       <SessionContext.Provider value={{ auth, refresh: () => {} }}>
         <ActionsProvider>
-          <Files />
+          <Files {...props} />
         </ActionsProvider>
       </SessionContext.Provider>
     </QueryClientProvider>,
   );
-  return { listed, mutate };
+  return { listed, scopes, mutate };
 }
 const names = () =>
   screen.getAllByRole("option").map((o) => o.getAttribute("aria-label"));
@@ -161,6 +165,7 @@ describe("file manager", () => {
         from: "notes.txt",
         to: "notes (copy).txt",
         confirmed: true,
+        scope: "home",
       }),
     );
   });
@@ -179,11 +184,24 @@ describe("file manager", () => {
     expect(mutate).toHaveBeenCalledWith("/files/delete", {
       path: "README.md",
       confirmed: true,
+      scope: "home",
     });
   });
 
-  it("offers privileged file actions in the context menu", async () => {
-    setup();
+  it("defaults to the signed-in user home directory and switches to Managed files", async () => {
+    const { scopes } = setup();
+    await waitFor(() => expect(names()).toHaveLength(3));
+    expect(scopes).toContain("home");
+    expect(screen.getByText("/home/alice")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Managed files" }));
+    await waitFor(() => expect(scopes).toContain("managed"));
+    expect(
+      await screen.findByText("/srv/linuxpilot/files"),
+    ).toBeInTheDocument();
+  });
+
+  it("offers privileged file actions in the context menu on managed files", async () => {
+    setup(ADMIN, { permissions: true });
     await waitFor(() => expect(names()).toHaveLength(3));
     const focus = vi.spyOn(HTMLElement.prototype, "focus");
     fireEvent.contextMenu(screen.getByRole("option", { name: "notes.txt" }));
