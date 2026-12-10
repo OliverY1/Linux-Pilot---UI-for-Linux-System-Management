@@ -166,7 +166,7 @@ export const groups: {
         label: "Settings",
         icon: Settings,
         description:
-          "Application accounts, sessions, and monitoring preferences.",
+          "Your Linux account, sessions, and monitoring preferences.",
       },
     ],
   },

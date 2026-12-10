@@ -15,11 +15,14 @@ if [ "$1" = configure ]; then
         chown root:root /etc/linuxpilot/helper.toml
         chmod 0600 /etc/linuxpilot/helper.toml
     fi
+    # Releases before 0.2 used a one-time setup token. Sign-in now uses Linux
+    # accounts through PAM, so the token has no meaning any more.
+    rm -f /var/lib/linuxpilot/setup-token
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload
-        systemctl enable linuxpilot.service >/dev/null
-        systemctl try-restart linuxpilot.service linuxpilot-helper.service
-        # The helper is installed but disabled. An OS administrator must review
-        # the policy before enabling it; package upgrades never expand grants.
+        # Sign-in is checked by the helper, so both services run together.
+        systemctl enable linuxpilot-helper.service linuxpilot.service >/dev/null
+        # Fresh installs start both services; upgrades restart them on new code.
+        systemctl restart linuxpilot-helper.service linuxpilot.service
     fi
 fi

@@ -2,49 +2,70 @@
 
 ## Trust boundaries
 
-The browser is untrusted. Every API handler obtains a live application session
-and checks its granular permission. Mutations additionally require the exact
-configured Origin and the session's unpredictable CSRF token. Session secrets
-are random 256-bit values; only SHA-256 digests are stored. Passwords use Argon2id
-and blocking CPU work is moved out of async tasks. Unknown usernames perform a
-dummy password verification. There are no default credentials.
+The browser is untrusted. Every API handler obtains a live session and checks its
+permission. Mutations additionally require the exact configured Origin and the
+session's unpredictable CSRF token. Session secrets are random 256-bit values;
+only SHA-256 digests are stored. Sessions last 12 hours and can be ended from
+Settings. There are no default credentials and no application accounts.
 
-Initial setup additionally requires a private, random local token. A database
-conditional insertion permits only the first account to bootstrap. The token
-file is removed after success. Sessions are fixed at 12 hours, can be revoked,
-and are rejected when their account is disabled. Account role changes and password
-changes revoke prior sessions; password updates require verifying the current
-password. The UI cannot self-change roles; the last active administrator is protected.
-Current roles are predefined rather than editable.
+### Signing in
+
+People sign in with Linux accounts, as with cockpit. The API never reads
+`/etc/shadow` and never checks a password itself: it passes the name and password
+to the privileged helper, which first checks that the account may use LinuxPilot
+(a local or NSS account with UID 1000–65533, a login shell listed in `/etc/shells`
+that is not `nologin` or `false`, not root and not in `disallowed_users`) and
+then runs the `linuxpilot` PAM service (`auth` and
+`account`) in a short-lived child process, like cockpit-session. The child has a
+20-second deadline and answers exactly one hidden prompt with the password.
+Ineligible accounts wait 2 seconds, about as long as `pam_unix` takes to refuse a
+wrong password, and get the same
+`authentication_failed` answer, so the sign-in page does not reveal which accounts
+exist. The helper allows 10 failures per account name in 5 minutes; the API allows
+8 password attempts per minute per client address on login and administrative
+access together.
+
+### Limited and administrative access
+
+A session starts with limited access: read-only system views. Logs, files, audit,
+settings and every root operation need administrative access. Only members of
+`admin_groups` (`sudo` by default) can turn it on, and only by entering their
+password again; the helper re-runs PAM and then issues a random 256-bit token,
+which it keeps in memory for at most 12 hours. The API keeps the token in memory
+only, next to the session, and asks the helper to revalidate it every 30 seconds.
+The helper checks the token and the account's **live** group membership on every
+operation, including queued jobs when they start. Signing out, returning to
+limited access, ending all sessions, removing the account from `sudo` from the
+browser, or restarting either service ends administrative access.
+
+Administrative access therefore needs the same proof as `sudo`: membership of an
+administrator group and the account's current password. Through LinuxPilot it
+reaches only typed operations, which are a subset of what `sudo` already allows
+that account. `set_administrator` is the only operation that changes who is an
+administrator. Generic group operations refuse administrator groups (and every
+other known privileged group, including Ubuntu's `admin`), nobody can remove their
+own rights, and an administrator group cannot become an account's primary group.
+
+### Process separation
 
 The API process is unprivileged and has an empty systemd capability bounding set.
-The helper is a distinct privileged process. The API checks that the socket peer
-is root before sending any request, including password reset data. The helper
-checks kernel SO_PEERCRED against its configured API uid, then independently
-looks up the supplied stable application actor UUID in a root-owned policy. The
-policy and every parent directory must have safe ownership/modes. The socket
-is root-owned with a dedicated service group and mode 0660.
-
-The local `linuxpilot-authorize` CLI requires an OS root identity, reads account
-metadata under the service uid, selects only an enabled application administrator
-and writes root-owned UUID grants atomically. It validates policy ownership,
-ancestors, managed roots and service names; it grants only existing typed
-operations. There is no web endpoint for calling this tool. Revocation can target
-an account that has since been disabled or demoted. Authentication/setup and
-account passwords remain independent from this local OS authorization.
-
-Application RBAC cannot create helper grants. Installation has an empty grant
-set and does not enable the helper service. A permitted service operation also
-requires the unit to be explicitly allowed by root. Both layers validate typed
-arguments. Commands use fixed absolute executable paths and argument arrays,
-with no shell. Passwords enter chpasswd through stdin, never argv or audit data.
+The helper is a distinct root process. The API checks that the socket peer is root
+before sending any request, including passwords. The helper checks the kernel's
+SO_PEERCRED against its configured API uid and refuses everything else. Its
+policy and every parent directory must have safe ownership and modes, and the
+socket is mode 0660 with the API's group. The policy no longer holds per-account
+grants: `admin_groups` decides who can administer, and `services` still names the
+only units that can be controlled. Both layers validate typed arguments. Commands
+use fixed absolute executable paths and argument arrays, with no shell. Passwords
+reach PAM and `chpasswd` through pipes, never argv, logs or audit records.
 
 Regular-account operations protect uid/gid ranges, service identities and known
 privileged memberships/groups. This is a Debian-local heuristic, not a complete
 sudo/NSS/LDAP privilege analysis. Arbitrary sudo policies, alternate NSS sources,
-custom privileged groups and local administrator conventions require review.
+custom privileged groups and local administrator conventions require review;
+add site-specific administrator groups to `admin_groups`.
 Group membership changes can grant access to files owned by a regular group;
-OS grants must be reviewed with that effect in mind.
+administrators should keep that effect in mind.
 
 Process signals pin identity with pidfd and verify the collector start time.
 Root/system/API processes are excluded. Delivery is performed by a child that
@@ -78,7 +99,7 @@ Metrics have one shared collector, not one per browser. WebSocket handshakes
 require authentication and exact Origin, with 32 live metric streams and 16 live
 journal log streams maximum. Sessions/permissions are rechecked every five seconds. Frames, queues and sends
 are bounded. Backpressure may discard older metrics; current polling remains
-available. Login/setup are limited to 8 requests/minute/direct peer, other API
+available. Password attempts are limited to 8 requests/minute/direct peer, other API
 requests to 600. The key map is bounded; proxy client-IP headers are not trusted.
 OS queries have concurrency, output and duration bounds. Helper messages and
 request lifetimes are bounded and mutations are serialized.
@@ -89,22 +110,23 @@ Secure cookies. Logs and text content render as text, not raw HTML.
 
 ## Audit and secrets
 
-Authentication, application administration, file writes and privileged intent/
-outcomes are recorded in SQLite. Helper outcomes also go to journald. Passwords,
-session/setup tokens and file contents are excluded. The database contains
-password hashes and active-session material and is sensitive. Backups require
+Sign-ins, changes of access level, file writes and privileged intent/outcomes are
+recorded in SQLite, with the Linux account name as the actor. The helper also logs
+sign-ins and operations to journald, and PAM modules log as they normally do.
+Passwords, tokens and file contents are excluded. The database holds session
+digests and audit history and is sensitive. Backups require
 the same protection. SQLite audit is not append-only or tamper-proof; a separate
 remote/append-only audit sink is future work.
 
 ## Unresolved work
 
-This design is not a security certification. Full API compromise can impersonate
-application actors to the helper and exercise their installed grants; the policy
-limits available operations but does not establish end-user presence or reauth.
-A compromised helper has its OS capabilities. PAM/NSS tools/plugins are trusted.
-Secrets are not guaranteed zeroized. Password recovery/MFA/re-authentication,
-custom role editing, signed updates, penetration testing and privileged disposable
-integration verification remain outstanding.
+This design is not a security certification. Someone who takes over the API
+process sees passwords as people type them and can use the administrative tokens
+of sessions that are open at that moment, until they expire or are revoked; they
+cannot run root operations without such a token. A compromised helper has its OS
+capabilities. PAM and NSS modules are trusted. Secrets are not guaranteed
+zeroized. Second factors and one-time codes, signed updates, penetration testing
+and privileged disposable integration verification remain outstanding.
 
 No network/firewall/SSH mutations run without recovery adapters. No root terminal,
 scheduler command execution, package mutations or Docker socket proxy exists.

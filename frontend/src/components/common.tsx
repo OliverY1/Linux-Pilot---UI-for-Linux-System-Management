@@ -52,11 +52,14 @@ export function Failure({
   return (
     <Notice kind="error">
       <strong>
-        {error instanceof ApiError && error.status === 403
-          ? "Permission denied"
-          : error instanceof ApiError && error.code === "unsupported"
-            ? "Unavailable on this server"
-            : "Could not load this view"}
+        {error instanceof ApiError &&
+        error.code === "administrative_access_required"
+          ? "Administrative access required"
+          : error instanceof ApiError && error.status === 403
+            ? "Permission denied"
+            : error instanceof ApiError && error.code === "unsupported"
+              ? "Unavailable on this server"
+              : "Could not load this view"}
       </strong>
       <p>{error.message}</p>
       {retry && (

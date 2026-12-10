@@ -27,65 +27,6 @@ pub async fn open(path: &Path) -> anyhow::Result<SqlitePool> {
         .await?
         .run(&pool)
         .await?;
-    let read = [
-        "system.read",
-        "processes.read",
-        "users.read",
-        "groups.read",
-        "permissions.read",
-        "files.read",
-        "services.read",
-        "logs.read",
-        "network.read",
-        "storage.read",
-        "packages.read",
-        "ssh.read",
-        "docker.read",
-        "scheduler.read",
-        "security.read",
-    ];
-    let manage = [
-        "processes.manage",
-        "users.create",
-        "users.modify",
-        "users.delete",
-        "groups.manage",
-        "permissions.manage",
-        "files.write",
-        "services.manage",
-        "settings.manage",
-        "accounts.manage",
-        "audit.read",
-    ];
-    for role in ["viewer", "operator", "user_manager", "administrator"] {
-        for permission in read {
-            sqlx::query("INSERT OR IGNORE INTO role_permissions VALUES (?,?)")
-                .bind(role)
-                .bind(permission)
-                .execute(&pool)
-                .await?;
-        }
-        for permission in manage {
-            let allowed = role == "administrator"
-                || role == "operator"
-                    && ["services.manage", "processes.manage", "files.write"].contains(&permission)
-                || role == "user_manager"
-                    && [
-                        "users.create",
-                        "users.modify",
-                        "users.delete",
-                        "groups.manage",
-                    ]
-                    .contains(&permission);
-            if allowed {
-                sqlx::query("INSERT OR IGNORE INTO role_permissions VALUES (?,?)")
-                    .bind(role)
-                    .bind(permission)
-                    .execute(&pool)
-                    .await?;
-            }
-        }
-    }
     Ok(pool)
 }
 pub async fn audit(

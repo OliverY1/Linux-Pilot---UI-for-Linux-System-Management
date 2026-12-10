@@ -1,6 +1,7 @@
 [Unit]
 Description=LinuxPilot server administration API
-After=network.target
+After=network.target linuxpilot-helper.service
+Wants=linuxpilot-helper.service
 
 [Service]
 Type=simple

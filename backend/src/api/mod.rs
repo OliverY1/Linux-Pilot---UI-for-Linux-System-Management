@@ -4,6 +4,7 @@ use crate::{
     auth::{self, Auth},
     database::{self, now},
     error::{ApiError, ApiResult},
+    helper,
     modules::{inventory, systemd},
 };
 use axum::{
@@ -11,6 +12,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
+use linuxpilot_shared::{HelperRequest, HelperResponse, Operation};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -40,9 +42,29 @@ pub async fn processes(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Val
     a.require("processes.read")?;
     Ok(Json(json!(*s.processes.read().await)))
 }
-pub async fn users(a: Auth) -> ApiResult<Json<Value>> {
+pub async fn users(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
     a.require("users.read")?;
-    Ok(Json(inventory::users().await?))
+    // Mark server administrators: members of an administrator group, directly
+    // or through their primary group, as the helper decides it.
+    let admin_groups = helper::admin_groups(&s).await;
+    let groups = inventory::groups().await?;
+    let admins: Vec<&Value> = groups
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|g| admin_groups.iter().any(|a| g["name"] == a.as_str()))
+        .collect();
+    let mut users = inventory::users().await?;
+    for user in users.as_array_mut().into_iter().flatten() {
+        let administrator = admins.iter().any(|g| {
+            g["gid"] == user["gid"]
+                || g["members"]
+                    .as_array()
+                    .is_some_and(|m| m.iter().any(|n| *n == user["name"]))
+        });
+        user["administrator"] = json!(administrator);
+    }
+    Ok(Json(users))
 }
 pub async fn groups(a: Auth) -> ApiResult<Json<Value>> {
     a.require("groups.read")?;
@@ -101,12 +123,7 @@ pub async fn user_ssh_keys(
     if !linuxpilot_shared::valid_name(&username) {
         return Err(ApiError::bad("Invalid account name"));
     }
-    let result = helper(
-        &s,
-        &a.id,
-        linuxpilot_shared::Operation::ListSshKeys { username },
-    )
-    .await?;
+    let result = privileged(&s, &a, Operation::ListSshKeys { username }).await?;
     Ok(Json(result.data.unwrap_or_else(|| json!({"keys": []}))))
 }
 pub async fn network(a: Auth) -> ApiResult<Json<Value>> {
@@ -166,7 +183,7 @@ pub async fn security(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Valu
         .collect::<Vec<_>>();
     let findings = vec![
         json!({"title":"Keep access private","reason":"LinuxPilot manages host resources. Use loopback binding with a TLS reverse proxy or VPN.","level":"guidance"}),
-        json!({"title":"Review OS grants independently","reason":"Helper grants are root-owned and separate from application roles. Installation grants no privileged operations.","level":"guidance"}),
+        json!({"title":"Administrators are sudo members","reason":"Members of the administrator group (sudo on Debian) can turn on administrative access with their password. Review who belongs to it; LinuxPilot administrators are root-equivalent.","level":"guidance"}),
         json!({"title":"Journal scope is limited","reason":"Failed login counts are not reported when the OS identity cannot read the authentication journal.","level":"information"}),
     ];
     Ok(Json(
@@ -182,9 +199,29 @@ pub struct OperationRequest {
 pub struct QueuedJob {
     pub job_id: String,
     pub actor: String,
+    pub session_hash: String,
+    pub token: String,
     pub permission: &'static str,
     pub target: String,
-    pub operation: linuxpilot_shared::Operation,
+    pub operation: Operation,
+}
+/// Send one root operation with the session's administrator token. If the
+/// helper reports that administrative access has ended, forget it here too.
+async fn privileged(s: &AppState, a: &Auth, operation: Operation) -> ApiResult<HelperResponse> {
+    let token = a.admin_token()?;
+    run_privileged(s, &a.session_hash, token, operation).await
+}
+async fn run_privileged(
+    s: &AppState,
+    session_hash: &str,
+    token: String,
+    operation: Operation,
+) -> ApiResult<HelperResponse> {
+    let result = helper::call(s, HelperRequest::Operate { token, operation }).await;
+    if matches!(&result, Err(e) if e.1 == "admin_session_invalid") {
+        auth::forget_admin(s, session_hash);
+    }
+    result
 }
 pub async fn run_job_worker(s: AppState, mut rx: tokio::sync::mpsc::Receiver<QueuedJob>) {
     while let Some(job) = rx.recv().await {
@@ -193,7 +230,9 @@ pub async fn run_job_worker(s: AppState, mut rx: tokio::sync::mpsc::Receiver<Que
             .execute(&s.db)
             .await;
         let _lock = s.privileged_lock.lock().await;
-        let result = helper(&s, &job.actor, job.operation).await;
+        // The helper checks the token when the job runs, not when it was queued:
+        // signing out or losing administrator rights cancels queued work.
+        let result = run_privileged(&s, &job.session_hash, job.token, job.operation).await;
         let (status, code, msg) = match &result {
             Ok(r) => ("succeeded", r.code.as_str(), r.message.as_str()),
             Err(e) => ("failed", e.1, e.2.as_str()),
@@ -228,6 +267,7 @@ pub async fn operate(
     ApiJson(body): ApiJson<OperationRequest>,
 ) -> ApiResult<Json<Value>> {
     a.require(body.operation.permission())?;
+    let token = a.admin_token()?;
     body.operation.validate_input().map_err(ApiError::bad)?;
     if !body.confirmed {
         return Err(ApiError::bad("Explicit confirmation is required"));
@@ -243,7 +283,7 @@ pub async fn operate(
         "INSERT INTO operation_jobs(id,actor,permission,operation,target,status,created_at) VALUES(?,?,?,?,?,?,?)",
     )
     .bind(&job_id)
-    .bind(&a.id)
+    .bind(&a.username)
     .bind(permission)
     .bind(kind)
     .bind(&target)
@@ -251,8 +291,8 @@ pub async fn operate(
     .bind(started)
     .execute(&s.db)
     .await?;
-    database::audit(&s.db, Some(&a.id), permission, &target, "requested").await?;
-    let result = helper(&s, &a.id, body.operation).await;
+    database::audit(&s.db, Some(&a.username), permission, &target, "requested").await?;
+    let result = run_privileged(&s, &a.session_hash, token, body.operation).await;
     let (status, code, msg) = match &result {
         Ok(r) => ("succeeded", r.code.as_str(), r.message.as_str()),
         Err(e) => ("failed", e.1, e.2.as_str()),
@@ -267,7 +307,7 @@ pub async fn operate(
         .await?;
     database::audit(
         &s.db,
-        Some(&a.id),
+        Some(&a.username),
         permission,
         &target,
         if result.is_ok() {
@@ -285,6 +325,7 @@ pub async fn operate_async(
     ApiJson(body): ApiJson<OperationRequest>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     a.require(body.operation.permission())?;
+    let token = a.admin_token()?;
     body.operation.validate_input().map_err(ApiError::bad)?;
     if !body.confirmed {
         return Err(ApiError::bad("Explicit confirmation is required"));
@@ -297,7 +338,7 @@ pub async fn operate_async(
         "INSERT INTO operation_jobs(id,actor,permission,operation,target,status,created_at) VALUES(?,?,?,?,?,?,?)",
     )
     .bind(&job_id)
-    .bind(&a.id)
+    .bind(&a.username)
     .bind(permission)
     .bind(kind)
     .bind(&target)
@@ -305,11 +346,13 @@ pub async fn operate_async(
     .bind(now())
     .execute(&s.db)
     .await?;
-    database::audit(&s.db, Some(&a.id), permission, &target, "requested").await?;
+    database::audit(&s.db, Some(&a.username), permission, &target, "requested").await?;
     if s.job_tx
         .try_send(QueuedJob {
             job_id: job_id.clone(),
-            actor: a.id.clone(),
+            actor: a.username.clone(),
+            session_hash: a.session_hash.clone(),
+            token,
             permission,
             target,
             operation: body.operation,
@@ -335,31 +378,9 @@ pub async fn operate_async(
         Json(json!({"job_id": job_id, "status": "queued"})),
     ))
 }
-async fn helper(
-    s: &AppState,
-    actor: &str,
-    operation: linuxpilot_shared::Operation,
-) -> ApiResult<linuxpilot_shared::HelperResponse> {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    let result=tokio::time::timeout(std::time::Duration::from_secs(35),async {
-        let mut socket=tokio::net::UnixStream::connect(&s.config.helper_socket).await.map_err(|_|ApiError::unsupported("Privileged helper is unavailable. An OS administrator must install and authorize it."))?;
-        // Refuse to send credentials to a socket owned by an unprivileged process.
-        if socket.peer_cred()?.uid()!=0 {return Err(ApiError::forbidden());}
-        let request=linuxpilot_shared::HelperRequest{actor:actor.into(),operation};
-        let mut data=serde_json::to_vec(&request).map_err(|_|ApiError::bad("Invalid operation"))?;data.push(b'\n');socket.write_all(&data).await?;
-        let mut response=String::new();BufReader::new(socket).take(65536).read_line(&mut response).await?;
-        let response:linuxpilot_shared::HelperResponse=serde_json::from_str(&response).map_err(|_|ApiError::bad("Invalid helper response"))?;
-        if !response.ok {return Err(ApiError(StatusCode::FORBIDDEN,"helper_denied",response.message));}Ok(response)
-    }).await;
-    result.unwrap_or_else(|_| {
-        Err(ApiError::unsupported(
-            "Privileged operation timed out; inspect audit before retrying",
-        ))
-    })
-}
 pub async fn capabilities(a: Auth) -> Json<Value> {
     Json(
-        json!({"permissions":a.permissions,"actor_id":a.id,"privileged_operations":"Require matching root-owned helper grants; web permissions alone are insufficient","disabled":{"terminal":"PTY OS identity isolation has not been implemented","network_changes":"Connection rollback adapter pending","firewall_changes":"Timed rollback adapter pending","package_changes":"Privileged APT execution and recovery pending (read-only simulation available)","disk_changes":"Device identity and recovery guards pending","scheduler_changes":"Typed user-job adapter pending","docker_control":"Independent root-equivalent authorization pending","sudo_policies":"Restricted policy validation pending"}}),
+        json!({"permissions":a.permissions,"username":a.username,"administrator":a.administrator,"can_administer":a.can_administer,"privileged_operations":"Require administrative access: a helper-issued token for a member of the administrator group","disabled":{"terminal":"PTY OS identity isolation has not been implemented","network_changes":"Connection rollback adapter pending","firewall_changes":"Timed rollback adapter pending","package_changes":"Privileged APT execution and recovery pending (read-only simulation available)","disk_changes":"Device identity and recovery guards pending","scheduler_changes":"Typed user-job adapter pending","docker_control":"Independent root-equivalent authorization pending","sudo_policies":"Restricted policy validation pending"}}),
     )
 }
 pub async fn settings(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
@@ -403,7 +424,7 @@ pub async fn update_settings(
     s.retention_days.store(b.retention_days, Ordering::Relaxed);
     database::audit(
         &s.db,
-        Some(&a.id),
+        Some(&a.username),
         "settings.update",
         "monitoring",
         "success",
@@ -411,94 +432,11 @@ pub async fn update_settings(
     .await?;
     Ok(Json(json!({"ok":true})))
 }
-pub async fn accounts(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
-    a.require("accounts.manage")?;
-    let rows =
-        sqlx::query("SELECT id,username,role_id,disabled,created_at FROM users ORDER BY username")
-            .fetch_all(&s.db)
-            .await?;
-    Ok(Json(json!(rows.iter().map(|r|json!({"id":r.get::<String,_>("id"),"username":r.get::<String,_>("username"),"role":r.get::<String,_>("role_id"),"disabled":r.get::<i64,_>("disabled")!=0,"created_at":r.get::<i64,_>("created_at")})).collect::<Vec<_>>())))
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NewAccount {
-    username: String,
-    password: String,
-    role: String,
-}
-fn valid_role(r: &str) -> bool {
-    ["viewer", "operator", "user_manager", "administrator"].contains(&r)
-}
-pub async fn create_account(
-    State(s): State<AppState>,
-    a: Auth,
-    ApiJson(b): ApiJson<NewAccount>,
-) -> ApiResult<Json<Value>> {
-    a.require("accounts.manage")?;
-    if !linuxpilot_shared::valid_name(&b.username)
-        || !auth::password_valid(&b.password)
-        || !valid_role(&b.role)
-    {
-        return Err(ApiError::bad(
-            "Invalid username, role, or password (minimum 12 bytes)",
-        ));
-    }
-    let hash = auth::hash_password(b.password).await?;
-    let id = uuid::Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO users(id,username,password_hash,role_id,created_at) VALUES(?,?,?,?,?)",
-    )
-    .bind(&id)
-    .bind(&b.username)
-    .bind(hash)
-    .bind(&b.role)
-    .bind(now())
-    .execute(&s.db)
-    .await?;
-    database::audit(&s.db, Some(&a.id), "accounts.create", &id, "success").await?;
-    Ok(Json(json!({"id":id})))
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UpdateAccount {
-    role: String,
-    disabled: bool,
-}
-pub async fn update_account(
-    State(s): State<AppState>,
-    a: Auth,
-    Path(id): Path<String>,
-    ApiJson(b): ApiJson<UpdateAccount>,
-) -> ApiResult<Json<Value>> {
-    a.require("accounts.manage")?;
-    if id == a.id {
-        return Err(ApiError::bad(
-            "You cannot change your own role or disable your account",
-        ));
-    }
-    if !valid_role(&b.role) {
-        return Err(ApiError::bad("Unknown role"));
-    }
-    let mut tx = s.db.begin().await?;
-    let result=sqlx::query("UPDATE users SET role_id=?,disabled=? WHERE id=? AND (role_id!='administrator' OR EXISTS(SELECT 1 FROM users WHERE role_id='administrator' AND disabled=0 AND id!=?))").bind(&b.role).bind(b.disabled).bind(&id).bind(&id).execute(&mut *tx).await?;
-    if result.rows_affected() != 1 {
-        return Err(ApiError::bad(
-            "Account missing or it is the last active administrator",
-        ));
-    }
-    sqlx::query("DELETE FROM sessions WHERE user_id=?")
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    database::audit(&s.db, Some(&a.id), "accounts.update", &id, "success").await?;
-    Ok(Json(json!({"ok":true})))
-}
 pub async fn sessions(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
     let rows = sqlx::query(
-        "SELECT token_hash,created_at,expires_at FROM sessions WHERE user_id=? AND expires_at>? ORDER BY created_at DESC",
+        "SELECT token_hash,created_at,expires_at FROM sessions WHERE username=? AND expires_at>? ORDER BY created_at DESC",
     )
-    .bind(&a.id)
+    .bind(&a.username)
     .bind(now())
     .fetch_all(&s.db)
     .await?;
@@ -507,17 +445,34 @@ pub async fn sessions(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Valu
             .map(|r| json!({
                 "created_at": r.get::<i64, _>(1),
                 "expires_at": r.get::<i64, _>(2),
-                "current": auth::constant_eq(r.get::<String, _>(0).as_str(), &a.session_hash)
+                "current": auth::constant_eq(r.get::<String, _>(0).as_str(), &a.session_hash),
+                "administrative": s.admin_sessions.lock().unwrap().contains_key(r.get::<String, _>(0).as_str())
             }))
             .collect::<Vec<_>>()
     )))
 }
+/// Sign this Linux account out everywhere, including this browser.
 pub async fn revoke_sessions(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
-    sqlx::query("DELETE FROM sessions WHERE user_id=?")
-        .bind(&a.id)
+    let hashes: Vec<String> =
+        sqlx::query_scalar("SELECT token_hash FROM sessions WHERE username=?")
+            .bind(&a.username)
+            .fetch_all(&s.db)
+            .await?;
+    for hash in &hashes {
+        auth::revoke_admin(&s, hash).await;
+    }
+    sqlx::query("DELETE FROM sessions WHERE username=?")
+        .bind(&a.username)
         .execute(&s.db)
         .await?;
-    database::audit(&s.db, Some(&a.id), "sessions.revoke", "all", "success").await?;
+    database::audit(
+        &s.db,
+        Some(&a.username),
+        "sessions.revoke",
+        "all",
+        "success",
+    )
+    .await?;
     Ok(Json(json!({"ok":true})))
 }
 pub async fn audit_log(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
@@ -566,7 +521,7 @@ pub async fn job_detail(
     .await?
     .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "Operation job not found".into()))?;
     let actor: String = row.get("actor");
-    if actor != a.id {
+    if actor != a.username {
         a.require("audit.read")?;
     }
     Ok(Json(json!({
@@ -587,19 +542,12 @@ pub async fn export_settings(
     a: Auth,
 ) -> ApiResult<axum::response::Response> {
     use axum::{http::header, response::IntoResponse};
-    a.require("accounts.manage")?;
+    a.require("settings.manage")?;
     a.require("audit.read")?;
-    let accounts =
-        sqlx::query("SELECT id,username,role_id,disabled,created_at FROM users ORDER BY username")
-            .fetch_all(&s.db)
-            .await?;
-    let perms =
-        sqlx::query("SELECT role_id,permission FROM role_permissions ORDER BY role_id,permission")
-            .fetch_all(&s.db)
-            .await?;
     let payload = json!({
         "exported_at": now(),
         "version": env!("CARGO_PKG_VERSION"),
+        "authentication": "linux",
         "configuration": {
             "bind": s.config.bind.to_string(),
             "public_origin": s.config.public_origin,
@@ -608,22 +556,11 @@ pub async fn export_settings(
             "sample_seconds": s.sample_seconds.load(Ordering::Relaxed),
             "retention_days": s.retention_days.load(Ordering::Relaxed),
         },
-        "accounts": accounts.iter().map(|r| json!({
-            "id": r.get::<String, _>("id"),
-            "username": r.get::<String, _>("username"),
-            "role": r.get::<String, _>("role_id"),
-            "disabled": r.get::<i64, _>("disabled") != 0,
-            "created_at": r.get::<i64, _>("created_at"),
-        })).collect::<Vec<_>>(),
-        "role_permissions": perms.iter().map(|r| json!({
-            "role": r.get::<String, _>("role_id"),
-            "permission": r.get::<String, _>("permission"),
-        })).collect::<Vec<_>>(),
-        "note": "Sanitized export: password hashes, session tokens, and setup tokens are excluded.",
+        "note": "Sanitized export: sessions and administrator tokens are excluded. Accounts and administrator rights come from the operating system.",
     });
     database::audit(
         &s.db,
-        Some(&a.id),
+        Some(&a.username),
         "settings.export",
         "sanitized_config",
         "success",

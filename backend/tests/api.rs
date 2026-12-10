@@ -6,7 +6,7 @@ use axum::{
 use http_body_util::BodyExt;
 use linuxpilot::{
     app::{AppState, router},
-    auth,
+    auth::{self, AdminSession},
     config::Config,
     database::now,
 };
@@ -17,6 +17,15 @@ struct Fixture {
     state: AppState,
     app: Router,
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Access {
+    /// A signed-in Linux account with limited (read-only) access.
+    Limited,
+    /// A sudo member with administrative access turned on.
+    Administrative,
+}
+use Access::{Administrative, Limited};
+type Session = (String, String, String);
 impl Fixture {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -34,37 +43,48 @@ impl Fixture {
             app,
         }
     }
-    async fn session(&self, role: &str) -> (String, String, String) {
-        let id = uuid::Uuid::new_v4().to_string();
+    /// A session as the helper would have created it. Administrative sessions
+    /// get an administrator token; with no helper running, any root operation
+    /// still fails at the helper boundary.
+    async fn session(&self, access: Access) -> Session {
+        let username = format!("user{}", &auth::random_token()[..8]);
+        self.session_for(&username, access).await
+    }
+    async fn session_for(&self, username: &str, access: Access) -> Session {
         let token = auth::random_token();
         let csrf = auth::random_token();
-        sqlx::query(
-            "INSERT INTO users(id,username,password_hash,role_id,created_at) VALUES(?,?,?,?,?)",
-        )
-        .bind(&id)
-        .bind(&id)
-        .bind("not-a-password-hash")
-        .bind(role)
-        .bind(now())
-        .execute(&self.state.db)
-        .await
-        .unwrap();
-        sqlx::query("INSERT INTO sessions VALUES(?,?,?,?,?)")
-            .bind(auth::digest(&token))
-            .bind(&id)
+        let hash = auth::digest(&token);
+        sqlx::query("INSERT INTO sessions(token_hash,username,uid,can_administer,csrf,created_at,expires_at) VALUES(?,?,?,?,?,?,?)")
+            .bind(&hash)
+            .bind(username)
+            .bind(1000)
+            .bind(access == Administrative)
             .bind(&csrf)
             .bind(now())
             .bind(now() + 3600)
             .execute(&self.state.db)
             .await
             .unwrap();
-        (format!("linuxpilot_session={token}"), csrf, id)
+        if access == Administrative {
+            self.state.admin_sessions.lock().unwrap().insert(
+                hash,
+                AdminSession {
+                    token: auth::random_token(),
+                    validated: std::time::Instant::now(),
+                },
+            );
+        }
+        (
+            format!("linuxpilot_session={token}"),
+            csrf,
+            username.to_string(),
+        )
     }
     async fn call(
         &self,
         method: &str,
         path: &str,
-        session: Option<&(String, String, String)>,
+        session: Option<&Session>,
         body: Value,
     ) -> (StatusCode, Value) {
         let mut builder = Request::builder()
@@ -90,106 +110,253 @@ impl Fixture {
     }
 }
 #[tokio::test]
-async fn setup_login_logout_and_migration() {
-    let f = Fixture::new().await;
-    assert_eq!(
-        f.call("GET", "/auth/status", None, Value::Null).await.1["setup_required"],
-        true
-    );
-    let (_, bad) = f
+async fn linux_sign_in_needs_the_helper_and_application_accounts_are_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    // A setup token left behind by LinuxPilot 0.1 is removed on start.
+    std::fs::write(data.join("setup-token"), "old").unwrap();
+    let cfg = Config {
+        data_dir: data.clone(),
+        file_root: dir.path().join("files"),
+        helper_socket: dir.path().join("missing-helper.sock"),
+        ..Config::default()
+    };
+    let state = AppState::initialize(cfg).await.unwrap();
+    assert!(!data.join("setup-token").exists());
+    let f = Fixture {
+        _dir: dir,
+        app: router(state.clone()),
+        state,
+    };
+    let (_, status) = f.call("GET", "/auth/status", None, Value::Null).await;
+    assert_eq!(status["authentication"], "linux");
+    assert_eq!(status["helper_available"], false);
+
+    // Malformed credentials never reach the helper and reveal nothing.
+    for body in [
+        json!({"username":"Root;id","password":"x"}),
+        json!({"username":"alice","password":""}),
+        json!({"username":"alice","password":"line\nbreak"}),
+    ] {
+        let (code, err) = f.call("POST", "/auth/login", None, body).await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+        assert_eq!(err["error"]["code"], "authentication_failed");
+    }
+    let (code, err) = f
         .call(
             "POST",
-            "/auth/setup",
+            "/auth/login",
             None,
-            json!({"username":"admin","password":"a-long-password","setup_token":"wrong"}),
+            json!({"username":"alice","password":"secret-password","administrative":true}),
         )
         .await;
-    assert_eq!(bad["error"]["code"], "invalid_setup_token");
-    assert!(!bad.to_string().contains(f.state.setup_token.as_ref()));
-    let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
-        .fetch_one(&f.state.db)
-        .await
-        .unwrap();
-    assert_eq!(users, 0);
-    let data = json!({"username":"admin","password":"a-long-password","setup_token":format!(" \n{}\t ",f.state.setup_token.as_ref())});
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/setup")
-        .header("origin", "http://127.0.0.1:8080")
-        .header("content-type", "application/json")
-        .body(Body::from(data.to_string()))
-        .unwrap();
-    let response = f.app.clone().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let cookie = response.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .to_string();
-    assert!(cookie.contains("HttpOnly"));
-    assert!(cookie.contains("SameSite=Strict"));
-    let body: Value =
-        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    let session = (
-        cookie.split(';').next().unwrap().into(),
-        body["csrf"].as_str().unwrap().into(),
-        String::new(),
-    );
-    assert!(!f.state.config.data_dir.join("setup-token").exists());
-    let (_, me) = f.call("GET", "/auth/me", Some(&session), Value::Null).await;
-    assert_eq!(me["role"], "administrator");
-    assert!(me.get("password_hash").is_none());
-    assert_eq!(
-        f.call("POST", "/auth/setup", None, data).await.0,
-        StatusCode::CONFLICT
-    );
-    let hash: String = sqlx::query_scalar("SELECT password_hash FROM users")
-        .fetch_one(&f.state.db)
-        .await
-        .unwrap();
-    assert!(hash.starts_with("$argon2id$"));
-    assert_eq!(
-        f.call("POST", "/auth/logout", Some(&session), json!({}))
-            .await
-            .0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        f.call("GET", "/auth/me", Some(&session), Value::Null)
-            .await
-            .0,
-        StatusCode::UNAUTHORIZED
-    );
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err["error"]["code"], "helper_unavailable");
     assert_eq!(
         f.call(
             "POST",
             "/auth/login",
             None,
-            json!({"username":"admin","password":"wrong"})
+            json!({"username":"alice","password":"x","setup_token":"legacy"})
         )
         .await
-        .0,
-        StatusCode::UNAUTHORIZED
+        .1["error"]["code"],
+        "invalid_json"
     );
-    assert_eq!(
-        f.call(
-            "POST",
-            "/auth/login",
-            None,
-            json!({"username":"admin","password":"a-long-password"})
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    // Opening an existing DB reapplies migrations safely without data loss.
+    let signed_in = f.session(Administrative).await;
+    for removed in ["/auth/setup", "/accounts", "/auth/password"] {
+        assert_eq!(
+            f.call("POST", removed, Some(&signed_in), json!({})).await.0,
+            StatusCode::NOT_FOUND,
+            "{removed}"
+        );
+    }
+    // Opening an existing DB reapplies migrations safely; 0.1 tables are gone.
     let reopened = linuxpilot::database::open(&f.state.config.data_dir.join("linuxpilot.db"))
         .await
         .unwrap();
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
-        .fetch_one(&reopened)
+    let legacy: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('users','roles','role_permissions')",
+    )
+    .fetch_one(&reopened)
+    .await
+    .unwrap();
+    assert_eq!(legacy, 0);
+    let audit: Vec<String> = sqlx::query_scalar("SELECT outcome FROM audit")
+        .fetch_all(&reopened)
         .await
         .unwrap();
-    assert_eq!(count, 1);
+    assert!(audit.iter().any(|o| o == "helper_unavailable"));
+    assert!(!audit.iter().any(|o| o.contains("secret-password")));
+}
+#[tokio::test]
+async fn limited_and_administrative_access_follow_the_session() {
+    let f = Fixture::new().await;
+    let limited = f.session(Limited).await;
+    let (_, me) = f.call("GET", "/auth/me", Some(&limited), Value::Null).await;
+    assert_eq!(me["username"], limited.2);
+    assert_eq!(me["administrator"], false);
+    assert_eq!(me["can_administer"], false);
+    let permissions = me["permissions"].to_string();
+    assert!(permissions.contains("system.read") && !permissions.contains("files.read"));
+    for (method, path, body) in [
+        ("GET", "/files", Value::Null),
+        ("GET", "/logs", Value::Null),
+        ("GET", "/audit", Value::Null),
+        ("GET", "/jobs", Value::Null),
+        ("GET", "/users/alice/ssh-keys", Value::Null),
+        (
+            "POST",
+            "/operations",
+            json!({"operation":{"operation":"set_administrator","username":"alice","enabled":true},"confirmed":true}),
+        ),
+    ] {
+        let (code, err) = f.call(method, path, Some(&limited), body).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(
+            err["error"]["code"], "administrative_access_required",
+            "{path}"
+        );
+    }
+    // Turning administrative access on needs the helper (and the password).
+    assert_eq!(
+        f.call(
+            "POST",
+            "/auth/administrative",
+            Some(&limited),
+            json!({"password":"a-password"})
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        f.call(
+            "POST",
+            "/auth/administrative",
+            Some(&limited),
+            json!({"password":""})
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let admin = f.session(Administrative).await;
+    let (_, me) = f.call("GET", "/auth/me", Some(&admin), Value::Null).await;
+    assert_eq!(me["administrator"], true);
+    assert!(
+        me.get("admin_token").is_none(),
+        "tokens never reach the browser"
+    );
+    assert_eq!(
+        f.call("GET", "/files", Some(&admin), Value::Null).await.0,
+        StatusCode::OK
+    );
+    // Back to limited access: the token is forgotten at once.
+    assert_eq!(
+        f.call("DELETE", "/auth/administrative", Some(&admin), Value::Null)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert!(f.state.admin_sessions.lock().unwrap().is_empty());
+    assert_eq!(
+        f.call("GET", "/auth/me", Some(&admin), Value::Null).await.1["administrator"],
+        false
+    );
+    assert_eq!(
+        f.call("GET", "/files", Some(&admin), Value::Null).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (_, audit) = f
+        .call(
+            "GET",
+            "/audit",
+            Some(&f.session(Administrative).await),
+            Value::Null,
+        )
+        .await;
+    assert!(audit.to_string().contains("auth.administrative"));
+}
+#[tokio::test]
+async fn signing_out_everywhere_ends_every_session_and_administrative_access() {
+    let f = Fixture::new().await;
+    let first = f.session_for("alice", Administrative).await;
+    let second = f.session_for("alice", Limited).await;
+    let other = f.session_for("bob", Administrative).await;
+    let (status, sessions) = f.call("GET", "/sessions", Some(&first), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let list = sessions.as_array().unwrap();
+    assert_eq!(list.len(), 2, "only this Linux account's sessions");
+    assert!(
+        list.iter()
+            .any(|s| s["current"] == true && s["administrative"] == true)
+    );
+    assert_eq!(
+        f.call("DELETE", "/sessions", Some(&second), Value::Null)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    for session in [&first, &second] {
+        assert_eq!(
+            f.call("GET", "/auth/me", Some(session), Value::Null)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(f.state.admin_sessions.lock().unwrap().len(), 1);
+    assert_eq!(
+        f.call("GET", "/auth/me", Some(&other), Value::Null).await.1["administrator"],
+        true
+    );
+    assert_eq!(
+        f.call("POST", "/auth/logout", Some(&other), json!({}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert!(f.state.admin_sessions.lock().unwrap().is_empty());
+}
+#[tokio::test]
+async fn sign_in_attempts_share_a_strict_rate_limit() {
+    let f = Fixture::new().await;
+    for _ in 0..8 {
+        assert_eq!(
+            f.call(
+                "POST",
+                "/auth/login",
+                None,
+                json!({"username":"Bad Name","password":"long-password"})
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let (code, body) = f.call("POST", "/auth/login", None, json!({})).await;
+    assert_eq!(code, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"]["code"], "rate_limited");
+    // Re-entering the password for administrative access uses the same budget.
+    let limited = f.session(Limited).await;
+    assert_eq!(
+        f.call(
+            "POST",
+            "/auth/administrative",
+            Some(&limited),
+            json!({"password":"guess"})
+        )
+        .await
+        .0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        f.call("GET", "/unknown", None, Value::Null).await.1["error"]["code"],
+        "not_found"
+    );
 }
 #[tokio::test]
 async fn protects_every_inventory_route() {
@@ -218,11 +385,11 @@ async fn protects_every_inventory_route() {
         "/users/alice/ssh-keys",
         "/settings",
         "/settings/export",
-        "/accounts",
         "/audit",
         "/jobs",
         "/sessions",
         "/capabilities",
+        "/auth/me",
         "/ws/logs",
     ] {
         assert_eq!(
@@ -235,8 +402,8 @@ async fn protects_every_inventory_route() {
 #[tokio::test]
 async fn csrf_origin_rbac_and_expiration() {
     let f = Fixture::new().await;
-    let viewer = f.session("viewer").await;
-    let admin = f.session("administrator").await;
+    let viewer = f.session(Limited).await;
+    let admin = f.session(Administrative).await;
     assert_eq!(
         f.call("GET", "/users", Some(&viewer), Value::Null).await.0,
         StatusCode::OK
@@ -295,7 +462,7 @@ async fn csrf_origin_rbac_and_expiration() {
 #[tokio::test]
 async fn safe_helper_failure_is_audited_without_passwords() {
     let f = Fixture::new().await;
-    let admin = f.session("administrator").await;
+    let admin = f.session(Administrative).await;
     let op = json!({"operation":{"operation":"set_password","username":"testuser","password":"sensitive-passphrase"},"confirmed":false});
     assert_eq!(
         f.call("POST", "/operations", Some(&admin), op.clone())
@@ -307,7 +474,7 @@ async fn safe_helper_failure_is_audited_without_passwords() {
     op["confirmed"] = json!(true);
     assert_eq!(
         f.call("POST", "/operations", Some(&admin), op).await.0,
-        StatusCode::NOT_IMPLEMENTED
+        StatusCode::SERVICE_UNAVAILABLE
     );
     let (_, audit) = f.call("GET", "/audit", Some(&admin), Value::Null).await;
     assert!(audit.to_string().contains("requested"));
@@ -318,7 +485,7 @@ async fn safe_helper_failure_is_audited_without_passwords() {
 async fn file_capabilities_prevent_traversal_symlinks_and_fifo() {
     use std::os::unix::fs::symlink;
     let f = Fixture::new().await;
-    let admin = f.session("administrator").await;
+    let admin = f.session(Administrative).await;
     let outside = f._dir.path().join("secret");
     std::fs::write(&outside, "DO_NOT_EXPOSE").unwrap();
     symlink(&outside, f.state.config.file_root.join("escape")).unwrap();
@@ -389,75 +556,6 @@ async fn file_capabilities_prevent_traversal_symlinks_and_fifo() {
     assert_eq!(r.0, StatusCode::BAD_REQUEST);
 }
 #[tokio::test]
-async fn roles_cannot_self_escalate_or_disable_last_admin() {
-    let f = Fixture::new().await;
-    let admin = f.session("administrator").await;
-    let viewer = f.session("viewer").await;
-    assert_eq!(
-        f.call(
-            "PUT",
-            &format!("/accounts/{}", viewer.2),
-            Some(&viewer),
-            json!({"role":"administrator","disabled":false})
-        )
-        .await
-        .0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        f.call(
-            "PUT",
-            &format!("/accounts/{}", admin.2),
-            Some(&admin),
-            json!({"role":"viewer","disabled":true})
-        )
-        .await
-        .0,
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        f.call(
-            "PUT",
-            &format!("/accounts/{}", viewer.2),
-            Some(&admin),
-            json!({"role":"operator","disabled":false})
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        f.call("GET", "/auth/me", Some(&viewer), Value::Null)
-            .await
-            .0,
-        StatusCode::UNAUTHORIZED
-    );
-}
-#[tokio::test]
-async fn login_rate_is_bounded_and_errors_are_structured() {
-    let f = Fixture::new().await;
-    for _ in 0..8 {
-        assert_eq!(
-            f.call(
-                "POST",
-                "/auth/setup",
-                None,
-                json!({"username":"admin","password":"long-password","setup_token":"bad"})
-            )
-            .await
-            .0,
-            StatusCode::FORBIDDEN
-        );
-    }
-    let (code, body) = f.call("POST", "/auth/setup", None, json!({})).await;
-    assert_eq!(code, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(body["error"]["code"], "rate_limited");
-    assert_eq!(
-        f.call("GET", "/unknown", None, Value::Null).await.1["error"]["code"],
-        "not_found"
-    );
-}
-#[tokio::test]
 async fn real_collector_persists_and_broadcasts() {
     let f = Fixture::new().await;
     f.state
@@ -483,7 +581,7 @@ async fn real_collector_persists_and_broadcasts() {
 #[tokio::test]
 async fn malformed_requests_are_structured_and_helper_does_not_trust_user_socket() {
     let f = Fixture::new().await;
-    let admin = f.session("administrator").await;
+    let admin = f.session(Administrative).await;
     let (status, body) = f
         .call(
             "PUT",
@@ -533,131 +631,31 @@ async fn malformed_requests_are_structured_and_helper_does_not_trust_user_socket
             StatusCode::FORBIDDEN
         );
         assert!(receiver.await.unwrap().is_empty());
+        // The same holds for sign-in: the password is never sent.
+        let listener = tokio::net::UnixListener::bind({
+            let _ = std::fs::remove_file(&f.state.config.helper_socket);
+            &f.state.config.helper_socket
+        })
+        .unwrap();
+        let receiver = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            socket.read_to_end(&mut data).await.unwrap();
+            data
+        });
+        let login = json!({"username":"alice","password":"login-secret-value"});
+        assert_eq!(
+            f.call("POST", "/auth/login", None, login).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert!(receiver.await.unwrap().is_empty());
     }
-}
-#[tokio::test]
-async fn password_change_verifies_current_password_and_rotates_sessions() {
-    let f = Fixture::new().await;
-    let setup_req = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/setup")
-        .header("origin", "http://127.0.0.1:8080")
-        .header("content-type", "application/json")
-        .body(Body::from(
-            json!({
-                "username": "admin",
-                "password": "initial-long-password",
-                "setup_token": f.state.setup_token.as_ref(),
-            })
-            .to_string(),
-        ))
-        .unwrap();
-    let resp = f.app.clone().oneshot(setup_req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let old_cookie = resp.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-    let old_body: Value =
-        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    let old_session = (
-        old_cookie,
-        old_body["csrf"].as_str().unwrap().to_string(),
-        String::new(),
-    );
-    let (status, sessions) = f
-        .call("GET", "/sessions", Some(&old_session), Value::Null)
-        .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(sessions[0]["current"], true);
-
-    let (bad_status, bad_body) = f
-        .call(
-            "PUT",
-            "/auth/password",
-            Some(&old_session),
-            json!({"current_password": "wrong-password", "new_password": "updated-long-password"}),
-        )
-        .await;
-    assert_eq!(bad_status, StatusCode::FORBIDDEN);
-    assert_eq!(bad_body["error"]["code"], "invalid_credentials");
-
-    let pw_req = Request::builder()
-        .method("PUT")
-        .uri("/api/v1/auth/password")
-        .header("origin", "http://127.0.0.1:8080")
-        .header("content-type", "application/json")
-        .header("cookie", &old_session.0)
-        .header("x-csrf-token", &old_session.1)
-        .body(Body::from(
-            json!({"current_password": "initial-long-password", "new_password": "updated-long-password"})
-                .to_string(),
-        ))
-        .unwrap();
-    let pw_resp = f.app.clone().oneshot(pw_req).await.unwrap();
-    assert_eq!(pw_resp.status(), StatusCode::OK);
-    let new_cookie = pw_resp.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-    let new_body: Value =
-        serde_json::from_slice(&pw_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    let new_session = (
-        new_cookie,
-        new_body["csrf"].as_str().unwrap().to_string(),
-        String::new(),
-    );
-
-    assert_eq!(
-        f.call("GET", "/auth/me", Some(&old_session), Value::Null)
-            .await
-            .0,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        f.call("GET", "/auth/me", Some(&new_session), Value::Null)
-            .await
-            .0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        f.call(
-            "POST",
-            "/auth/login",
-            None,
-            json!({"username": "admin", "password": "initial-long-password"})
-        )
-        .await
-        .0,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        f.call(
-            "POST",
-            "/auth/login",
-            None,
-            json!({"username": "admin", "password": "updated-long-password"})
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    let (_, audit) = f
-        .call("GET", "/audit", Some(&new_session), Value::Null)
-        .await;
-    assert!(!audit.to_string().contains("updated-long-password"));
-    assert!(!audit.to_string().contains("initial-long-password"));
 }
 #[tokio::test]
 async fn confined_file_lifecycle_and_conflict_detection() {
     let f = Fixture::new().await;
-    let admin = f.session("administrator").await;
+    let admin = f.session(Administrative).await;
     let upload_req = Request::builder()
         .method("POST")
         .uri("/api/v1/files/upload?path=notes.txt&confirmed=true")
@@ -767,8 +765,8 @@ async fn confined_file_lifecycle_and_conflict_detection() {
 #[tokio::test]
 async fn operation_jobs_track_attempts_without_leaking_secrets() {
     let f = Fixture::new().await;
-    let admin = f.session("administrator").await;
-    let viewer = f.session("viewer").await;
+    let admin = f.session(Administrative).await;
+    let viewer = f.session(Limited).await;
     assert_eq!(
         f.call("GET", "/jobs", Some(&viewer), Value::Null).await.0,
         StatusCode::FORBIDDEN
@@ -779,7 +777,7 @@ async fn operation_jobs_track_attempts_without_leaking_secrets() {
     });
     assert_eq!(
         f.call("POST", "/operations", Some(&admin), op).await.0,
-        StatusCode::NOT_IMPLEMENTED
+        StatusCode::SERVICE_UNAVAILABLE
     );
     let (status, jobs) = f.call("GET", "/jobs", Some(&admin), Value::Null).await;
     assert_eq!(status, StatusCode::OK);
@@ -788,7 +786,8 @@ async fn operation_jobs_track_attempts_without_leaking_secrets() {
     assert_eq!(arr[0]["operation"], "set_password");
     assert_eq!(arr[0]["target"], "alice");
     assert_eq!(arr[0]["status"], "failed");
-    assert_eq!(arr[0]["code"], "unsupported");
+    assert_eq!(arr[0]["code"], "helper_unavailable");
+    assert_eq!(arr[0]["actor"], admin.2);
     assert!(!jobs.to_string().contains("very-secret-job-password"));
 }
 #[tokio::test]
@@ -807,8 +806,8 @@ async fn async_operation_jobs_queue_and_recover_from_restart() {
         state,
         app,
     };
-    let admin = f.session("administrator").await;
-    let viewer = f.session("viewer").await;
+    let admin = f.session(Administrative).await;
+    let viewer = f.session(Limited).await;
 
     let op = json!({
         "operation": {"operation": "set_password", "username": "alice", "password": "async-secret-password"},
@@ -843,7 +842,7 @@ async fn async_operation_jobs_queue_and_recover_from_restart() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     assert_eq!(final_job["status"], "failed");
-    assert_eq!(final_job["code"], "unsupported");
+    assert_eq!(final_job["code"], "helper_unavailable");
     assert!(!final_job.to_string().contains("async-secret-password"));
 
     sqlx::query(
@@ -872,8 +871,8 @@ async fn async_operation_jobs_queue_and_recover_from_restart() {
 #[tokio::test]
 async fn files_acl_inspection_and_sanitized_config_export() {
     let f = Fixture::new().await;
-    let admin = f.session("administrator").await;
-    let viewer = f.session("viewer").await;
+    let admin = f.session(Administrative).await;
+    let viewer = f.session(Limited).await;
 
     assert_eq!(
         f.call(
@@ -943,16 +942,18 @@ async fn files_acl_inspection_and_sanitized_config_export() {
             .to_vec(),
     )
     .unwrap();
-    assert!(!body_text.contains("not-a-password-hash"));
-    assert!(!body_text.contains(f.state.setup_token.as_ref()));
+    assert!(!body_text.contains(&admin.1), "no CSRF or session material");
+    for admin_session in f.state.admin_sessions.lock().unwrap().values() {
+        assert!(!body_text.contains(&admin_session.token));
+    }
     let exported: Value = serde_json::from_str(&body_text).unwrap();
-    assert!(exported["accounts"].is_array());
-    assert!(exported["role_permissions"].is_array());
+    assert_eq!(exported["authentication"], "linux");
+    assert!(exported.get("accounts").is_none());
 }
 #[tokio::test]
 async fn package_detail_and_preview_validation() {
     let f = Fixture::new().await;
-    let admin = f.session("administrator").await;
+    let admin = f.session(Administrative).await;
     assert_eq!(
         f.call("GET", "/packages/-bad", Some(&admin), Value::Null)
             .await
@@ -988,4 +989,27 @@ async fn package_detail_and_preview_validation() {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(pkg["package"], "dpkg");
     }
+}
+#[tokio::test]
+async fn file_listing_reports_metadata_for_the_file_manager() {
+    let f = Fixture::new().await;
+    let admin = f.session(Administrative).await;
+    std::fs::create_dir(f.state.config.file_root.join("docs")).unwrap();
+    std::fs::write(f.state.config.file_root.join("notes.txt"), "hello").unwrap();
+    let (status, body) = f.call("GET", "/files", Some(&admin), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = body["entries"].as_array().unwrap();
+    // Folders first, then files, each with what the views and preview need.
+    assert_eq!(entries[0]["name"], "docs");
+    assert_eq!(entries[0]["directory"], true);
+    let notes = entries.iter().find(|e| e["name"] == "notes.txt").unwrap();
+    assert_eq!(notes["size"], 5);
+    assert_eq!(notes["directory"], false);
+    assert!(notes["mode"].as_str().unwrap().len() == 4);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let modified = notes["modified"].as_i64().unwrap();
+    assert!((now - 60..=now + 60).contains(&modified), "{modified}");
 }

@@ -1,9 +1,17 @@
+/** The signed-in Linux account and its access in this session. */
 export interface Auth {
-  id: string;
   username: string;
-  role: string;
+  uid: number;
+  /** Member of an administrator group (sudo) when it signed in. */
+  can_administer: boolean;
+  /** Administrative access is on for this session. */
+  administrator: boolean;
   permissions: string[];
   csrf: string;
+}
+export interface AuthStatus {
+  authentication: "linux";
+  helper_available: boolean;
 }
 export interface Metrics {
   timestamp: number;
@@ -62,6 +70,8 @@ export interface LinuxUser {
   shell: string;
   system: boolean;
   password_status: string;
+  /** Member of an administrator group (sudo on Debian). */
+  administrator: boolean;
 }
 export interface Group {
   name: string;
@@ -83,6 +93,8 @@ export interface FileEntry {
   mode: string;
   uid: number;
   gid: number;
+  /** Last modification, Unix seconds. */
+  modified?: number;
 }
 export interface FileList {
   path: string;
@@ -98,13 +110,6 @@ export interface Settings {
   public_origin: string;
   file_root: string;
   secure_cookies: boolean;
-}
-export interface Account {
-  id: string;
-  username: string;
-  role: string;
-  disabled: boolean;
-  created_at: number;
 }
 export interface Audit {
   id: number;
@@ -143,7 +148,9 @@ export interface Logs {
 }
 export interface Capabilities {
   permissions: string[];
-  actor_id: string;
+  username: string;
+  administrator: boolean;
+  can_administer: boolean;
   privileged_operations: string;
   disabled: Record<string, string>;
 }
@@ -178,6 +185,7 @@ export type Operation =
   | { operation: "list_ssh_keys"; username: string }
   | { operation: "add_ssh_key"; username: string; public_key: string }
   | { operation: "remove_ssh_key"; username: string; public_key: string }
+  | { operation: "set_administrator"; username: string; enabled: boolean }
   | { operation: "create_group"; name: string }
   | { operation: "rename_group"; name: string; new_name: string }
   | { operation: "delete_group"; name: string }

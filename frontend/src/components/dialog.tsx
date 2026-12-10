@@ -10,7 +10,7 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import { Button } from "./ui/button";
 import { Notice } from "./common";
-import { mutate } from "../services/api";
+import { ApiError, mutate } from "../services/api";
 import { useSession } from "../app/context";
 import type { Operation } from "../types/api";
 export function Modal({
@@ -19,18 +19,21 @@ export function Modal({
   title,
   description,
   children,
+  wide = false,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
   description: string;
   children: ReactNode;
+  /** A larger dialog, for editors. */
+  wide?: boolean;
 }) {
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="modal-overlay" />
-        <Dialog.Content className="modal">
+        <Dialog.Content className={wide ? "modal modal-wide" : "modal"}>
           <Dialog.Title>{title}</Dialog.Title>
           <Dialog.Description>{description}</Dialog.Description>
           <Dialog.Close className="modal-close" aria-label="Close">
@@ -62,7 +65,7 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
     [error, setError] = useState(""),
     [toast, setToast] = useState("");
   const client = useQueryClient(),
-    { auth } = useSession();
+    { auth, refresh } = useSession();
   async function submitMode(asyncMode: boolean) {
     if (!pending || text !== pending.target) return;
     setBusy(true);
@@ -84,6 +87,17 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
       await client.invalidateQueries();
     } catch (e) {
       setError((e as Error).message);
+      // Administrative access ended (expired, revoked or removed from sudo):
+      // show the session as limited again.
+      if (
+        e instanceof ApiError &&
+        ["admin_session_invalid", "administrative_access_required"].includes(
+          e.code,
+        )
+      ) {
+        setPending(null);
+        refresh();
+      }
     } finally {
       setBusy(false);
     }
@@ -134,10 +148,10 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
               <dt>Rollback</dt>
               <dd>No automatic rollback. Review the target carefully.</dd>
               <dt>Authorization</dt>
-              <dd>Application permission + independent OS helper grant</dd>
-              <dt>Application actor</dt>
+              <dd>Administrative access, checked by the privileged helper</dd>
+              <dt>Acting as</dt>
               <dd>
-                <code>{auth.id}</code>
+                <code>{auth.username}</code> (server administrator)
               </dd>
             </dl>
             {error && <Notice kind="error">{error}</Notice>}

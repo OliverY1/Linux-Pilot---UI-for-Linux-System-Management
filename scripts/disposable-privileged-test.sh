@@ -2,12 +2,14 @@
 set -euo pipefail
 
 # Explicit opt-in disposable VM integration harness for LinuxPilot's helper.
+# It signs in through real PAM, then exercises root operations end to end.
 # NEVER run this script against a production or developer workstation host.
 if [[ "${LINUXPILOT_DISPOSABLE_VM_TEST:-}" != "YES_DISPOSABLE" || "${1:-}" != "--confirm-disposable-host" ]]; then
     cat >&2 <<'EOF'
 Refusing to execute privileged OS mutation tests.
-This harness creates/modifies/deletes OS fixture accounts, groups, and processes.
-Run ONLY inside a disposable VM snapshot with:
+This harness creates/modifies/deletes OS fixture accounts, groups, and processes,
+changes membership of the sudo group and may install /etc/pam.d/linuxpilot.
+Run ONLY inside a disposable Debian VM snapshot with:
   sudo LINUXPILOT_DISPOSABLE_VM_TEST=YES_DISPOSABLE scripts/disposable-privileged-test.sh --confirm-disposable-host
 EOF
     exit 2
@@ -24,119 +26,184 @@ if [[ ! -x "$HELPER_BIN" ]]; then
     echo "Build the helper binary first: cargo build -p linuxpilot-helper" >&2
     exit 1
 fi
+getent group sudo >/dev/null || { echo "The sudo group does not exist on this system." >&2; exit 1; }
 
 STAGE=$(mktemp -d /run/linuxpilot-disposable-XXXX)
 chmod 0755 "$STAGE"
 chown root:root "$STAGE"
-mkdir -p "$STAGE/files"
-chmod 0750 "$STAGE/files"
+API_UID=$(id -u nobody)
+API_GID=$(id -g nobody)
+install -d -o "$API_UID" -g "$API_GID" -m 0700 "$STAGE/files"
 
 SUFFIX="$(tr -dc 'a-z0-9' </dev/urandom | head -c 6)"
+FIX_ADMIN="lpadm_${SUFFIX}"
+FIX_PLAIN="lpusr_${SUFFIX}"
 FIX_USER="lpfix_${SUFFIX}"
 FIX_GROUP="lpgrp_${SUFFIX}"
+ADMIN_PASSWORD="$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24)"
+PLAIN_PASSWORD="$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24)"
 POLICY="$STAGE/helper.toml"
+SOCKET="$STAGE/helper.sock"
+PAM_SERVICE=/etc/pam.d/linuxpilot
+INSTALLED_PAM=""
 HELPER_PID=""
 
 cleanup() {
     set +e
     [[ -n "$HELPER_PID" ]] && kill "$HELPER_PID" 2>/dev/null
-    userdel --remove "$FIX_USER" 2>/dev/null || true
-    groupdel "$FIX_GROUP" 2>/dev/null || true
+    for account in "$FIX_USER" "$FIX_PLAIN" "$FIX_ADMIN"; do
+        userdel --remove "$account" 2>/dev/null
+    done
+    groupdel "$FIX_GROUP" 2>/dev/null
+    [[ -n "$INSTALLED_PAM" ]] && rm -f "$PAM_SERVICE"
     rm -rf "$STAGE"
 }
 trap cleanup EXIT
 
-API_UID=$(id -u nobody)
-ACTOR_OK="00000000-0000-4000-8000-000000000001"
-ACTOR_NO="00000000-0000-4000-8000-000000000002"
+if [[ ! -e "$PAM_SERVICE" ]]; then
+    install -m 0644 packaging/pam/linuxpilot "$PAM_SERVICE"
+    INSTALLED_PAM=1
+fi
+
+# Two sign-in fixtures: one server administrator and one regular account.
+useradd --create-home --shell /bin/bash --groups sudo "$FIX_ADMIN"
+useradd --create-home --shell /bin/bash "$FIX_PLAIN"
+printf '%s:%s\n%s:%s\n' "$FIX_ADMIN" "$ADMIN_PASSWORD" "$FIX_PLAIN" "$PLAIN_PASSWORD" | chpasswd
 
 cat >"$POLICY" <<EOF
 api_uid = $API_UID
 file_root = "$STAGE/files"
 services = []
-
-[[grants]]
-actor = "$ACTOR_OK"
-permissions = [
-  "users.create",
-  "users.modify",
-  "users.delete",
-  "groups.manage",
-  "permissions.manage",
-  "processes.manage",
-  "services.manage",
-]
+socket = "$SOCKET"
 EOF
 chmod 0600 "$POLICY"
 chown root:root "$POLICY"
 
-echo "Policy created at $POLICY for fixture user $FIX_USER and group $FIX_GROUP."
-echo "Note: start helper against $POLICY and verify IPC round-trips via API uid $API_UID."
 "$HELPER_BIN" "$POLICY" &
 HELPER_PID=$!
-sleep 0.5
-
-if ! kill -0 "$HELPER_PID" 2>/dev/null; then
-    echo "Helper failed to stay active during disposable integration startup." >&2
+for _ in $(seq 50); do [[ -S "$SOCKET" ]] && break; sleep 0.1; done
+if ! kill -0 "$HELPER_PID" 2>/dev/null || [[ ! -S "$SOCKET" ]]; then
+    echo "Helper failed to start for the disposable integration run." >&2
     exit 1
 fi
 
-python3 - "$ACTOR_OK" "$ACTOR_NO" "$FIX_USER" "$FIX_GROUP" "$STAGE/files" "$API_UID" <<'PY'
-import json, os, pwd, grp, socket, subprocess, sys, time
+# Passwords travel through the environment of this root-only process, never argv.
+FIX_ADMIN_PASSWORD="$ADMIN_PASSWORD" FIX_PLAIN_PASSWORD="$PLAIN_PASSWORD" \
+python3 -I - "$FIX_ADMIN" "$FIX_PLAIN" "$FIX_USER" "$FIX_GROUP" "$STAGE/files" "$API_UID" "$SOCKET" <<'PY'
+import grp, json, os, pwd, subprocess, sys
 
-actor_ok, actor_no, fix_user, fix_group, files_dir, api_uid = sys.argv[1:7]
+admin, plain, fix_user, fix_group, files_dir, api_uid, sock_path = sys.argv[1:8]
 api_uid = int(api_uid)
-sock_path = "/run/linuxpilot/helper.sock"
+api_gid = pwd.getpwuid(api_uid).pw_gid
+admin_password = os.environ.pop("FIX_ADMIN_PASSWORD")
+plain_password = os.environ.pop("FIX_PLAIN_PASSWORD")
+
+CLIENT = (
+    "import os, socket, sys\n"
+    "os.setgroups([]); os.setgid(%d); os.setuid(%d)\n"
+    "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+    "s.connect(%r)\n"
+    "s.sendall(sys.stdin.buffer.read())\n"
+    "data = b''\n"
+    "while not data.endswith(b'\\n'):\n"
+    "    chunk = s.recv(65536)\n"
+    "    if not chunk: break\n"
+    "    data += chunk\n"
+    "print(data.decode().strip())\n"
+) % (api_gid, api_uid, sock_path)
+
+def send(request):
+    """Talk to the helper as the API account would."""
+    payload = json.dumps(request) + "\n"
+    out = subprocess.check_output(["python3", "-I", "-c", CLIENT], input=payload, text=True, timeout=60)
+    return json.loads(out)
+
+def sign_in(username, password, elevate=True):
+    return send({"request": "authenticate", "username": username, "password": password, "elevate": elevate})
+
+def operate(token, operation):
+    return send({"request": "operate", "token": token, "operation": operation})
+
+def members(group):
+    return grp.getgrnam(group).gr_mem
+
+# Sign-in through PAM.
+assert sign_in(admin, "wrong-password")["code"] == "authentication_failed"
+assert sign_in("root", "irrelevant")["code"] == "authentication_failed"
+assert sign_in("nobody", "irrelevant")["code"] == "authentication_failed"
+limited = sign_in(plain, plain_password)
+assert limited["ok"] and limited["data"].get("admin_token") is None, limited
+assert not limited["data"]["identity"]["can_administer"]
+assert send({"request": "elevate", "username": plain, "password": plain_password})["code"] == "not_administrator"
+
+signed_in = sign_in(admin, admin_password)
+assert signed_in["ok"], signed_in
+token = signed_in["data"]["admin_token"]
+assert token and len(token) == 64
+assert send({"request": "validate", "token": token})["ok"]
+
+# Forged tokens never reach an operation.
+forged = operate("0" * 64, {"operation": "create_user", "username": fix_user})
+assert forged["code"] == "admin_session_invalid", forged
+
+# Account, group and file operations with a live administrative session.
+assert operate(token, {"operation": "create_user", "username": fix_user})["ok"]
+assert operate(token, {"operation": "create_group", "name": fix_group})["ok"]
+assert operate(token, {"operation": "group_member", "group": fix_group, "username": fix_user, "add": True})["ok"]
+assert operate(token, {"operation": "modify_user", "username": fix_user, "shell": "/bin/false", "comment": "Disposable fixture"})["ok"]
+assert operate(token, {"operation": "lock_user", "username": fix_user, "locked": True})["ok"]
+assert operate(token, {"operation": "lock_user", "username": fix_user, "locked": False})["ok"]
+assert operate(token, {"operation": "set_password", "username": fix_user, "password": "disposable-fixture-password"})["ok"]
 
 target_file = os.path.join(files_dir, "sample.txt")
 with open(target_file, "w", encoding="utf-8") as fh:
     fh.write("disposable")
-os.chown(target_file, api_uid, pwd.getpwuid(api_uid).pw_gid)
-
-def send(actor, operation):
-    payload = json.dumps({"actor": actor, "operation": operation}) + "\n"
-    cmd = (
-        "import os, socket, sys\n"
-        "os.setgid(%d); os.setuid(%d)\n"
-        "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
-        "s.connect(%r)\n"
-        "s.sendall(sys.stdin.buffer.read())\n"
-        "print(s.recv(65536).decode().strip())\n"
-        % (pwd.getpwuid(api_uid).pw_gid, api_uid, sock_path)
-    )
-    out = subprocess.check_output(["python3", "-c", cmd], input=payload.encode(), text=True)
-    return json.loads(out)
-
-assert send(actor_no, {"operation": "create_user", "username": fix_user})["code"] == "os_grant_required"
-assert send(actor_ok, {"operation": "create_user", "username": fix_user})["ok"]
-assert send(actor_ok, {"operation": "create_group", "name": fix_group})["ok"]
-assert send(actor_ok, {"operation": "group_member", "group": fix_group, "username": fix_user, "add": True})["ok"]
-assert send(actor_ok, {"operation": "modify_user", "username": fix_user, "shell": "/bin/false", "comment": "Disposable fixture"})["ok"]
-assert send(actor_ok, {"operation": "lock_user", "username": fix_user, "locked": True})["ok"]
-assert send(actor_ok, {"operation": "lock_user", "username": fix_user, "locked": False})["ok"]
-assert send(actor_ok, {"operation": "set_password", "username": fix_user, "password": "disposable-fixture-password"})["ok"]
-assert send(actor_ok, {"operation": "chmod", "path": "sample.txt", "mode": 0o640})["ok"]
+os.chown(target_file, api_uid, api_gid)
+assert operate(token, {"operation": "chmod", "path": "sample.txt", "mode": 0o640})["ok"]
 fix_pw = pwd.getpwnam(fix_user)
-assert send(actor_ok, {"operation": "chown", "path": "sample.txt", "uid": fix_pw.pw_uid, "gid": grp.getgrnam(fix_group).gr_gid})["ok"]
+assert operate(token, {"operation": "chown", "path": "sample.txt", "uid": fix_pw.pw_uid, "gid": grp.getgrnam(fix_group).gr_gid})["ok"]
 
-assert not send(actor_ok, {"operation": "service", "name": "ssh.service", "action": "restart"})["ok"]
-assert not send(actor_ok, {"operation": "lock_user", "username": "root", "locked": True})["ok"]
+# Boundaries that hold even for administrators.
+assert not operate(token, {"operation": "service", "name": "ssh.service", "action": "restart"})["ok"]
+assert not operate(token, {"operation": "lock_user", "username": "root", "locked": True})["ok"]
+assert not operate(token, {"operation": "group_member", "group": "sudo", "username": fix_user, "add": True})["ok"]
+assert fix_user not in members("sudo")
 
+# The server administrator switch, and no self-removal.
+assert operate(token, {"operation": "set_administrator", "username": plain, "enabled": True})["ok"]
+assert plain in members("sudo")
+assert sign_in(plain, plain_password)["data"]["admin_token"]
+assert operate(token, {"operation": "set_administrator", "username": plain, "enabled": False})["ok"]
+assert plain not in members("sudo")
+assert not operate(token, {"operation": "set_administrator", "username": admin, "enabled": False})["ok"]
+assert admin in members("sudo")
+
+# Signals reach only the fixture's own processes.
 proc = subprocess.Popen(["/bin/sleep", "30"], user=fix_pw.pw_uid, group=fix_pw.pw_gid)
 try:
     stat_txt = open(f"/proc/{proc.pid}/stat", encoding="utf-8").read().rsplit(")", 1)[1].split()
     ticks = int(stat_txt[19])
     btime = int([l.split()[1] for l in open("/proc/stat") if l.startswith("btime ")][0])
     start_time = btime + ticks // os.sysconf("SC_CLK_TCK")
-    assert send(actor_ok, {"operation": "signal", "pid": proc.pid, "start_time": start_time, "signal": "terminate"})["ok"]
+    assert operate(token, {"operation": "signal", "pid": proc.pid, "start_time": start_time, "signal": "terminate"})["ok"]
     proc.wait(timeout=5)
 finally:
     if proc.poll() is None:
         proc.kill()
 
-assert send(actor_ok, {"operation": "group_member", "group": fix_group, "username": fix_user, "add": False})["ok"]
-assert send(actor_ok, {"operation": "delete_user", "username": fix_user, "remove_home": True})["ok"]
-assert send(actor_ok, {"operation": "delete_group", "name": fix_group})["ok"]
+assert operate(token, {"operation": "group_member", "group": fix_group, "username": fix_user, "add": False})["ok"]
+assert operate(token, {"operation": "delete_user", "username": fix_user, "remove_home": True})["ok"]
+assert operate(token, {"operation": "delete_group", "name": fix_group})["ok"]
+
+# Leaving sudo ends administrative access at once, without a new sign-in.
+subprocess.run(["/usr/bin/gpasswd", "--delete", admin, "sudo"], check=True, capture_output=True)
+assert send({"request": "validate", "token": token})["code"] == "admin_session_invalid"
+assert operate(token, {"operation": "create_group", "name": fix_group})["code"] == "admin_session_invalid"
+subprocess.run(["/usr/bin/gpasswd", "--add", admin, "sudo"], check=True, capture_output=True)
+
+# Revoked tokens stay revoked.
+again = sign_in(admin, admin_password)["data"]["admin_token"]
+assert send({"request": "revoke", "token": again})["ok"]
+assert send({"request": "validate", "token": again})["code"] == "admin_session_invalid"
 print("Disposable privileged integration suite PASSED.")
 PY
-

@@ -1,4 +1,4 @@
-"""Contract parity checks between Rust backend/shared, TypeScript types, helper CLI, and docs."""
+"""Contract parity checks between the Rust backend, helper protocol, TypeScript types and docs."""
 from pathlib import Path
 import re
 import unittest
@@ -27,22 +27,37 @@ class ContractParityTests(unittest.TestCase):
 
         self.assertEqual(rust_ops, ts_ops)
 
-    def test_helper_permissions_match_authorize_cli(self):
+    @staticmethod
+    def _permission_list(source: str, name: str) -> set:
+        block = re.search(name + r': &\[&str\] = &\[(.*?)\];', source, re.DOTALL)
+        assert block, name
+        return set(re.findall(r'"([a-z_]+\.[a-z_]+)"', block.group(1)))
+
+    def test_permissions_split_cleanly_between_limited_and_administrative_access(self):
+        auth_rs = (ROOT / 'backend/src/auth/mod.rs').read_text(encoding='utf-8')
+        limited = self._permission_list(auth_rs, 'LIMITED_PERMISSIONS')
+        administrative = self._permission_list(auth_rs, 'ADMINISTRATIVE_PERMISSIONS')
+        self.assertEqual(limited & administrative, set())
+        self.assertTrue(all(p.endswith('.read') for p in limited))
+
+        # Every root operation needs administrative access, never limited access.
         shared_rs = (ROOT / 'shared/src/lib.rs').read_text(encoding='utf-8')
         perm_fn = re.search(r'pub fn permission\(&self\).*?\{(.*?)\n    \}', shared_rs, re.DOTALL)
         self.assertIsNotNone(perm_fn)
-        rust_perms = set(re.findall(r'"([a-z_]+\.[a-z_]+)"', perm_fn.group(1)))
+        helper_perms = set(re.findall(r'"([a-z_]+\.[a-z_]+)"', perm_fn.group(1)))
+        self.assertTrue(helper_perms)
+        self.assertEqual(helper_perms - administrative, set())
 
-        auth_py = (ROOT / 'scripts/authorize-admin.py').read_text(encoding='utf-8')
-        py_block = re.search(r'PERMISSIONS\s*=\s*\((.*?)\)', auth_py, re.DOTALL)
-        self.assertIsNotNone(py_block)
-        py_perms = set(re.findall(r"'([a-z_]+\.[a-z_]+)'", py_block.group(1)))
-
-        self.assertEqual(rust_perms, py_perms)
+        # Every permission a handler checks belongs to one of the two levels.
+        required = set()
+        for path in (ROOT / 'backend/src').rglob('*.rs'):
+            required |= set(re.findall(r'require\("([a-z_]+\.[a-z_]+)"\)', path.read_text(encoding='utf-8')))
+        self.assertTrue(required)
+        self.assertEqual(required - limited - administrative, set())
 
     def test_every_api_route_is_documented(self):
         app_rs = (ROOT / 'backend/src/app.rs').read_text(encoding='utf-8')
-        routes = set(re.findall(r'\.route\("(/[^"]+)"', app_rs))
+        routes = set(re.findall(r'\.route\(\s*"(/[^"]+)"', app_rs))
         docs_api = (ROOT / 'docs/api.md').read_text(encoding='utf-8')
         missing = [r for r in sorted(routes) if r not in docs_api]
         self.assertEqual(missing, [], f'Undocumented routes in docs/api.md: {missing}')

@@ -1,0 +1,101 @@
+# File manager
+
+The **File Manager** page browses and edits the managed file area
+(`file_root`, `/srv/linuxpilot/files` in the package). Every path is relative to
+that directory and is confined by the server; nothing outside it can be reached,
+and symbolic links are shown but never followed. The page needs administrative
+access, because the files belong to the server rather than to one person.
+
+Its interaction design follows [Strata](https://github.com/lgse/strata), the
+keyboard-first Linux desktop file manager (MIT licence): Columns, Icons and List
+views, keyboard movement, fuzzy filtering and a preview pane. LinuxPilot's
+implementation is its own, written for the browser and for LinuxPilot's confined
+file API. No Strata code or libraries are included.
+
+## Layout
+
+- **Toolbar:** back, forward and parent folder; the location bar (click a part to
+  go there, click the empty space or press Ctrl+L to type a path); the filter;
+  the view switch; hidden files, preview pane, refresh and the keyboard reference;
+  Upload, New folder and New file.
+- **Places:** the file root and the folders you pinned. Pins are kept in this
+  browser.
+- **Views:**
+  - **Columns** shows one column per folder from the root down, plus the contents
+    of the folder under the cursor, as in Strata and macOS Finder. ← and → move
+    between folders.
+  - **Icons** is a grid of large icons.
+  - **List** is a table with size, kind, modification time, permissions and owner.
+    Click a column heading to sort; folders always come first.
+- **Preview pane:** details of the selected item (size, modification time, mode,
+  owner and group by name, location), the first 400 lines of a text file up to
+  1 MiB, images up to 4 MiB, and how many items a folder holds.
+- **Status bar:** folder and file counts, the selection and its size, and the
+  absolute path of the file root.
+
+View, sort order, hidden files, the preview pane and pins are remembered in this
+browser.
+
+## Working with files
+
+| Action | How |
+| --- | --- |
+| Select | Click; Ctrl+click adds or removes; Shift+click selects a range |
+| Open | Double-click or Enter. Folders open; text up to 1 MiB opens in the editor; images show in the preview; other files up to 4 MiB download |
+| Context menu | Right-click, Shift+F10 or the Menu key |
+| Copy, cut, paste | Ctrl+C, Ctrl+X, Ctrl+V, or the context menu. Pasting a copy next to its original names it “name (copy).ext”; nothing is ever replaced |
+| Move | Drag items onto a folder, a part of the location bar or a pinned place. Hold Ctrl or Alt to copy instead |
+| Upload | Drop files from your computer onto the view or onto a folder, or use Upload. Each file can be up to 1 MiB; you are asked before an existing file is replaced |
+| Rename | F2 or the context menu |
+| Delete | Delete or the context menu, after a confirmation. There is no trash. Folders must be empty |
+| New folder / file | F7 / Shift+F4, the toolbar or the background context menu |
+| Edit | The editor saves with Ctrl+S. If the file changed on disk after you opened it, nothing is overwritten and you can reload |
+| Permissions, owner, ACL | Context menu of a regular file. These go through the privileged helper and are shown for review before they run |
+
+## Keyboard
+
+The file list must have focus. On macOS, Cmd works wherever Ctrl is listed.
+
+| Keys | Action |
+| --- | --- |
+| ↑ ↓ ← → | Move the cursor; in Columns, ← and → leave and enter folders |
+| Shift + arrows, Home, End, Page Up/Down | Extend the selection |
+| Enter | Open |
+| Backspace, Alt+↑ | Parent folder |
+| Alt+← / Alt+→ | Back / forward |
+| Letters | Jump to the first name that starts with what you type |
+| Ctrl+A | Select all |
+| Escape | Clear the filter, then the selection |
+| Ctrl+F, / | Filter this folder |
+| Ctrl+L | Type a location |
+| Ctrl+C / Ctrl+X / Ctrl+V | Copy, cut, paste |
+| F2 | Rename |
+| Delete | Delete |
+| F7 / Shift+F4 | New folder / new text file |
+| F5 | Refresh |
+| Space | Show or hide the preview pane |
+| Ctrl+H | Show or hide hidden files |
+| Alt+1 / Alt+2 / Alt+3 | Columns / Icons / List |
+| ?, F1 | Keyboard reference |
+
+## Fuzzy filter
+
+The filter keeps the items whose names contain the typed characters in order,
+ignoring case, and ranks them: the text at the start of a word part first
+(“readme” finds `README.md` and `notes-readme.txt`), then initials and runs
+(“lp” ranks `linux-pilot.conf` above `helpers.conf`). Matched characters are
+highlighted.
+
+## Limits
+
+These come from the server's file API and its security model:
+
+- Folders hold at most 2,000 listed entries; a notice says when there are more.
+- Text editing and uploads are limited to 1 MiB, downloads and copies to 4 MiB.
+- Only files can be copied; folders can be moved and renamed, but not copied.
+- Saving or uploading replaces the file with a new one owned by the LinuxPilot
+  service with mode 0600. Permissions, owner and ACL entries set earlier on that
+  file are not kept.
+- Mode, owner and ACL changes apply to regular single-link files only, never
+  recursively.
+- There is no trash, undo or file history.

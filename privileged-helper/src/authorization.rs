@@ -1,24 +1,60 @@
+use linuxpilot_shared::{valid_name, valid_service};
 use serde::Deserialize;
 use std::{
     io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
+pub const DEFAULT_SOCKET: &str = "/run/linuxpilot/helper.sock";
+fn default_admin_groups() -> Vec<String> {
+    vec!["sudo".into()]
+}
+fn default_disallowed_users() -> Vec<String> {
+    vec!["root".into()]
+}
+fn default_socket() -> PathBuf {
+    DEFAULT_SOCKET.into()
+}
+/// Root-owned helper configuration, reloaded for every connection so that
+/// changes (for example a new service allowlist) apply without a restart.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
+    /// The only uid that may connect (the API service account).
     pub api_uid: u32,
-    pub file_root: std::path::PathBuf,
-    #[serde(default)]
-    pub grants: Vec<Grant>,
+    /// Capability root for privileged chmod/chown/ACL operations.
+    pub file_root: PathBuf,
+    /// Units that administrators may start, stop, restart, reload, enable or disable.
     #[serde(default)]
     pub services: Vec<String>,
+    /// Members of these groups may turn on administrative access.
+    /// The first group is the one the "server administrator" switch manages.
+    #[serde(default = "default_admin_groups")]
+    pub admin_groups: Vec<String>,
+    /// Accounts that may never sign in, in addition to root and system accounts.
+    #[serde(default = "default_disallowed_users")]
+    pub disallowed_users: Vec<String>,
+    #[serde(default = "default_socket")]
+    pub socket: PathBuf,
+    /// Per-actor grants from LinuxPilot 0.1. Administrative access now follows
+    /// administrator group membership; the entries are accepted and ignored so
+    /// an upgraded host keeps a working helper. `linuxpilot-helper` logs a warning.
+    #[serde(default, rename = "grants")]
+    pub legacy_grants: Option<toml::Value>,
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Grant {
-    pub actor: String,
-    pub permissions: Vec<String>,
+fn ensure_root_owned_ancestors(path: &Path, what: &str) -> anyhow::Result<()> {
+    for p in path.ancestors().skip(1) {
+        if p.as_os_str().is_empty() {
+            continue;
+        }
+        let m = std::fs::symlink_metadata(p)?;
+        anyhow::ensure!(
+            m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0,
+            "{what} has an unsafe parent directory: {}",
+            p.display()
+        );
+    }
+    Ok(())
 }
 impl Policy {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
@@ -31,21 +67,12 @@ impl Policy {
             m.is_file() && m.uid() == 0 && m.mode() & 0o077 == 0,
             "helper policy must be root-owned, mode 0600"
         );
-        // Every parent must be root-owned and not group/world writable.
-        for p in path.ancestors().skip(1) {
-            if p.as_os_str().is_empty() {
-                continue;
-            }
-            let m = std::fs::symlink_metadata(p)?;
-            anyhow::ensure!(
-                m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0,
-                "unsafe helper policy parent"
-            );
-        }
+        ensure_root_owned_ancestors(path, "Helper policy")?;
         let mut text = String::new();
         f.by_ref().take(65537).read_to_string(&mut text)?;
         anyhow::ensure!(text.len() <= 65536, "policy too large");
         let p: Self = toml::from_str(&text)?;
+        p.validate()?;
         anyhow::ensure!(
             p.file_root.is_absolute(),
             "Managed helper root must be absolute"
@@ -57,42 +84,84 @@ impl Policy {
         );
         // The API may own the leaf directory, never its parents. Otherwise it
         // could rename that directory and substitute an ambient symlink.
-        for parent in p.file_root.ancestors().skip(1) {
-            let m = std::fs::symlink_metadata(parent)?;
-            anyhow::ensure!(
-                m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0,
-                "Managed helper root has an unsafe parent"
-            );
-        }
-        anyhow::ensure!(p.api_uid != 0, "API uid must not be root");
+        ensure_root_owned_ancestors(&p.file_root, "Managed helper root")?;
         Ok(p)
     }
-    pub fn authorize(&self, peer_uid: u32, actor: &str, permission: &str) -> bool {
-        peer_uid == self.api_uid
-            && self
-                .grants
-                .iter()
-                .any(|g| g.actor == actor && g.permissions.iter().any(|p| p == permission))
+    /// Checks that do not touch the filesystem.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.api_uid != 0, "API uid must not be root");
+        anyhow::ensure!(
+            self.admin_groups.len() <= 8 && self.admin_groups.iter().all(|g| valid_name(g)),
+            "admin_groups must hold at most 8 valid group names"
+        );
+        anyhow::ensure!(
+            self.disallowed_users.len() <= 256
+                && self.disallowed_users.iter().all(|u| valid_name(u)),
+            "disallowed_users must hold valid account names"
+        );
+        anyhow::ensure!(
+            self.services.len() <= 256 && self.services.iter().all(|s| valid_service(s)),
+            "services must hold valid .service unit names"
+        );
+        anyhow::ensure!(
+            self.socket.is_absolute()
+                && self.socket.file_name().is_some()
+                && self.socket.as_os_str().len() < 100,
+            "socket must be an absolute path shorter than 100 bytes"
+        );
+        Ok(())
+    }
+    /// Root and the configured accounts can never sign in, whatever PAM says.
+    pub fn login_disallowed(&self, username: &str) -> bool {
+        username == "root" || self.disallowed_users.iter().any(|u| u == username)
+    }
+    pub fn is_admin_group(&self, group: &str) -> bool {
+        self.admin_groups.iter().any(|g| g == group)
+    }
+}
+#[cfg(test)]
+pub fn test_policy(api_uid: u32, file_root: PathBuf) -> Policy {
+    Policy {
+        api_uid,
+        file_root,
+        services: vec!["nginx.service".into()],
+        admin_groups: default_admin_groups(),
+        disallowed_users: default_disallowed_users(),
+        socket: default_socket(),
+        legacy_grants: None,
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn requires_peer_and_independent_actor_grant() {
-        let p = Policy {
-            api_uid: 991,
-            file_root: "/tmp".into(),
-            services: vec![],
-            grants: vec![Grant {
-                actor: "alice".into(),
-                permissions: vec!["users.create".into()],
-            }],
-        };
-        assert!(p.authorize(991, "alice", "users.create"));
-        assert!(!p.authorize(0, "alice", "users.create"));
-        assert!(!p.authorize(991, "bob", "users.create"));
-        assert!(!p.authorize(991, "alice", "services.manage"));
+    fn defaults_follow_debian_and_validate_strictly() {
+        let p: Policy = toml::from_str("api_uid = 991\nfile_root = '/srv/files'\n").unwrap();
+        assert_eq!(p.admin_groups, ["sudo"]);
+        assert!(p.login_disallowed("root"));
+        assert!(!p.login_disallowed("alice"));
+        assert!(p.is_admin_group("sudo") && !p.is_admin_group("adm"));
+        assert_eq!(p.socket, Path::new(DEFAULT_SOCKET));
+        p.validate().unwrap();
+
+        let legacy: Policy = toml::from_str(
+            "api_uid = 991\nfile_root = '/srv/files'\ngrants = [{ actor = 'x', permissions = ['users.create'] }]\n",
+        )
+        .unwrap();
+        assert!(legacy.legacy_grants.is_some());
+
+        for bad in [
+            "api_uid = 0\nfile_root = '/srv'\n",
+            "api_uid = 991\nfile_root = '/srv'\nadmin_groups = ['Sudo;id']\n",
+            "api_uid = 991\nfile_root = '/srv'\nservices = ['../ssh.service']\n",
+            "api_uid = 991\nfile_root = '/srv'\nsocket = 'relative.sock'\n",
+        ] {
+            let p: Policy = toml::from_str(bad).unwrap();
+            assert!(p.validate().is_err(), "{bad}");
+        }
+        assert!(
+            toml::from_str::<Policy>("api_uid = 991\nfile_root = '/srv'\nunknown = 1\n").is_err()
+        );
     }
     #[test]
     fn rejects_user_owned_policy() {

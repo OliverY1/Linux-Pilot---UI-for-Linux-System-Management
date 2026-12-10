@@ -1,12 +1,16 @@
+//! Sign-in with Linux accounts and per-session administrative access, as in Cockpit.
+//!
+//! The privileged helper authenticates through PAM. Every signed-in account has
+//! limited, read-only access. A member of an administrator group (`sudo` on
+//! Debian) can turn on administrative access by entering the password again;
+//! the helper then issues an administrator token that this process keeps in
+//! memory only. Root operations need that token, and the helper checks it.
 use crate::error::ApiJson;
 use crate::{
     app::AppState,
     database::{audit, now},
     error::{ApiError, ApiResult},
-};
-use argon2::{
-    Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
-    password_hash::{SaltString, rand_core::OsRng},
+    helper,
 };
 use axum::{
     Json,
@@ -14,12 +18,58 @@ use axum::{
     http::{HeaderMap, StatusCode, request::Parts},
     response::{IntoResponse, Response},
 };
+use linuxpilot_shared::{
+    AuthenticationResult, HelperRequest, HelperResponse, valid_login_password, valid_name,
+};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
+
+pub const SESSION_SECONDS: i64 = 12 * 60 * 60;
+/// How long the API trusts an administrator token before asking the helper again.
+const ADMIN_REVALIDATION: Duration = Duration::from_secs(30);
+/// Available to every signed-in Linux account: information that a local
+/// account can read anyway.
+pub const LIMITED_PERMISSIONS: &[&str] = &[
+    "system.read",
+    "processes.read",
+    "users.read",
+    "groups.read",
+    "services.read",
+    "network.read",
+    "storage.read",
+    "packages.read",
+    "ssh.read",
+    "scheduler.read",
+    "security.read",
+];
+/// Added while administrative access is on.
+pub const ADMINISTRATIVE_PERMISSIONS: &[&str] = &[
+    "logs.read",
+    "files.read",
+    "files.write",
+    "permissions.read",
+    "permissions.manage",
+    "docker.read",
+    "audit.read",
+    "settings.manage",
+    "processes.manage",
+    "services.manage",
+    "users.create",
+    "users.modify",
+    "users.delete",
+    "groups.manage",
+];
+
+/// Administrative state of one browser session, kept in memory only.
+pub struct AdminSession {
+    pub token: String,
+    pub validated: Instant,
+}
 
 pub fn random_token() -> String {
     let mut b = [0u8; 32];
@@ -32,54 +82,105 @@ pub fn digest(token: &str) -> String {
 pub fn constant_eq(a: &str, b: &str) -> bool {
     a.as_bytes().ct_eq(b.as_bytes()).into()
 }
-pub fn password_valid(p: &str) -> bool {
-    p.len() >= 12 && p.len() <= 256 && !p.contains('\0')
-}
-fn session_cookie(token: &str, max_age: u64, secure: bool) -> String {
+fn session_cookie(token: &str, max_age: i64, secure: bool) -> String {
     format!(
         "linuxpilot_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{}",
         if secure { "; Secure" } else { "" }
     )
 }
-async fn verify_password(hash: String, password: String) -> bool {
-    tokio::task::spawn_blocking(move || {
-        PasswordHash::new(&hash)
-            .map(|h| {
-                Argon2::default()
-                    .verify_password(password.as_bytes(), &h)
-                    .is_ok()
-            })
-            .unwrap_or(false)
-    })
-    .await
-    .unwrap_or(false)
+fn authentication_failed() -> ApiError {
+    ApiError(
+        StatusCode::UNAUTHORIZED,
+        "authentication_failed",
+        "Wrong user name or password".into(),
+    )
 }
-pub async fn hash_password(password: String) -> ApiResult<String> {
-    tokio::task::spawn_blocking(move || {
-        Argon2::default()
-            .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
-            .map(|h| h.to_string())
-    })
-    .await
-    .map_err(|_| ApiError::bad("Password hashing failed"))?
-    .map_err(|_| ApiError::bad("Password hashing failed"))
+pub fn administrative_access_required() -> ApiError {
+    ApiError(
+        StatusCode::FORBIDDEN,
+        "administrative_access_required",
+        "Turn on administrative access to do this".into(),
+    )
 }
+
 #[derive(Clone, Serialize)]
 pub struct Auth {
-    pub id: String,
+    /// The Linux account name.
     pub username: String,
-    pub role: String,
+    pub uid: u32,
+    /// Member of an administrator group when it signed in.
+    pub can_administer: bool,
+    /// Administrative access is on for this session.
+    pub administrator: bool,
     pub permissions: Vec<String>,
     pub csrf: String,
     #[serde(skip)]
     pub session_hash: String,
+    #[serde(skip)]
+    admin_token: Option<String>,
 }
 impl Auth {
     pub fn require(&self, p: &str) -> ApiResult<()> {
         if self.permissions.iter().any(|v| v == p) {
             Ok(())
+        } else if ADMINISTRATIVE_PERMISSIONS.contains(&p) {
+            Err(administrative_access_required())
         } else {
             Err(ApiError::forbidden())
+        }
+    }
+    /// The helper-issued token for root operations.
+    pub fn admin_token(&self) -> ApiResult<String> {
+        self.admin_token
+            .clone()
+            .ok_or_else(administrative_access_required)
+    }
+}
+/// End this process's record of a session's administrative access.
+pub fn forget_admin(s: &AppState, session_hash: &str) -> Option<String> {
+    s.admin_sessions
+        .lock()
+        .unwrap()
+        .remove(session_hash)
+        .map(|a| a.token)
+}
+/// Forget and revoke administrative access; the helper call is best effort.
+pub async fn revoke_admin(s: &AppState, session_hash: &str) {
+    if let Some(token) = forget_admin(s, session_hash) {
+        let _ = helper::call(s, HelperRequest::Revoke { token }).await;
+    }
+}
+/// The session's administrator token, revalidated with the helper at most
+/// every 30 seconds so that removal from `sudo` ends access promptly.
+async fn live_admin_token(s: &AppState, session_hash: &str) -> Option<String> {
+    let (token, fresh) = {
+        let sessions = s.admin_sessions.lock().unwrap();
+        let admin = sessions.get(session_hash)?;
+        (
+            admin.token.clone(),
+            admin.validated.elapsed() < ADMIN_REVALIDATION,
+        )
+    };
+    if fresh {
+        return Some(token);
+    }
+    match helper::call(
+        s,
+        HelperRequest::Validate {
+            token: token.clone(),
+        },
+    )
+    .await
+    {
+        Ok(_) => {
+            if let Some(admin) = s.admin_sessions.lock().unwrap().get_mut(session_hash) {
+                admin.validated = Instant::now();
+            }
+            Some(token)
+        }
+        Err(_) => {
+            forget_admin(s, session_hash);
+            None
         }
     }
 }
@@ -99,19 +200,28 @@ pub async fn from_headers(s: &AppState, headers: &HeaderMap) -> ApiResult<Auth> 
     from_hash(s, &digest(token)).await
 }
 pub async fn from_hash(s: &AppState, hash: &str) -> ApiResult<Auth> {
-    let row=sqlx::query("SELECT u.id,u.username,u.role_id,s.csrf FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>? AND u.disabled=0").bind(hash).bind(now()).fetch_optional(&s.db).await?.ok_or_else(ApiError::unauthenticated)?;
-    let role: String = row.get("role_id");
-    let permissions = sqlx::query_scalar("SELECT permission FROM role_permissions WHERE role_id=?")
-        .bind(&role)
-        .fetch_all(&s.db)
-        .await?;
+    let row = sqlx::query(
+        "SELECT username,uid,can_administer,csrf FROM sessions WHERE token_hash=? AND expires_at>?",
+    )
+    .bind(hash)
+    .bind(now())
+    .fetch_optional(&s.db)
+    .await?
+    .ok_or_else(ApiError::unauthenticated)?;
+    let admin_token = live_admin_token(s, hash).await;
+    let mut permissions: Vec<String> = LIMITED_PERMISSIONS.iter().map(|p| p.to_string()).collect();
+    if admin_token.is_some() {
+        permissions.extend(ADMINISTRATIVE_PERMISSIONS.iter().map(|p| p.to_string()));
+    }
     Ok(Auth {
-        id: row.get("id"),
         username: row.get("username"),
-        role,
-        csrf: row.get("csrf"),
+        uid: row.get::<i64, _>("uid") as u32,
+        can_administer: row.get::<i64, _>("can_administer") != 0,
+        administrator: admin_token.is_some(),
         permissions,
+        csrf: row.get("csrf"),
         session_hash: hash.into(),
+        admin_token,
     })
 }
 impl FromRequestParts<AppState> for Auth {
@@ -120,159 +230,204 @@ impl FromRequestParts<AppState> for Auth {
         from_headers(state, &parts.headers).await
     }
 }
+fn authentication_result(response: HelperResponse) -> ApiResult<AuthenticationResult> {
+    response
+        .data
+        .and_then(|d| serde_json::from_value(d).ok())
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::BAD_GATEWAY,
+                "helper_protocol",
+                "Invalid helper response".into(),
+            )
+        })
+}
+pub async fn status(State(s): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+    Ok(Json(
+        json!({"authentication":"linux","helper_available":helper::available(&s).await}),
+    ))
+}
+pub async fn me(auth: Auth) -> Json<Auth> {
+    Json(auth)
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Credentials {
     pub username: String,
     pub password: String,
-    pub setup_token: Option<String>,
-}
-pub async fn status(State(s): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
-        .fetch_one(&s.db)
-        .await?;
-    Ok(Json(json!({"setup_required":count==0})))
-}
-pub async fn me(auth: Auth) -> Json<Auth> {
-    Json(auth)
-}
-pub async fn setup(
-    State(s): State<AppState>,
-    ApiJson(c): ApiJson<Credentials>,
-) -> ApiResult<Response> {
-    if !constant_eq(
-        c.setup_token.as_deref().unwrap_or("").trim(),
-        &s.setup_token,
-    ) {
-        audit(&s.db, None, "auth.setup", "", "invalid_token").await?;
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "invalid_setup_token",
-            "Invalid setup token. Use the token from this server's active installation, not a development/test token or your Linux password.".into(),
-        ));
-    }
-    if !linuxpilot_shared::valid_name(&c.username) || !password_valid(&c.password) {
-        return Err(ApiError::bad(
-            "Use a lowercase username and a password of 12–256 bytes",
-        ));
-    }
-    let hash = hash_password(c.password).await?;
-    let mut tx = s.db.begin().await?;
-    let id = uuid::Uuid::new_v4().to_string();
-    let result=sqlx::query("INSERT INTO users(id,username,password_hash,role_id,created_at) SELECT ?,?,?,'administrator',? WHERE NOT EXISTS(SELECT 1 FROM users)").bind(&id).bind(&c.username).bind(hash).bind(now()).execute(&mut *tx).await?;
-    if result.rows_affected() != 1 {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "setup_complete",
-            "Initial setup has already been completed".into(),
-        ));
-    }
-    tx.commit().await?;
-    audit(&s.db, Some(&id), "auth.setup", &c.username, "success").await?;
-    let response = create_session(&s, &id).await?;
-    let _ = tokio::fs::remove_file(s.config.data_dir.join("setup-token")).await;
-    Ok(response)
+    /// Turn on administrative access immediately (Cockpit remembers this choice).
+    #[serde(default)]
+    pub administrative: bool,
 }
 pub async fn login(
     State(s): State<AppState>,
     ApiJson(c): ApiJson<Credentials>,
 ) -> ApiResult<Response> {
-    if c.username.len() > 32 || c.password.len() > 256 {
-        return Err(ApiError::unauthenticated());
-    }
-    let row = sqlx::query("SELECT id,password_hash FROM users WHERE username=? AND disabled=0")
-        .bind(&c.username)
-        .fetch_optional(&s.db)
-        .await?;
-    // Always perform Argon2, including unknown users, to reduce username timing disclosure.
-    let hash = row
-        .as_ref()
-        .map(|r| r.get::<String, _>("password_hash"))
-        .unwrap_or_else(|| s.dummy_hash.to_string());
-    let valid = verify_password(hash, c.password).await;
-    if !valid || row.is_none() {
+    if !valid_name(&c.username) || !valid_login_password(&c.password) {
         audit(&s.db, None, "auth.login", "", "denied").await?;
-        return Err(ApiError::unauthenticated());
+        return Err(authentication_failed());
     }
-    let id: String = row.unwrap().get("id");
-    audit(&s.db, Some(&id), "auth.login", "", "success").await?;
-    create_session(&s, &id).await
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ChangePassword {
-    pub current_password: String,
-    pub new_password: String,
-}
-pub async fn change_password(
-    State(s): State<AppState>,
-    auth: Auth,
-    ApiJson(body): ApiJson<ChangePassword>,
-) -> ApiResult<Response> {
-    if body.current_password.is_empty() || body.current_password.len() > 256 {
-        return Err(ApiError::bad("Current password is required"));
+    let username = c.username;
+    let response = helper::call(
+        &s,
+        HelperRequest::Authenticate {
+            username: username.clone(),
+            password: c.password,
+            elevate: c.administrative,
+        },
+    )
+    .await;
+    let response = match response {
+        Ok(r) => r,
+        Err(e) => {
+            audit(&s.db, None, "auth.login", &username, e.1).await?;
+            return Err(e);
+        }
+    };
+    let result = authentication_result(response)?;
+    if result.identity.username != username {
+        return Err(authentication_failed());
     }
-    if !password_valid(&body.new_password) {
-        return Err(ApiError::bad("Use a new password of 12–256 bytes"));
-    }
-    let hash: String =
-        sqlx::query_scalar("SELECT password_hash FROM users WHERE id=? AND disabled=0")
-            .bind(&auth.id)
-            .fetch_optional(&s.db)
-            .await?
-            .ok_or_else(ApiError::unauthenticated)?;
-    if !verify_password(hash, body.current_password).await {
-        audit(&s.db, Some(&auth.id), "auth.password", "", "denied").await?;
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "invalid_credentials",
-            "Current password is incorrect".into(),
-        ));
-    }
-    let new_hash = hash_password(body.new_password).await?;
-    let mut tx = s.db.begin().await?;
-    let res = sqlx::query("UPDATE users SET password_hash=? WHERE id=? AND disabled=0")
-        .bind(new_hash)
-        .bind(&auth.id)
-        .execute(&mut *tx)
-        .await?;
-    if res.rows_affected() != 1 {
-        return Err(ApiError::unauthenticated());
-    }
-    sqlx::query("DELETE FROM sessions WHERE user_id=?")
-        .bind(&auth.id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    audit(&s.db, Some(&auth.id), "auth.password", "", "success").await?;
-    create_session(&s, &auth.id).await
-}
-async fn create_session(s: &AppState, id: &str) -> ApiResult<Response> {
+    audit(
+        &s.db,
+        Some(&username),
+        "auth.login",
+        "",
+        if result.admin_token.is_some() {
+            "success_administrative"
+        } else {
+            "success"
+        },
+    )
+    .await?;
     let token = random_token();
     let csrf = random_token();
-    sqlx::query("INSERT INTO sessions VALUES(?,?,?,?,?)")
-        .bind(digest(&token))
-        .bind(id)
+    let hash = digest(&token);
+    sqlx::query("INSERT INTO sessions(token_hash,username,uid,can_administer,csrf,created_at,expires_at) VALUES(?,?,?,?,?,?,?)")
+        .bind(&hash)
+        .bind(&result.identity.username)
+        .bind(i64::from(result.identity.uid))
+        .bind(result.identity.can_administer)
         .bind(&csrf)
         .bind(now())
-        .bind(now() + 43200)
+        .bind(now() + SESSION_SECONDS)
         .execute(&s.db)
         .await?;
-    let mut response = Json(json!({"csrf":csrf})).into_response();
+    let administrator = result.admin_token.is_some();
+    if let Some(admin_token) = result.admin_token {
+        s.admin_sessions.lock().unwrap().insert(
+            hash,
+            AdminSession {
+                token: admin_token,
+                validated: Instant::now(),
+            },
+        );
+    }
+    let mut response = Json(json!({"csrf":csrf,"administrator":administrator})).into_response();
     response.headers_mut().insert(
         "set-cookie",
-        session_cookie(&token, 43200, s.config.secure_cookies)
+        session_cookie(&token, SESSION_SECONDS, s.config.secure_cookies)
             .parse()
             .unwrap(),
     );
     Ok(response)
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Elevation {
+    pub password: String,
+}
+/// Turn on administrative access (Cockpit's "Limited access" switch).
+pub async fn enable_administrative(
+    State(s): State<AppState>,
+    auth: Auth,
+    ApiJson(body): ApiJson<Elevation>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if auth.administrator {
+        return Ok(Json(json!({"administrator":true})));
+    }
+    if !valid_login_password(&body.password) {
+        return Err(authentication_failed());
+    }
+    // The helper decides from live group membership, so an account that was
+    // added to `sudo` after signing in can turn administrative access on.
+    let response = helper::call(
+        &s,
+        HelperRequest::Elevate {
+            username: auth.username.clone(),
+            password: body.password,
+        },
+    )
+    .await;
+    let response = match response {
+        Ok(r) => r,
+        Err(e) => {
+            if e.1 == "not_administrator" {
+                sqlx::query("UPDATE sessions SET can_administer=0 WHERE token_hash=?")
+                    .bind(&auth.session_hash)
+                    .execute(&s.db)
+                    .await?;
+            }
+            audit(
+                &s.db,
+                Some(&auth.username),
+                "auth.administrative",
+                "on",
+                e.1,
+            )
+            .await?;
+            return Err(e);
+        }
+    };
+    let result = authentication_result(response)?;
+    let token = result
+        .admin_token
+        .filter(|_| result.identity.username == auth.username)
+        .ok_or_else(administrative_access_required)?;
+    sqlx::query("UPDATE sessions SET can_administer=1 WHERE token_hash=?")
+        .bind(&auth.session_hash)
+        .execute(&s.db)
+        .await?;
+    s.admin_sessions.lock().unwrap().insert(
+        auth.session_hash.clone(),
+        AdminSession {
+            token,
+            validated: Instant::now(),
+        },
+    );
+    audit(
+        &s.db,
+        Some(&auth.username),
+        "auth.administrative",
+        "on",
+        "success",
+    )
+    .await?;
+    Ok(Json(json!({"administrator":true})))
+}
+/// Return to limited access.
+pub async fn disable_administrative(
+    State(s): State<AppState>,
+    auth: Auth,
+) -> ApiResult<Json<serde_json::Value>> {
+    revoke_admin(&s, &auth.session_hash).await;
+    audit(
+        &s.db,
+        Some(&auth.username),
+        "auth.administrative",
+        "off",
+        "success",
+    )
+    .await?;
+    Ok(Json(json!({"administrator":false})))
+}
 pub async fn logout(State(s): State<AppState>, auth: Auth) -> ApiResult<Response> {
+    revoke_admin(&s, &auth.session_hash).await;
     sqlx::query("DELETE FROM sessions WHERE token_hash=?")
         .bind(&auth.session_hash)
         .execute(&s.db)
         .await?;
-    audit(&s.db, Some(&auth.id), "auth.logout", "", "success").await?;
+    audit(&s.db, Some(&auth.username), "auth.logout", "", "success").await?;
     let mut r = Json(json!({"ok":true})).into_response();
     r.headers_mut().insert(
         "set-cookie",

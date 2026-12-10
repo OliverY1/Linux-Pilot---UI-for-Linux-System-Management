@@ -1,14 +1,276 @@
 mod authorization;
+mod nss;
 mod operations;
-use linuxpilot_shared::{HelperRequest, HelperResponse};
+mod pam;
+mod sessions;
+use authorization::Policy;
+use linuxpilot_shared::{
+    AuthenticationResult, HelperRequest, HelperResponse, Identity, Operation, codes,
+    valid_admin_token, valid_login_password,
+};
 use std::{
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+/// Unsuccessful sign-ins of accounts that may not sign in take as long as a
+/// PAM failure (pam_unix delays failures by about two seconds), so responses
+/// do not reveal which accounts exist or are eligible.
+const DENIAL_DELAY: Duration = if cfg!(test) {
+    Duration::from_millis(5)
+} else {
+    Duration::from_secs(2)
+};
+const MAX_CONNECTIONS: usize = 16;
+
+#[derive(Default)]
+pub struct State {
+    sessions: Mutex<sessions::AdminSessions>,
+    throttle: Mutex<sessions::Throttle>,
+    /// Root operations run one at a time.
+    mutations: tokio::sync::Mutex<()>,
+}
+fn denied(code: &str, message: impl Into<String>) -> HelperResponse {
+    HelperResponse {
+        ok: false,
+        code: code.into(),
+        message: message.into(),
+        data: None,
+    }
+}
+fn completed(data: Option<serde_json::Value>) -> HelperResponse {
+    HelperResponse {
+        ok: true,
+        code: "completed".into(),
+        message: "Operation completed".into(),
+        data,
+    }
+}
+fn authentication_failed() -> HelperResponse {
+    denied(codes::AUTHENTICATION_FAILED, "Wrong user name or password")
+}
+/// PAM authentication of an account that is allowed to sign in.
+async fn authenticate(
+    policy: &Policy,
+    state: &State,
+    username: &str,
+    password: &str,
+) -> Result<Identity, HelperResponse> {
+    if !valid_login_password(password) {
+        tokio::time::sleep(DENIAL_DELAY).await;
+        return Err(authentication_failed());
+    }
+    if !state.throttle.lock().unwrap().allowed(username) {
+        return Err(denied(
+            codes::TOO_MANY_ATTEMPTS,
+            "Too many failed sign-in attempts for this account. Try again in a few minutes.",
+        ));
+    }
+    let identity = match nss::login_identity(policy, username) {
+        Ok(Some(identity)) => identity,
+        Ok(None) => {
+            // Like sshd's "Invalid user": the browser gets the same answer as for
+            // a wrong password, the journal says why.
+            tracing::warn!(
+                user = ?username,
+                "sign-in refused: no such account, or root, a system account or no login shell"
+            );
+            state.throttle.lock().unwrap().failed(username);
+            tokio::time::sleep(DENIAL_DELAY).await;
+            return Err(authentication_failed());
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "account lookup failed");
+            return Err(denied("authentication_error", "Account lookup failed"));
+        }
+    };
+    let outcome = pam::authenticate(username, password).await.map_err(|e| {
+        tracing::error!(error = %e, "PAM worker failed");
+        denied("authentication_error", "Authentication service failed")
+    })?;
+    match outcome {
+        pam::Outcome::Success => {
+            state.throttle.lock().unwrap().succeeded(username);
+            Ok(identity)
+        }
+        pam::Outcome::Denied => {
+            state.throttle.lock().unwrap().failed(username);
+            Err(authentication_failed())
+        }
+        pam::Outcome::PasswordExpired => Err(denied(
+            codes::PASSWORD_EXPIRED,
+            "The password has expired. Change it over SSH or on the console, then sign in again.",
+        )),
+        pam::Outcome::AccountUnavailable => Err(denied(
+            "account_unavailable",
+            "This account is locked, expired or not permitted by PAM account policy.",
+        )),
+        pam::Outcome::UnsupportedConversation => Err(denied(
+            "authentication_unsupported",
+            "PAM asked for more than a password (for example a one-time code). LinuxPilot supports password authentication only.",
+        )),
+        pam::Outcome::Error => Err(denied(
+            "authentication_error",
+            "Authentication service failed; see the system journal",
+        )),
+    }
+}
+fn issue_token(state: &State, identity: &Identity) -> Result<String, HelperResponse> {
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .issue(&identity.username, identity.uid)
+        .map_err(|e| {
+            tracing::error!(error = %e, "administrator token generation failed");
+            denied(
+                "authentication_error",
+                "Could not create administrative session",
+            )
+        })
+}
+fn auth_response(identity: Identity, admin_token: Option<String>) -> HelperResponse {
+    completed(
+        serde_json::to_value(AuthenticationResult {
+            identity,
+            admin_token,
+        })
+        .ok(),
+    )
+}
+/// Resolve a live administrator token to the account it was issued to. The
+/// account must still be able to sign in and still be an administrator now:
+/// removing someone from `sudo` ends their administrative access immediately.
+fn administrator(policy: &Policy, state: &State, token: &str) -> Result<String, HelperResponse> {
+    let invalid = || {
+        denied(
+            codes::ADMIN_SESSION_INVALID,
+            "Administrative access has ended. Turn it on again to continue.",
+        )
+    };
+    if !valid_admin_token(token) {
+        return Err(invalid());
+    }
+    let grant = state
+        .sessions
+        .lock()
+        .unwrap()
+        .get(token)
+        .ok_or_else(invalid)?;
+    match nss::login_identity(policy, &grant.username) {
+        Ok(Some(identity)) if identity.uid == grant.uid && identity.can_administer => {
+            Ok(identity.username)
+        }
+        Ok(_) => {
+            state.sessions.lock().unwrap().revoke_user(&grant.username);
+            Err(invalid())
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "account lookup failed");
+            Err(invalid())
+        }
+    }
+}
+async fn dispatch(policy: &Policy, state: &State, request: HelperRequest) -> HelperResponse {
+    match request {
+        HelperRequest::Authenticate {
+            username,
+            password,
+            elevate,
+        } => {
+            let identity = match authenticate(policy, state, &username, &password).await {
+                Ok(identity) => identity,
+                Err(response) => {
+                    tracing::warn!(user = ?username, code = %response.code, "sign-in denied");
+                    return response;
+                }
+            };
+            let token = if elevate && identity.can_administer {
+                match issue_token(state, &identity) {
+                    Ok(token) => Some(token),
+                    Err(response) => return response,
+                }
+            } else {
+                None
+            };
+            tracing::info!(user = %identity.username, administrative = token.is_some(), "signed in");
+            auth_response(identity, token)
+        }
+        HelperRequest::Elevate { username, password } => {
+            let identity = match authenticate(policy, state, &username, &password).await {
+                Ok(identity) => identity,
+                Err(response) => {
+                    tracing::warn!(user = ?username, code = %response.code, "administrative access denied");
+                    return response;
+                }
+            };
+            if !identity.can_administer {
+                tracing::warn!(user = ?username, "administrative access denied: not an administrator");
+                return denied(
+                    codes::NOT_ADMINISTRATOR,
+                    "This account is not a server administrator",
+                );
+            }
+            match issue_token(state, &identity) {
+                Ok(token) => {
+                    tracing::info!(user = %identity.username, "administrative access turned on");
+                    auth_response(identity, Some(token))
+                }
+                Err(response) => response,
+            }
+        }
+        HelperRequest::Validate { token } => match administrator(policy, state, &token) {
+            Ok(_) => completed(None),
+            Err(response) => response,
+        },
+        HelperRequest::Status => completed(Some(
+            serde_json::json!({ "admin_groups": policy.admin_groups }),
+        )),
+        HelperRequest::Revoke { token } => {
+            state.sessions.lock().unwrap().revoke(&token);
+            completed(None)
+        }
+        HelperRequest::Operate { token, operation } => {
+            let actor = match administrator(policy, state, &token) {
+                Ok(actor) => actor,
+                Err(response) => return response,
+            };
+            let permission = operation.permission();
+            let target = operation.target();
+            let removes_admin = match &operation {
+                Operation::SetAdministrator {
+                    username,
+                    enabled: false,
+                } => Some(username.clone()),
+                _ => None,
+            };
+            let _serialized = state.mutations.lock().await;
+            let response = match operations::execute(operation, policy, &actor).await {
+                Ok(data) => {
+                    if let Some(user) = removes_admin {
+                        state.sessions.lock().unwrap().revoke_user(&user);
+                    }
+                    completed(data)
+                }
+                Err(e) => denied(codes::OPERATION_REJECTED, e.to_string()),
+            };
+            tracing::info!(
+                actor = %actor,
+                operation = permission,
+                target = %target,
+                ok = response.ok,
+                "privileged operation"
+            );
+            response
+        }
+    }
+}
 pub async fn handle_connection(
     mut stream: tokio::net::UnixStream,
-    policy: &authorization::Policy,
+    policy: &Policy,
+    state: &State,
 ) -> anyhow::Result<()> {
     let peer = stream.peer_cred()?;
     if peer.uid() != policy.api_uid {
@@ -17,7 +279,7 @@ pub async fn handle_connection(
     }
     let mut line = String::new();
     let read = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
+        Duration::from_secs(3),
         BufReader::new(&mut stream).take(16385).read_line(&mut line),
     )
     .await;
@@ -26,59 +288,77 @@ pub async fn handle_connection(
     }
     let request: HelperRequest = match serde_json::from_str(&line) {
         Ok(v) => v,
-        Err(_) => {
-            return Ok(());
-        }
+        Err(_) => return Ok(()),
     };
-    let permission = request.operation.permission();
-    let target = request.operation.target();
-    let response = if !policy.authorize(peer.uid(), &request.actor, permission) {
-        HelperResponse {
-            ok: false,
-            code: "os_grant_required".into(),
-            message:
-                "The OS administrator has not granted this operation to this application account"
-                    .into(),
-            data: None,
-        }
-    } else {
-        match operations::execute(request.operation, policy).await {
-            Ok(data) => HelperResponse {
-                ok: true,
-                code: "completed".into(),
-                message: "Operation completed".into(),
-                data,
-            },
-            Err(e) => {
-                tracing::warn!(error = %e, "privileged operation rejected");
-                HelperResponse {
-                    ok: false,
-                    code: "operation_rejected".into(),
-                    message: e.to_string(),
-                    data: None,
-                }
-            }
-        }
-    };
-    tracing::info!(
-        actor = %request.actor,
-        operation = permission,
-        target = %target,
-        ok = response.ok,
-        "privileged operation"
-    );
+    // Overwrite the raw request: it may contain a password.
+    // SAFETY: zero bytes keep the String valid UTF-8.
+    unsafe { line.as_bytes_mut().fill(0) };
+    let response = dispatch(policy, state, request).await;
     let mut response = serde_json::to_vec(&response)?;
     response.push(b'\n');
-    let _ = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        stream.write_all(&response),
-    )
-    .await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), stream.write_all(&response)).await;
     Ok(())
+}
+fn api_primary_gid(api_uid: u32) -> Option<u32> {
+    // SAFETY: getpwuid_r with a sufficiently large caller buffer.
+    let mut buf = vec![0u8; 16384];
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(
+            api_uid,
+            &mut pwd,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    (rc == 0 && !result.is_null()).then_some(pwd.pw_gid)
+}
+async fn bind_socket(policy: &Policy) -> anyhow::Result<tokio::net::UnixListener> {
+    let socket = &policy.socket;
+    let dir = socket
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Socket path has no directory"))?;
+    if std::fs::symlink_metadata(dir).is_err() {
+        std::fs::create_dir_all(dir)?;
+        // Traversable so the API can reach the socket; the socket mode guards access.
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let m = std::fs::symlink_metadata(dir)?;
+    anyhow::ensure!(
+        m.is_dir() && m.uid() == 0 && m.permissions().mode() & 0o022 == 0,
+        "Unsafe socket directory"
+    );
+    if let Ok(m) = std::fs::symlink_metadata(socket) {
+        anyhow::ensure!(
+            m.file_type().is_socket() && m.uid() == 0,
+            "Unsafe existing socket"
+        );
+        anyhow::ensure!(
+            tokio::net::UnixStream::connect(socket).await.is_err(),
+            "Helper already running"
+        );
+        std::fs::remove_file(socket)?;
+    }
+    let listener = tokio::net::UnixListener::bind(socket)?;
+    // Only the API account's group may connect; SO_PEERCRED then pins the uid.
+    let gid = api_primary_gid(policy.api_uid).unwrap_or_else(|| unsafe { libc::getegid() });
+    let path = std::ffi::CString::new(socket.as_os_str().as_encoded_bytes())?;
+    anyhow::ensure!(
+        unsafe { libc::chown(path.as_ptr(), 0, gid) } == 0,
+        "Cannot assign socket group"
+    );
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o660))?;
+    Ok(listener)
 }
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    if let Some(result) = operations::signal_worker(&std::env::args().collect::<Vec<_>>()) {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = pam::worker(&args) {
+        std::process::exit(code);
+    }
+    if let Some(result) = operations::signal_worker(&args) {
         return result;
     }
     anyhow::ensure!(unsafe { libc::geteuid() } == 0, "Helper requires root");
@@ -88,168 +368,201 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter("linuxpilot_helper=info")
         .init();
-    let policy_path = std::env::args()
-        .nth(1)
+    let policy_path = args
+        .get(1)
+        .cloned()
         .unwrap_or_else(|| "/etc/linuxpilot/helper.toml".into());
-    authorization::Policy::load(Path::new(&policy_path))?;
-    let dir = Path::new("/run/linuxpilot");
-    std::fs::create_dir_all(dir)?;
-    let m = std::fs::symlink_metadata(dir)?;
-    anyhow::ensure!(
-        m.is_dir() && m.uid() == 0 && m.permissions().mode() & 0o022 == 0,
-        "Unsafe socket directory"
-    );
-    let socket = dir.join("helper.sock");
-    if let Ok(m) = std::fs::symlink_metadata(&socket) {
-        anyhow::ensure!(
-            m.file_type().is_socket() && m.uid() == 0,
-            "Unsafe existing socket"
-        );
-        anyhow::ensure!(
-            tokio::net::UnixStream::connect(&socket).await.is_err(),
-            "Helper already running"
-        );
-        std::fs::remove_file(&socket)?;
-    }
-    let listener = tokio::net::UnixListener::bind(&socket)?;
-    // systemd supplies Group=linuxpilot, inherited by this socket.
-    unsafe {
-        anyhow::ensure!(
-            libc::chown(
-                std::ffi::CString::new(socket.as_os_str().as_encoded_bytes())?.as_ptr(),
-                0,
-                libc::getegid()
-            ) == 0,
-            "Cannot assign socket group"
+    let policy = Policy::load(Path::new(&policy_path))?;
+    if policy.legacy_grants.is_some() {
+        tracing::warn!(
+            "`grants` in {policy_path} are obsolete and ignored: administrative access now follows membership of {:?}",
+            policy.admin_groups
         );
     }
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o660))?;
-    // Deliberately handle one mutation at a time, with a bounded request lifetime.
+    let listener = bind_socket(&policy).await?;
+    let socket = policy.socket.clone();
+    tracing::info!(socket = %socket.display(), "LinuxPilot helper listening");
+    let state = Arc::new(State::default());
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     loop {
         let (stream, _) = listener.accept().await?;
-        let policy = match authorization::Policy::load(Path::new(&policy_path)) {
-            Ok(v) => v,
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            tracing::warn!("connection limit reached; dropping connection");
+            continue;
+        };
+        let policy = match Policy::load(Path::new(&policy_path)) {
+            Ok(v) if v.socket == socket => v,
+            Ok(_) => {
+                tracing::error!("socket path changed; restart the helper to apply it");
+                continue;
+            }
             Err(e) => {
-                tracing::error!(%e, "policy invalid; denying operations");
+                tracing::error!(%e, "policy invalid; denying requests");
                 continue;
             }
         };
-        let _ = handle_connection(stream, &policy).await;
+        let state = state.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = handle_connection(stream, &policy, &state).await;
+        });
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authorization::{Grant, Policy};
-    use linuxpilot_shared::{Operation, ServiceAction};
+    use linuxpilot_shared::ServiceAction;
     use std::os::unix::fs::PermissionsExt;
 
-    async fn round_trip(policy: &Policy, payload: &[u8]) -> Option<HelperResponse> {
+    async fn round_trip(policy: &Policy, state: &State, payload: &[u8]) -> Option<HelperResponse> {
         let (server, mut client) = tokio::net::UnixStream::pair().unwrap();
-        let policy_clone = Policy {
-            api_uid: policy.api_uid,
-            file_root: policy.file_root.clone(),
-            grants: policy
-                .grants
-                .iter()
-                .map(|g| Grant {
-                    actor: g.actor.clone(),
-                    permissions: g.permissions.clone(),
-                })
-                .collect(),
-            services: policy.services.clone(),
+        let task = async { handle_connection(server, policy, state).await.unwrap() };
+        let exchange = async {
+            let _ = client.write_all(payload).await;
+            let _ = client.shutdown().await;
+            let mut resp = String::new();
+            let _ = BufReader::new(&mut client).read_line(&mut resp).await;
+            resp
         };
-        let task = tokio::spawn(async move {
-            handle_connection(server, &policy_clone).await.unwrap();
-        });
-        let _ = client.write_all(payload).await;
-        let _ = client.shutdown().await;
-        let mut resp = String::new();
-        let _ = BufReader::new(&mut client).read_line(&mut resp).await;
-        task.await.unwrap();
+        let ((), resp) = tokio::join!(task, exchange);
         if resp.is_empty() {
             None
         } else {
             Some(serde_json::from_str(&resp).unwrap())
         }
     }
+    fn line(request: &HelperRequest) -> Vec<u8> {
+        let mut v = serde_json::to_vec(request).unwrap();
+        v.push(b'\n');
+        v
+    }
 
     #[tokio::test]
-    async fn ipc_enforces_peer_grants_allowlist_and_bounds() {
+    async fn operations_require_a_helper_issued_administrator_token() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("files");
         std::fs::create_dir(&root).unwrap();
         let file = root.join("item.txt");
         std::fs::write(&file, "hello").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         let uid = unsafe { libc::geteuid() };
-        let policy = Policy {
-            api_uid: uid,
-            file_root: root,
-            services: vec!["nginx.service".into()],
-            grants: vec![Grant {
-                actor: "actor-1".into(),
-                permissions: vec!["permissions.manage".into(), "services.manage".into()],
-            }],
-        };
-
-        // Authorized chmod succeeds over IPC.
-        let mut req = serde_json::to_vec(&HelperRequest {
-            actor: "actor-1".into(),
+        let policy = authorization::test_policy(uid, root);
+        let state = State::default();
+        let chmod = |token: String| HelperRequest::Operate {
+            token,
             operation: Operation::Chmod {
                 path: "item.txt".into(),
                 mode: 0o640,
             },
-        })
-        .unwrap();
-        req.push(b'\n');
-        let ok = round_trip(&policy, &req).await.unwrap();
-        assert!(ok.ok);
-        assert_eq!(ok.code, "completed");
+        };
+
+        // A token the helper never issued is refused, whatever the API claims.
+        let forged = round_trip(&policy, &state, &line(&chmod("f".repeat(64))))
+            .await
+            .unwrap();
+        assert!(!forged.ok);
+        assert_eq!(forged.code, codes::ADMIN_SESSION_INVALID);
+        let malformed = round_trip(&policy, &state, &line(&chmod("not-hex".into())))
+            .await
+            .unwrap();
+        assert_eq!(malformed.code, codes::ADMIN_SESSION_INVALID);
         assert_eq!(
             std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-            0o640
+            0o600,
+            "a refused operation must not touch the file"
         );
 
-        // Missing actor grant is denied explicitly.
-        let mut denied_req = serde_json::to_vec(&HelperRequest {
-            actor: "actor-2".into(),
-            operation: Operation::Chmod {
-                path: "item.txt".into(),
-                mode: 0o600,
-            },
-        })
-        .unwrap();
-        denied_req.push(b'\n');
-        let denied = round_trip(&policy, &denied_req).await.unwrap();
-        assert!(!denied.ok);
-        assert_eq!(denied.code, "os_grant_required");
+        // A token for an account that is not (or no longer) an administrator is
+        // revoked on use. The test account is not in `sudo` on CI runners.
+        let token = state
+            .sessions
+            .lock()
+            .unwrap()
+            .issue("nosuchuser", 4242)
+            .unwrap();
+        let stale = round_trip(&policy, &state, &line(&chmod(token.clone())))
+            .await
+            .unwrap();
+        assert_eq!(stale.code, codes::ADMIN_SESSION_INVALID);
+        assert!(state.sessions.lock().unwrap().get(&token).is_none());
 
-        // Unlisted service unit is rejected independently of actor grant.
-        let mut svc_req = serde_json::to_vec(&HelperRequest {
-            actor: "actor-1".into(),
+        // Revoking any token succeeds and leaks nothing.
+        let revoked = round_trip(
+            &policy,
+            &state,
+            &line(&HelperRequest::Revoke { token: "x".into() }),
+        )
+        .await
+        .unwrap();
+        assert!(revoked.ok);
+    }
+
+    #[tokio::test]
+    async fn sign_in_is_refused_for_ineligible_accounts_without_running_pam() {
+        let uid = unsafe { libc::geteuid() };
+        let policy = authorization::test_policy(uid, "/tmp".into());
+        let state = State::default();
+        for username in ["root", "daemon", "no-such-account-xyz"] {
+            let r = round_trip(
+                &policy,
+                &state,
+                &line(&HelperRequest::Authenticate {
+                    username: username.into(),
+                    password: "irrelevant-password".into(),
+                    elevate: true,
+                }),
+            )
+            .await
+            .unwrap();
+            assert!(!r.ok);
+            assert_eq!(r.code, codes::AUTHENTICATION_FAILED, "{username}");
+            assert!(r.data.is_none());
+        }
+        let empty = round_trip(
+            &policy,
+            &state,
+            &line(&HelperRequest::Elevate {
+                username: "alice".into(),
+                password: String::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty.code, codes::AUTHENTICATION_FAILED);
+    }
+
+    #[tokio::test]
+    async fn ipc_enforces_peer_and_bounds() {
+        let uid = unsafe { libc::geteuid() };
+        let policy = authorization::test_policy(uid, "/tmp".into());
+        let state = State::default();
+        let request = line(&HelperRequest::Operate {
+            token: "a".repeat(64),
             operation: Operation::Service {
                 name: "ssh.service".into(),
                 action: ServiceAction::Restart,
             },
-        })
-        .unwrap();
-        svc_req.push(b'\n');
-        let rejected = round_trip(&policy, &svc_req).await.unwrap();
-        assert!(!rejected.ok);
-        assert_eq!(rejected.code, "operation_rejected");
-
-        // Oversized (> 16 KiB) or malformed requests close without response.
-        let huge = vec![b'a'; 16500];
-        assert!(round_trip(&policy, &huge).await.is_none());
-        assert!(round_trip(&policy, b"{not-json}\n").await.is_none());
-
+        });
+        // Oversized (> 16 KiB), malformed, or legacy actor-style requests close
+        // without a response.
+        assert!(
+            round_trip(&policy, &state, &vec![b'a'; 16500])
+                .await
+                .is_none()
+        );
+        assert!(round_trip(&policy, &state, b"{not-json}\n").await.is_none());
+        assert!(
+            round_trip(
+                &policy,
+                &state,
+                br#"{"actor":"x","operation":{"operation":"create_user","username":"x"}}
+"#
+            )
+            .await
+            .is_none()
+        );
         // Mismatched SO_PEERCRED uid is rejected before reading.
-        let wrong_peer = Policy {
-            api_uid: uid.saturating_add(1),
-            file_root: policy.file_root.clone(),
-            grants: vec![],
-            services: vec![],
-        };
-        assert!(round_trip(&wrong_peer, &req).await.is_none());
+        let wrong_peer = authorization::test_policy(uid.saturating_add(1), "/tmp".into());
+        assert!(round_trip(&wrong_peer, &state, &request).await.is_none());
     }
 }

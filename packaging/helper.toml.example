@@ -1,12 +1,22 @@
-# Root-owned mode 0600. postinst writes the actual linuxpilot uid.
+# LinuxPilot privileged helper policy. Root-owned, mode 0600.
+# postinst writes the real uid of the linuxpilot service account.
 api_uid = 999
+
+# Managed file area. Every ancestor must be root-owned and not writable by
+# others; the helper refuses paths outside it.
 file_root = "/srv/linuxpilot/files"
-# Only explicitly named units may be controlled. Installation allows none.
+
+# Only explicitly named systemd units may be started, stopped or restarted.
+# The installation allows none. Never list linuxpilot or linuxpilot-helper.
 services = []
-grants = []
-# To authorize one application identity, remove `grants = []` and add:
-# [[grants]]
-# actor = "COPY-STABLE-UUID-FROM-SETTINGS"
-# permissions = ["users.create", "users.modify", "groups.manage"]
-# To allow service management also grant services.manage and add an explicit
-# unit to services above. Never grant the API control over its helper or policy.
+
+# Members of these groups may turn on administrative access after signing in,
+# as with sudo and cockpit. Debian's default is "sudo".
+# admin_groups = ["sudo"]
+
+# Accounts that may never sign in, in addition to root and system accounts
+# (UID below 1000) which are always refused.
+# disallowed_users = ["root"]
+
+# Earlier releases used [[grants]] tables. They are no longer read: access now
+# follows Linux group membership. Remove them when convenient.

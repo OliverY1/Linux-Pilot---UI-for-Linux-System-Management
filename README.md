@@ -4,9 +4,12 @@ Native, self-hosted Linux server administration, built with Rust and React.
 LinuxPilot manages the machine it runs on. It needs no cloud service, Docker
 runtime, AI, or language model.
 
-**Development release:** monitoring, authentication, OS inspection and confined
-text-file workflows work today. Privileged administration is policy-gated and
-has not yet been validated in disposable distribution integration tests. This is
+**Development release:** monitoring, OS inspection and confined text-file
+workflows work today. 0.2.0 replaces application accounts with Linux account
+sign-in, as in cockpit. It has been built, unit tested, packaged and installed
+on Debian 13 (amd64), and the browser workflow passes against that installation.
+Most privileged administration has not yet been validated in disposable
+distribution integration tests. This is
 not a complete production release. See [implementation status](IMPLEMENTATION_STATUS.md)
 and the [checkable plan](IMPLEMENTATION_PLAN.md) before installation.
 
@@ -14,7 +17,9 @@ and the [checkable plan](IMPLEMENTATION_PLAN.md) before installation.
 
 ## Implemented capabilities
 
-- Initial administrator setup with a private one-time token; Argon2id passwords.
+- Sign in with your Linux account through PAM. Everyone gets limited, read-only
+  access; members of `sudo` can turn on administrative access with their
+  password, as in cockpit.
 - Revocable sessions, CSRF and Origin checks, permission enforcement and audit.
 - Live CPU, per-core usage, memory, swap, disk, throughput, uptime and sensors;
   one collector, authenticated WebSocket updates, SQLite history and charts.
@@ -23,12 +28,16 @@ and the [checkable plan](IMPLEMENTATION_PLAN.md) before installation.
 - Network interfaces/routes/DNS/listeners, block-device trees and installed dpkg
   package search. Selected SSH directives, UFW status and Docker inventory when
   available to the OS identity. No mock production data.
-- A capability-confined text file manager with atomic writes, directory creation,
-  metadata and a permission editor. No arbitrary filesystem root access.
-- Application account roles, session revocation, monitoring preferences, theme,
-  searchable/sortable/paginated tables and responsive navigation.
-- Separate privileged helper with peer-credential checks and root-owned grants;
-  typed account/group/service/process/mode operations. Disabled by installation.
+- A keyboard-first [file manager](docs/file-manager.md) for the managed file area,
+  with Columns, Icons and List views, fuzzy filtering, a preview pane, drag and
+  drop, copy/cut/paste, uploads, a text editor with conflict detection and mode,
+  owner and ACL editors. Its design follows [Strata](https://github.com/lgse/strata).
+  Every path is confined to one directory; there is no general root file access.
+- Session revocation, monitoring preferences, theme, searchable/sortable/paginated
+  tables and responsive navigation.
+- Separate privileged helper with peer-credential checks that runs sign-in and a
+  fixed set of typed account/group/service/process/file-permission operations,
+  each checked against a live administrative session.
 
 Terminal, firewall/network/SSH changes, package transactions, disk mutation, ACLs,
 advanced account changes and scheduled-job changes remain unavailable. Each
@@ -36,21 +45,20 @@ corresponding interface explains its actual capability limits.
 
 ## Run from source
 
-Use a current stable Rust toolchain, Node.js 24, npm and a Linux host. Development
-was verified on x86_64 Linux Mint 22.3 (Ubuntu base), with Rust 1.99 and Node 24.
-Debian/Ubuntu and compatible Raspberry Pi OS are the initial targets; fresh-system
+LinuxPilot targets Debian (and Ubuntu and Raspberry Pi OS) with systemd. Use a
+current stable Rust toolchain, Node.js 24, npm and `libpam0g-dev`. Fresh-system
 installation and ARM64 runtime verification remain pending.
 
 ```sh
 npm ci --prefix frontend
 npm run build --prefix frontend
-cargo run --bin linuxpilot
+cargo build --workspace
 ```
 
-Run as your normal **unprivileged** user. Open **http://127.0.0.1:8080**.
-Read `var/setup-token` locally and use it to create the first application account.
-There is no default password. `var/` contains private local development data.
-The initial file root is `var/files/`.
+Sign-in needs the privileged helper running as root next to the API, which runs
+as your normal **unprivileged** user. The [developer guide](docs/development.md)
+has the exact commands. There are no default passwords: you sign in with your
+Linux account. `var/` contains private local development data.
 
 For frontend hot reload, use the configuration in the [developer guide](docs/development.md).
 The production frontend is served by the Rust executable from disk; no Node
@@ -64,7 +72,8 @@ flowchart LR
   API --> DB[(SQLite)]
   API --> Read[sysinfo / system D-Bus / bounded OS queries]
   API -->|protected Unix socket| Helper[Privileged typed helper]
-  Policy[Root-owned per-actor policy] --> Helper
+  Helper --> PAM[PAM sign-in and sudo group check]
+  Policy[Root-owned policy] --> Helper
   Helper --> OS[Explicitly permitted OS operations]
 ```
 
@@ -89,21 +98,14 @@ that configuration is not evidence of a completed ARM64 release.
 Review the package and status before installing:
 
 ```sh
-sudo scripts/install.sh target/packages/linuxpilot_0.1.1_amd64.deb
+sudo scripts/install.sh target/packages/linuxpilot_0.2.0_amd64.deb
 ```
 
-The API binds to loopback and runs as `linuxpilot`. The installer never enables
-the privileged helper. After creating your first application administrator,
-an OS administrator can authorize supported root operations:
-
-```sh
-sudo linuxpilot-authorize
-```
-
-This selects the sole enabled application administrator. Use `--user NAME` when
-there are multiple administrators, `--service nginx.service` to explicitly allow
-a service, `--dry-run` to review, and `--revoke --user NAME` to revoke OS grants.
-Root operations run in the separate helper; the HTTP server stays unprivileged. See [installation](docs/installation.md),
+The API binds to loopback and runs as `linuxpilot`; the helper runs as root and
+checks sign-ins. Open the page and sign in with a Linux account. Members of `sudo`
+click **Limited access** in the top bar to turn on administrative access; add an
+account with `sudo adduser NAME sudo`. Services that administrators may control
+are listed in `/etc/linuxpilot/helper.toml`. See [installation](docs/installation.md),
 [configuration](docs/configuration.md) and [upgrades](docs/releasing.md).
 For remote access, use an SSH tunnel, VPN or TLS reverse proxy. Never expose the
 HTTP port directly on an untrusted network.
@@ -119,18 +121,26 @@ npm run build --prefix frontend
 cargo build --workspace --locked
 cd frontend
 npx playwright install chromium
-npm run test:e2e
+LINUXPILOT_E2E_SYSTEM=1 npm run test:e2e   # in a VM or on CI
 ```
 
-Tests use isolated application databases and file roots. They do not create host
-users, change groups, signal host services, edit SSH/firewalls or touch disks.
-The helper is absent from browser tests; denied privileged operations are tested.
+Unit and API tests use isolated databases and file roots and do not change the
+host. The browser workflow signs in with real accounts: it needs
+`LINUXPILOT_E2E_SYSTEM=1` and passwordless sudo, creates two test accounts and
+runs the helper as root, then removes them. Run it in a VM or on CI.
 See [testing](docs/testing.md) for remaining privileged coverage.
 
 ## Documentation
 
-[API](docs/api.md) · [Security](SECURITY.md) · [Dependency review](docs/dependency-review.md) · [Troubleshooting](docs/troubleshooting.md)
+[API](docs/api.md) · [File manager](docs/file-manager.md) · [Security](SECURITY.md) · [Dependency review](docs/dependency-review.md) · [Troubleshooting](docs/troubleshooting.md)
 · [Contributing](CONTRIBUTING.md) · [License](LICENSE)
+
+## Acknowledgements
+
+The file manager's interaction design (Miller columns, keyboard navigation,
+fuzzy filtering and the preview pane) follows [Strata](https://github.com/lgse/strata)
+by LGSE Ltd., an MIT-licensed file manager for Linux desktops. LinuxPilot shares
+no code with it.
 
 ## Roadmap
 

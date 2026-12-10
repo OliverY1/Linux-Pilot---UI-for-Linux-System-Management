@@ -9,10 +9,10 @@ Installed defaults are in `packaging/linuxpilot.toml`.
 | bind | 127.0.0.1:8080 | Listener address; default is loopback |
 | public_origin | http://127.0.0.1:8080 | Exact browser origin, without trailing slash |
 | secure_cookies | false | Require HTTPS cookies; true with a TLS proxy |
-| data_dir | var | Private DB and initial setup token |
+| data_dir | var | Private database |
 | web_dir | frontend/dist | Built frontend assets |
 | file_root | var/files | Only file tree accessible through the file manager |
-| helper_socket | /run/linuxpilot/helper.sock | Local privileged IPC |
+| helper_socket | /run/linuxpilot/helper.sock | Helper socket; sign-in needs the helper |
 | sample_seconds | 3 | Shared sampling interval, 2–60 seconds |
 | retention_days | 7 | Metrics retention, 1–30 days |
 
@@ -32,11 +32,23 @@ systemd unit permits writes in `/var/lib/linuxpilot` and `/srv/linuxpilot/files`
 reviewed systemd override. Keep the data directory private and the static assets
 root-owned in installed deployments.
 
-The helper policy is a separate, root-owned file. `api_uid` is the dedicated
-service's numeric uid. `services` is an exact unit allowlist. Each `[[grants]]`
-entry contains an `actor` application UUID and explicit `permissions`. See the
-example shipped in `/usr/share/linuxpilot/helper.toml.example`. Web roles never
-replace these OS-level grants.
+The helper policy is a separate, root-owned file (`/etc/linuxpilot/helper.toml`,
+mode 0600), read again for every request:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| api_uid | (required) | Numeric uid of the API; every other peer is refused |
+| file_root | (required) | Area for privileged mode, owner and ACL changes |
+| services | [] | Exact systemd units administrators may control |
+| admin_groups | ["sudo"] | Groups whose members may turn on administrative access; the first one is used by the Users page |
+| disallowed_users | ["root"] | Accounts that may never sign in; root and UIDs below 1000 are always refused |
+| socket | /run/linuxpilot/helper.sock | Must match the API's `helper_socket` |
+
+The example is shipped as `/usr/share/linuxpilot/helper.toml.example`.
+`[[grants]]` tables from 0.1 releases are ignored with a warning in the journal.
+Sign-in uses the PAM service `/etc/pam.d/linuxpilot`, which includes Debian's
+`common-auth` and `common-account`, so password policy, `pam_faillock` and
+directory accounts through sssd apply as they do for SSH.
 
 The installed helper root is `/srv/linuxpilot/files`. Its parent `/srv/linuxpilot`
 is root-owned, so the API cannot substitute that root directory. Helper startup

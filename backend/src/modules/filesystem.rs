@@ -134,7 +134,7 @@ pub async fn list(
         let e = entry?;
         let m = e.metadata()?;
         use cap_std::fs::MetadataExt;
-        items.push(json!({"name":e.file_name().to_string_lossy(),"directory":m.is_dir(),"symlink":m.is_symlink(),"size":m.len(),"mode":format!("{:04o}",m.mode()&0o7777),"uid":m.uid(),"gid":m.gid()}));
+        items.push(json!({"name":e.file_name().to_string_lossy(),"directory":m.is_dir(),"symlink":m.is_symlink(),"size":m.len(),"mode":format!("{:04o}",m.mode()&0o7777),"uid":m.uid(),"gid":m.gid(),"modified":m.mtime()}));
     }
     let truncated = items.len() > 2000;
     items.truncate(2000);
@@ -202,7 +202,14 @@ pub async fn write(
         }
     }
     atomic_write_bytes(&parent, name, body.content.as_bytes())?;
-    database::audit(&s.db, Some(&a.id), "files.write", &body.path, "success").await?;
+    database::audit(
+        &s.db,
+        Some(&a.username),
+        "files.write",
+        &body.path,
+        "success",
+    )
+    .await?;
     Ok(Json(
         json!({"ok":true,"sha256":sha256_hex(body.content.as_bytes())}),
     ))
@@ -220,7 +227,14 @@ pub async fn mkdir(
     a.require("files.write")?;
     validate(&body.path)?;
     s.files.create_dir(&body.path)?;
-    database::audit(&s.db, Some(&a.id), "files.mkdir", &body.path, "success").await?;
+    database::audit(
+        &s.db,
+        Some(&a.username),
+        "files.mkdir",
+        &body.path,
+        "success",
+    )
+    .await?;
     Ok(Json(json!({"ok":true})))
 }
 #[derive(Deserialize)]
@@ -253,7 +267,7 @@ pub async fn rename_entry(
     from_parent.rename(from_name, &to_parent, to_name)?;
     database::audit(
         &s.db,
-        Some(&a.id),
+        Some(&a.username),
         "files.rename",
         &format!("{} -> {}", body.from, body.to),
         "success",
@@ -284,7 +298,7 @@ pub async fn copy_entry(
     atomic_write_bytes(&to_parent, to_name, &data)?;
     database::audit(
         &s.db,
-        Some(&a.id),
+        Some(&a.username),
         "files.copy",
         &format!("{} -> {}", body.from, body.to),
         "success",
@@ -314,7 +328,14 @@ pub async fn delete_entry(
     } else {
         parent.remove_file(name)?;
     }
-    database::audit(&s.db, Some(&a.id), "files.delete", &body.path, "success").await?;
+    database::audit(
+        &s.db,
+        Some(&a.username),
+        "files.delete",
+        &body.path,
+        "success",
+    )
+    .await?;
     Ok(Json(json!({"ok":true})))
 }
 pub async fn download(
@@ -381,7 +402,7 @@ pub async fn upload(
         ));
     }
     atomic_write_bytes(&parent, name, &body)?;
-    database::audit(&s.db, Some(&a.id), "files.upload", &q.path, "success").await?;
+    database::audit(&s.db, Some(&a.username), "files.upload", &q.path, "success").await?;
     Ok(Json(
         json!({"ok":true,"size":body.len(),"sha256":sha256_hex(&body)}),
     ))

@@ -11,7 +11,7 @@ use axum::{
     http::{Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{get, post},
 };
 use sqlx::SqlitePool;
 use std::{
@@ -26,8 +26,9 @@ use tower_http::services::{ServeDir, ServeFile};
 pub struct AppState {
     pub db: SqlitePool,
     pub config: Arc<Config>,
-    pub setup_token: Arc<str>,
-    pub dummy_hash: Arc<str>,
+    /// Session-token digest -> administrative state. Memory only: an API
+    /// restart returns every session to limited access.
+    pub admin_sessions: Arc<std::sync::Mutex<HashMap<String, auth::AdminSession>>>,
     pub metrics: Arc<RwLock<Option<Metrics>>>,
     pub processes: Arc<RwLock<Vec<Process>>>,
     pub metrics_tx: broadcast::Sender<Metrics>,
@@ -42,7 +43,7 @@ pub struct AppState {
 }
 impl AppState {
     pub async fn initialize(config: Config) -> anyhow::Result<Self> {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(&config.data_dir)?;
         std::fs::set_permissions(&config.data_dir, std::fs::Permissions::from_mode(0o700))?;
         std::fs::create_dir_all(&config.file_root)?;
@@ -51,37 +52,8 @@ impl AppState {
             config.data_dir.join("linuxpilot.db"),
             std::fs::Permissions::from_mode(0o600),
         )?;
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
-            .fetch_one(&db)
-            .await?;
-        let token_path = config.data_dir.join("setup-token");
-        let setup_token = if count == 0 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&token_path)
-            {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    let token = auth::random_token();
-                    writeln!(f, "{token}")?;
-                    token
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let m = std::fs::symlink_metadata(&token_path)?;
-                    anyhow::ensure!(
-                        m.is_file() && m.permissions().mode() & 0o077 == 0,
-                        "setup-token must be a private regular file"
-                    );
-                    std::fs::read_to_string(token_path)?.trim().to_string()
-                }
-                Err(e) => return Err(e.into()),
-            }
-        } else {
-            let _ = std::fs::remove_file(token_path);
-            auth::random_token()
-        };
+        // Removed with application accounts; delete a leftover from 0.1.
+        let _ = std::fs::remove_file(config.data_dir.join("setup-token"));
         let sample: u64 = sqlx::query_scalar::<_, String>(
             "SELECT value FROM settings WHERE key='sample_seconds'",
         )
@@ -100,9 +72,6 @@ impl AppState {
         .unwrap_or(config.retention_days);
         let files =
             cap_std::fs::Dir::open_ambient_dir(&config.file_root, cap_std::ambient_authority())?;
-        let dummy_hash = auth::hash_password(auth::random_token())
-            .await
-            .map_err(|_| anyhow::anyhow!("password initialization failed"))?;
         let _ = sqlx::query(
             "UPDATE operation_jobs SET status='failed',code='interrupted',message='Server restarted before job completed',finished_at=? WHERE status IN ('queued','running')",
         )
@@ -113,8 +82,7 @@ impl AppState {
         let state = Self {
             db,
             config: Arc::new(config),
-            setup_token: setup_token.into(),
-            dummy_hash: dummy_hash.into(),
+            admin_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             metrics: Arc::new(RwLock::new(None)),
             processes: Arc::new(RwLock::new(Vec::new())),
             metrics_tx: broadcast::channel(16).0,
@@ -134,10 +102,12 @@ impl AppState {
 pub fn router(s: AppState) -> Router {
     let api = Router::new()
         .route("/auth/status", get(auth::status))
-        .route("/auth/setup", post(auth::setup))
         .route("/auth/login", post(auth::login))
         .route("/auth/me", get(auth::me))
-        .route("/auth/password", put(auth::change_password))
+        .route(
+            "/auth/administrative",
+            post(auth::enable_administrative).delete(auth::disable_administrative),
+        )
         .route("/auth/logout", post(auth::logout))
         .route("/system", get(crate::api::system))
         .route("/metrics", get(crate::api::metrics))
@@ -187,11 +157,6 @@ pub fn router(s: AppState) -> Router {
         )
         .route("/settings/export", get(crate::api::export_settings))
         .route(
-            "/accounts",
-            get(crate::api::accounts).post(crate::api::create_account),
-        )
-        .route("/accounts/{id}", put(crate::api::update_account))
-        .route(
             "/sessions",
             get(crate::api::sessions).delete(crate::api::revoke_sessions),
         )
@@ -224,8 +189,11 @@ async fn guard(State(s): State<AppState>, req: Request, next: Next) -> Response 
             .get::<ConnectInfo<SocketAddr>>()
             .map(|c| c.0.ip().to_string())
             .unwrap_or_else(|| "local".into());
-        let login = path == "/api/v1/auth/login" || path == "/api/v1/auth/setup";
-        let key = format!("{}:{ip}", if login { "auth" } else { "api" });
+        let login = path == "/api/v1/auth/login";
+        // Both endpoints take a Linux password and share the strict budget.
+        let password_attempt =
+            login || (path == "/api/v1/auth/administrative" && req.method() == Method::POST);
+        let key = format!("{}:{ip}", if password_attempt { "auth" } else { "api" });
         let mut limits = s.limits.lock().await;
         if limits.len() >= 10000 {
             limits.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(60));
@@ -243,7 +211,7 @@ async fn guard(State(s): State<AppState>, req: Request, next: Next) -> Response 
             *item = (Instant::now(), 0);
         }
         item.1 += 1;
-        if item.1 > if login { 8 } else { 600 } {
+        if item.1 > if password_attempt { 8 } else { 600 } {
             return ApiError(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limited",

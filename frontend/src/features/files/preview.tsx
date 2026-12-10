@@ -1,0 +1,240 @@
+import { useQuery } from "@tanstack/react-query";
+import { Download, FolderOpen, Pencil } from "lucide-react";
+import type { FileEntry } from "../../types/api";
+import { api } from "../../services/api";
+import { Button } from "../../components/ui/button";
+import { bytes } from "../../components/common";
+import { FileIcon } from "./icons";
+import {
+  KIND_LABELS,
+  MAX_PREVIEW_IMAGE,
+  MAX_TEXT,
+  PREVIEW_IMAGE_TYPES,
+  extension,
+  fileKind,
+  formatDate,
+  join,
+  symbolic,
+} from "./model";
+import { useDirectory } from "./store";
+
+const TEXT_LINES = 400;
+
+export function downloadUrl(path: string) {
+  return `/api/v1/files/download?path=${encodeURIComponent(path)}`;
+}
+
+/** Image bytes as a data: URL, which the page's Content-Security-Policy allows. */
+async function imageData(path: string, type: string) {
+  const response = await fetch(downloadUrl(path), {
+    credentials: "same-origin",
+  });
+  if (!response.ok) throw new Error("The image could not be loaded");
+  const blob = new Blob([await response.arrayBuffer()], { type });
+  return await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as string);
+    reader.onerror = () => reject(new Error("The image could not be read"));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function TextPreview({ path, size }: { path: string; size: number }) {
+  const q = useQuery({
+    queryKey: ["file-preview", path, size],
+    queryFn: () =>
+      api<{ content: string }>(
+        `/files/content?path=${encodeURIComponent(path)}`,
+      ),
+    retry: false,
+    staleTime: 10_000,
+  });
+  if (q.isPending) return <div className="fm-preview-note">Loading…</div>;
+  if (q.error)
+    return <div className="fm-preview-note">No preview: {q.error.message}</div>;
+  const lines = q.data.content.split("\n");
+  return (
+    <pre className="fm-preview-text" aria-label="File contents">
+      {lines.slice(0, TEXT_LINES).join("\n")}
+      {lines.length > TEXT_LINES &&
+        `\n… ${lines.length - TEXT_LINES} more lines`}
+    </pre>
+  );
+}
+
+function ImagePreview({
+  path,
+  name,
+  size,
+}: {
+  path: string;
+  name: string;
+  size: number;
+}) {
+  const type = PREVIEW_IMAGE_TYPES[extension(name)];
+  const q = useQuery({
+    queryKey: ["file-image", path, size],
+    queryFn: () => imageData(path, type),
+    retry: false,
+    staleTime: 60_000,
+  });
+  if (q.isPending) return <div className="fm-preview-note">Loading…</div>;
+  if (q.error) return <div className="fm-preview-note">{q.error.message}</div>;
+  return <img className="fm-preview-image" src={q.data} alt={name} />;
+}
+
+function FolderSummary({ path }: { path: string }) {
+  const q = useDirectory(path);
+  if (q.isPending) return <div className="fm-preview-note">Loading…</div>;
+  if (q.error) return <div className="fm-preview-note">{q.error.message}</div>;
+  const folders = q.data.entries.filter((e) => e.directory).length;
+  const files = q.data.entries.length - folders;
+  return (
+    <div className="fm-preview-note">
+      {folders} {folders === 1 ? "folder" : "folders"}, {files}{" "}
+      {files === 1 ? "file" : "files"}
+      {q.data.truncated && " (first 2,000 entries)"}
+    </div>
+  );
+}
+
+export function PreviewPanel({
+  dir,
+  entries,
+  owner,
+  group,
+  canWrite,
+  onOpen,
+  onEdit,
+}: {
+  dir: string;
+  /** Selected entries, or the cursor's entry. */
+  entries: FileEntry[];
+  owner: (uid: number) => string;
+  group: (gid: number) => string;
+  canWrite: boolean;
+  onOpen: (entry: FileEntry) => void;
+  onEdit: (entry: FileEntry) => void;
+}) {
+  if (entries.length === 0)
+    return (
+      <aside className="fm-preview" aria-label="Preview">
+        <div className="fm-preview-empty">
+          Select a file to see its details and contents.
+        </div>
+      </aside>
+    );
+  if (entries.length > 1) {
+    const total = entries.reduce(
+      (sum, e) => sum + (e.directory ? 0 : e.size),
+      0,
+    );
+    return (
+      <aside className="fm-preview" aria-label="Preview">
+        <div className="fm-preview-head">
+          <strong>{entries.length} items selected</strong>
+          <span className="muted">{bytes(total)} in files</span>
+        </div>
+      </aside>
+    );
+  }
+  const entry = entries[0];
+  const path = join(dir, entry.name);
+  const kind = fileKind(entry);
+  const regular = !entry.directory && !entry.symlink;
+  const image =
+    regular &&
+    PREVIEW_IMAGE_TYPES[extension(entry.name)] &&
+    entry.size <= MAX_PREVIEW_IMAGE;
+  const text =
+    regular &&
+    !image &&
+    entry.size <= MAX_TEXT &&
+    ["text", "code", "file", "executable"].includes(kind);
+  return (
+    <aside className="fm-preview" aria-label="Preview">
+      <div className="fm-preview-head">
+        <FileIcon entry={entry} size={36} />
+        <strong title={entry.name}>{entry.name}</strong>
+        <span className="muted">{KIND_LABELS[kind]}</span>
+      </div>
+      <div className="fm-preview-body">
+        {entry.directory && !entry.symlink && <FolderSummary path={path} />}
+        {image && (
+          <ImagePreview path={path} name={entry.name} size={entry.size} />
+        )}
+        {text && <TextPreview path={path} size={entry.size} />}
+        {regular && !image && !text && (
+          <div className="fm-preview-note">
+            No preview for this kind of file.
+          </div>
+        )}
+        {entry.symlink && (
+          <div className="fm-preview-note">
+            Symbolic links are shown but never followed.
+          </div>
+        )}
+      </div>
+      <dl className="fm-preview-facts">
+        {!entry.directory && (
+          <>
+            <dt>Size</dt>
+            <dd>
+              {bytes(entry.size)}
+              {entry.size >= 1024 && (
+                <span className="muted">
+                  {" "}
+                  ({entry.size.toLocaleString()} bytes)
+                </span>
+              )}
+            </dd>
+          </>
+        )}
+        <dt>Modified</dt>
+        <dd>{formatDate(entry.modified)}</dd>
+        <dt>Permissions</dt>
+        <dd>
+          <code>
+            {entry.mode} {symbolic(entry.mode)}
+          </code>
+        </dd>
+        <dt>Owner</dt>
+        <dd>
+          {owner(entry.uid)} <span className="muted">({entry.uid})</span>
+        </dd>
+        <dt>Group</dt>
+        <dd>
+          {group(entry.gid)} <span className="muted">({entry.gid})</span>
+        </dd>
+        <dt>Location</dt>
+        <dd>
+          <code>/{path}</code>
+        </dd>
+      </dl>
+      <div className="fm-preview-actions">
+        {entry.directory && !entry.symlink && (
+          <Button variant="outline" size="sm" onClick={() => onOpen(entry)}>
+            <FolderOpen size={14} />
+            Open
+          </Button>
+        )}
+        {regular && entry.size <= MAX_TEXT && (
+          <Button variant="outline" size="sm" onClick={() => onEdit(entry)}>
+            <Pencil size={14} />
+            {canWrite ? "Edit" : "View"}
+          </Button>
+        )}
+        {regular && entry.size <= MAX_PREVIEW_IMAGE && (
+          <a
+            className="btn btn-outline btn-sm"
+            href={downloadUrl(path)}
+            download={entry.name}
+          >
+            <Download size={14} />
+            Download
+          </a>
+        )}
+      </div>
+    </aside>
+  );
+}

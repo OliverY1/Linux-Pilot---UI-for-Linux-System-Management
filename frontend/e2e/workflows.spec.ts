@@ -1,11 +1,48 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 import { readFile, mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
 const runtime = resolve(import.meta.dirname, "../../var/e2e");
-test("setup, live metrics, files, OS inventory, authorization, and logout", async ({
+// Screenshots of a real server show its host name and metrics; runs against an
+// installed server write them elsewhere (see playwright.remote.config.ts).
+const screenshots =
+  process.env.LINUXPILOT_E2E_SCREENSHOTS ??
+  resolve(import.meta.dirname, "../../docs/screenshots");
+type Account = { username: string; password: string };
+async function accounts(): Promise<{ admin: Account; user: Account }> {
+  return JSON.parse(await readFile(resolve(runtime, "accounts.json"), "utf8"));
+}
+async function signIn(page: Page, account: Account, administrative: boolean) {
+  await page.getByLabel("User name", { exact: true }).fill(account.username);
+  await page.getByLabel("Password", { exact: true }).fill(account.password);
+  await page.getByRole("checkbox").setChecked(administrative);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Overview", exact: true }),
+  ).toBeVisible();
+}
+async function signOut(page: Page) {
+  await page.locator(".user-menu summary").click();
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+  // Signing in again returns to the current page; start the next one at home.
+  await page.goto("/");
+}
+async function confirmChange(page: Page, target: string) {
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText(
+    "Administrative access, checked by the privileged helper",
+  );
+  await dialog.getByRole("textbox").fill(target);
+  await page.getByRole("button", { name: "Confirm change" }).click();
+  await expect(
+    page.getByRole("status").filter({ hasText: "Operation completed" }),
+  ).toBeVisible();
+}
+test("Linux sign-in, limited and administrative access, and server administration", async ({
   page,
   context,
 }) => {
+  const { admin, user } = await accounts();
   const failures: string[] = [];
   page.on("pageerror", (e) => failures.push(e.message));
   let metricFrames = 0;
@@ -17,27 +54,65 @@ test("setup, live metrics, files, OS inventory, authorization, and logout", asyn
     }),
   );
   await page.goto("/");
+  await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+  await expect(page.getByText("helper service is not running")).toHaveCount(0);
+
+  // Wrong passwords and root are refused with the same message.
+  await page.getByLabel("User name", { exact: true }).fill(user.username);
+  await page.getByLabel("Password", { exact: true }).fill("not-the-password");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText(
+    "Wrong user name or password",
+  );
+  await page.getByLabel("User name", { exact: true }).fill("root");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText(
+    "Wrong user name or password",
+  );
+
+  // A regular account gets limited access, even when it asks for more.
+  await signIn(page, user, true);
   await expect(
-    page.getByRole("heading", { name: "Prepare your cockpit" }),
+    page.getByRole("button", { name: "Limited access" }),
   ).toBeVisible();
-  await page
-    .getByLabel("Initial setup token", { exact: true })
-    .fill(
-      (await readFile(resolve(runtime, "data/setup-token"), "utf8")).trim(),
-    );
-  await page.getByLabel("Username", { exact: true }).fill("admin");
-  await page
-    .getByLabel("Password", { exact: true })
-    .fill("e2e-unique-passphrase");
-  const tokenField = page.getByLabel("Initial setup token", { exact: true });
-  const actualToken = await tokenField.inputValue();
-  await tokenField.fill("wrong-installation-token");
-  await page.getByRole("button", { name: "Create administrator" }).click();
-  await expect(page.getByRole("alert")).toContainText("Invalid setup token");
-  await tokenField.fill(`  ${actualToken}  `);
-  await page.getByRole("button", { name: "Create administrator" }).click();
+  await page.getByRole("link", { name: "Users", exact: true }).click();
   await expect(
-    page.getByRole("heading", { name: "Overview", exact: true }),
+    page.getByRole("table").getByText("root", { exact: true }).first(),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Create user", exact: true }),
+  ).toHaveCount(0);
+  await page.getByRole("link", { name: "File Manager" }).click();
+  await expect(
+    page.getByText("Turn on administrative access to do this"),
+  ).toBeVisible();
+  const forbidden = await page.evaluate(async () => {
+    const me = await (await fetch("/api/v1/auth/me")).json();
+    return (
+      await fetch("/api/v1/settings", {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": me.csrf,
+        },
+        body: JSON.stringify({ sample_seconds: 3, retention_days: 2 }),
+      })
+    ).status;
+  });
+  expect(forbidden).toBe(403);
+  await page.getByRole("button", { name: "Limited access" }).click();
+  await page.getByLabel(`Password for ${user.username}`).fill(user.password);
+  await page.getByRole("button", { name: "Authenticate" }).click();
+  await expect(page.getByRole("dialog")).toContainText(
+    "This account is not a server administrator",
+  );
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await signOut(page);
+
+  // A sudo member signs in with administrative access.
+  await signIn(page, admin, true);
+  await expect(
+    page.getByRole("button", { name: "Administrative access" }),
   ).toBeVisible();
   await expect(
     page.getByText("Live connection", { exact: true }),
@@ -45,75 +120,106 @@ test("setup, live metrics, files, OS inventory, authorization, and logout", asyn
   await expect(
     page.getByRole("heading", { name: "Resource activity" }),
   ).toBeVisible();
-  await expect(page.getByText("CPU USAGE", { exact: true })).toBeVisible();
   await expect.poll(() => metricFrames).toBeGreaterThan(2);
-  const m = await page.request.get("/api/v1/metrics");
-  expect((await m.json()).memory_total).toBeGreaterThan(0);
   const cookie = (await context.cookies()).find(
     (c) => c.name === "linuxpilot_session",
   );
   expect(cookie?.httpOnly).toBe(true);
   expect(cookie?.sameSite).toBe("Strict");
-  await mkdir(resolve(import.meta.dirname, "../../docs/screenshots"), {
-    recursive: true,
-  });
+  await mkdir(screenshots, { recursive: true });
   await page.screenshot({
-    path: resolve(import.meta.dirname, "../../docs/screenshots/overview.png"),
+    path: resolve(screenshots, "overview.png"),
     fullPage: true,
   });
+
+  // Make the regular account a server administrator, then undo it.
+  // Search first: a real server can list more accounts than one table page.
   await page.getByRole("link", { name: "Users", exact: true }).click();
+  const findUser = (name: string) =>
+    page.getByRole("textbox", { name: "Search users" }).fill(name);
+  await findUser(admin.username);
   await expect(
-    page.getByRole("table").getByText("root", { exact: true }).first(),
+    page.getByRole("button", {
+      name: `Remove administrator rights from ${admin.username}`,
+    }),
+  ).toBeDisabled();
+  await findUser(user.username);
+  await page
+    .getByRole("button", {
+      name: `Make ${user.username} a server administrator`,
+    })
+    .click();
+  await confirmChange(page, user.username);
+  await page
+    .getByRole("button", {
+      name: `Remove administrator rights from ${user.username}`,
+    })
+    .click();
+  await confirmChange(page, user.username);
+  await expect(
+    page.getByRole("button", {
+      name: `Make ${user.username} a server administrator`,
+    }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "Create user", exact: true }).click();
-  await page.getByLabel("Username", { exact: true }).fill("never-created");
-  await page.getByRole("button", { name: "Review change" }).click();
-  await expect(page.getByRole("dialog")).toContainText(
-    "independent OS helper grant",
-  );
-  await page.getByRole("dialog").getByRole("textbox").fill("never-created");
-  await page.getByRole("button", { name: "Confirm change" }).click();
-  await expect(page.getByRole("dialog")).toContainText(
-    "Privileged helper is unavailable",
-  );
-  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+
   await page.getByRole("link", { name: "File Manager" }).click();
-  await page.getByRole("button", { name: "Text file", exact: true }).click();
-  await page.getByLabel("Relative path").fill("check.txt");
-  await page.getByLabel("Contents").fill("real content from browser test");
-  await page.getByRole("checkbox", { name: /confirm replacing/ }).check();
-  await page.getByRole("button", { name: "Save file", exact: true }).click();
-  await expect(
-    page.getByRole("button", { name: "check.txt", exact: true }),
-  ).toBeVisible();
-  await page.getByRole("button", { name: "check.txt", exact: true }).click();
-  await expect(page.getByLabel("Contents")).toHaveValue(
+  const files = page.getByRole("listbox", { name: /^Contents of/ });
+  const item = (name: string) =>
+    files.getByRole("option", { name, exact: true });
+  await page.getByRole("button", { name: "New file", exact: true }).click();
+  await page.getByLabel("File name").fill("check.txt");
+  await page.getByRole("button", { name: "Create and open" }).click();
+  await page
+    .getByLabel("Contents", { exact: true })
+    .fill("real content from browser test");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.getByRole("dialog")).not.toContainText("modified");
+  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await item("check.txt").dblclick();
+  await expect(page.getByLabel("Contents", { exact: true })).toHaveValue(
     "real content from browser test",
   );
   await page.getByRole("button", { name: "Close", exact: true }).click();
-  await page.getByRole("button", { name: "Copy check.txt" }).click();
+  // Copy and paste with the keyboard; copies never replace the original.
+  await item("check.txt").click();
+  await page.keyboard.press("ControlOrMeta+c");
+  await page.keyboard.press("ControlOrMeta+v");
+  await expect(item("check (copy).txt")).toBeVisible();
+  await item("check (copy).txt").click();
+  await page.keyboard.press("Delete");
   await page
-    .getByRole("checkbox", { name: /I confirm this file operation/ })
-    .check();
-  await page.getByRole("button", { name: "Copy file" }).click();
-  await expect(
-    page.getByRole("button", { name: "check.txt.copy", exact: true }),
-  ).toBeVisible();
-  await page.getByRole("button", { name: "Delete check.txt.copy" }).click();
-  await page
-    .getByRole("checkbox", { name: /I confirm deleting this entry/ })
-    .check();
-  await page.getByRole("button", { name: "Delete", exact: true }).click();
-  await expect(
-    page.getByRole("button", { name: "check.txt.copy", exact: true }),
-  ).toHaveCount(0);
-  await page.getByRole("link", { name: "Permissions", exact: true }).click();
-  await page
-    .getByRole("button", { name: "Edit permissions for check.txt" })
+    .getByRole("dialog")
+    .getByRole("button", { name: "Delete", exact: true })
     .click();
+  await expect(item("check (copy).txt")).toHaveCount(0);
+  // Folders, the fuzzy filter, views and the preview pane.
+  await page.getByRole("button", { name: "New folder", exact: true }).click();
+  await page.getByLabel("Folder name").fill("reports");
+  await page.getByRole("button", { name: "Create folder" }).click();
+  await expect(item("reports")).toBeVisible();
+  await page.getByLabel("Filter this folder").fill("chk");
+  await expect(files.getByRole("option")).toHaveCount(1);
+  await page.getByLabel("Filter this folder").fill("");
+  await page.getByRole("radio", { name: "Columns view" }).click();
+  await item("check.txt").click();
+  await expect(
+    page.getByRole("complementary", { name: "Preview" }),
+  ).toContainText("real content from browser test");
+  await page.getByRole("radio", { name: "List view" }).click();
+  await item("reports").click({ button: "right" });
+  await page.getByRole("menuitem", { name: /Delete/ }).click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Delete", exact: true })
+    .click();
+  await expect(item("reports")).toHaveCount(0);
+  await page.getByRole("link", { name: "Permissions", exact: true }).click();
+  await item("check.txt").click({ button: "right" });
+  await page.getByRole("menuitem", { name: /Edit permissions/ }).click();
   await expect(page.getByRole("dialog")).toContainText("0600");
   await page.getByRole("button", { name: "Close", exact: true }).click();
-  await page.getByRole("button", { name: "Edit ACL for check.txt" }).click();
+  await item("check.txt").click({ button: "right" });
+  await page.getByRole("menuitem", { name: /Edit ACL/ }).click();
   await expect(page.getByRole("dialog")).toContainText("owner user");
   await page.getByRole("button", { name: "Close", exact: true }).click();
   for (const [label, title] of [
@@ -157,67 +263,22 @@ test("setup, live metrics, files, OS inventory, authorization, and logout", asyn
       .getByRole("status")
       .filter({ hasText: "Monitoring preferences saved." }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "Change password" }).click();
-  await page
-    .getByRole("dialog")
-    .getByLabel("Current password", { exact: true })
-    .fill("e2e-unique-passphrase");
-  await page
-    .getByRole("dialog")
-    .getByLabel("New password", { exact: true })
-    .fill("e2e-rotated-passphrase");
-  await page.getByRole("button", { name: "Update password" }).click();
+
+  // Back to limited access and up again, as with Cockpit's switch.
+  await page.getByRole("button", { name: "Administrative access" }).click();
+  await page.getByRole("button", { name: "Limit access" }).click();
   await expect(
-    page
-      .getByRole("status")
-      .filter({ hasText: "Password updated and previous sessions revoked." }),
+    page.getByRole("button", { name: "Limited access" }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "Add account" }).click();
-  await page
-    .getByRole("dialog")
-    .getByLabel("Username", { exact: true })
-    .fill("viewer");
-  await page
-    .getByRole("dialog")
-    .getByLabel("Password", { exact: true })
-    .fill("viewer-long-passphrase");
-  await page.getByRole("button", { name: "Save account", exact: true }).click();
+  expect((await page.request.get("/api/v1/files")).status()).toBe(403);
+  await page.getByRole("button", { name: "Limited access" }).click();
+  await page.getByLabel(`Password for ${admin.username}`).fill(admin.password);
+  await page.getByRole("button", { name: "Authenticate" }).click();
   await expect(
-    page.getByRole("cell", { name: "viewer", exact: true }).first(),
+    page.getByRole("button", { name: "Administrative access" }),
   ).toBeVisible();
-  // A second browser identity has no write permissions, even with its own valid CSRF token.
-  const reader = await context
-    .browser()!
-    .newContext({ baseURL: "http://127.0.0.1:8085" });
-  const p = await reader.newPage();
-  await p.goto("/");
-  await p.getByLabel("Username", { exact: true }).fill("viewer");
-  await p
-    .getByLabel("Password", { exact: true })
-    .fill("viewer-long-passphrase");
-  await p.getByRole("button", { name: "Sign in", exact: true }).click();
-  await expect(
-    p.getByRole("heading", { name: "Overview", exact: true }),
-  ).toBeVisible();
-  await p.getByRole("link", { name: "Users", exact: true }).click();
-  await expect(
-    p.getByRole("button", { name: "Create user", exact: true }),
-  ).toHaveCount(0);
-  const forbidden = await p.evaluate(async () => {
-    const me = await (await fetch("/api/v1/auth/me")).json();
-    return (
-      await fetch("/api/v1/settings", {
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/json",
-          "X-CSRF-Token": me.csrf,
-        },
-        body: JSON.stringify({ sample_seconds: 3, retention_days: 2 }),
-      })
-    ).status;
-  });
-  expect(forbidden).toBe(403);
-  await reader.close();
+  expect((await page.request.get("/api/v1/files")).status()).toBe(200);
+
   // An authenticated WebSocket refuses a forged Origin and an unauthenticated socket.
   const wsStatus = await page.request.get("/api/v1/ws/metrics", {
     headers: {
@@ -240,22 +301,17 @@ test("setup, live metrics, files, OS inventory, authorization, and logout", asyn
     page.getByRole("heading", { name: "Monitoring", exact: true }),
   ).toBeVisible();
   await page.screenshot({
-    path: resolve(import.meta.dirname, "../../docs/screenshots/mobile.png"),
+    path: resolve(screenshots, "mobile.png"),
     fullPage: true,
   });
-  await page.locator(".user-menu summary").click();
-  await page.getByRole("button", { name: "Sign out" }).click();
-  await expect(
-    page.getByRole("heading", { name: "Welcome back" }),
-  ).toBeVisible();
+  await signOut(page);
   expect((await page.request.get("/api/v1/users")).status()).toBe(401);
-  await page.getByLabel("Username", { exact: true }).fill("admin");
-  await page
-    .getByLabel("Password", { exact: true })
-    .fill("e2e-rotated-passphrase");
-  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  // The administrative choice is remembered for the next sign-in.
+  await page.goto("/");
+  await expect(page.getByRole("checkbox")).toBeChecked();
+  await signIn(page, admin, true);
   await expect(
-    page.getByRole("heading", { name: "Monitoring", exact: true }),
+    page.getByRole("button", { name: "Administrative access" }),
   ).toBeVisible();
   expect(failures).toEqual([]);
 });

@@ -23,7 +23,7 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState::initialize(config).await?;
     linuxpilot::modules::monitoring::start(state.clone());
     let listener = tokio::net::TcpListener::bind(bind).await?;
-    tracing::info!(%bind,"LinuxPilot listening; initial setup token is in data_dir/setup-token");
+    tracing::info!(%bind, helper = %state.config.helper_socket.display(), "LinuxPilot listening; sign in with a Linux account");
     axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),

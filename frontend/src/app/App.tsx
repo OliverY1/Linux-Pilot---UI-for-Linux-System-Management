@@ -23,7 +23,7 @@ import {
   Radio,
 } from "lucide-react";
 import { api, ApiError, setCsrf } from "../services/api";
-import type { Auth } from "../types/api";
+import type { Auth, AuthStatus } from "../types/api";
 import { AuthPage } from "../features/auth";
 const Dashboard = lazy(() =>
   import("../features/dashboard").then((m) => ({ default: m.Dashboard })),
@@ -43,6 +43,7 @@ import { Button } from "../components/ui/button";
 import { SessionContext } from "./context";
 import { ActionsProvider } from "../components/dialog";
 import { Sidebar, groups } from "./navigation";
+import { AccessSwitch } from "./access";
 import { useLiveMetrics } from "../hooks/metrics";
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -59,15 +60,16 @@ const queryClient = new QueryClient({
 function Session() {
   const [generation, setGeneration] = useState(0),
     client = useQueryClient();
-  const status = useQuery({
-    queryKey: ["auth-status", generation],
-    queryFn: () => api<{ setup_required: boolean }>("/auth/status"),
-    retry: false,
-  });
   const me = useQuery({
     queryKey: ["me", generation],
     queryFn: () => api<Auth>("/auth/me"),
-    enabled: status.data?.setup_required === false,
+    retry: false,
+  });
+  const signedOut = me.error instanceof ApiError && me.error.status === 401;
+  const status = useQuery({
+    queryKey: ["auth-status", generation],
+    queryFn: () => api<AuthStatus>("/auth/status"),
+    enabled: signedOut,
     retry: false,
   });
   function refresh() {
@@ -75,14 +77,16 @@ function Session() {
     client.clear();
     setGeneration((g) => g + 1);
   }
-  if (status.isPending) return <Loading />;
-  if (status.error)
-    return <Failure error={status.error} retry={() => void status.refetch()} />;
-  if (!status.data.setup_required && me.isPending) return <Loading />;
-  if (me.error && (!(me.error instanceof ApiError) || me.error.status !== 401))
+  if (me.isPending) return <Loading />;
+  if (me.error && !signedOut)
     return <Failure error={me.error} retry={() => void me.refetch()} />;
-  if (status.data.setup_required || !me.data)
-    return <AuthPage setup={status.data.setup_required} onSuccess={refresh} />;
+  if (!me.data)
+    return (
+      <AuthPage
+        helperAvailable={status.data?.helper_available ?? true}
+        onSuccess={refresh}
+      />
+    );
   setCsrf(me.data.csrf);
   return (
     <SessionContext.Provider value={{ auth: me.data, refresh }}>
@@ -170,6 +174,7 @@ function Layout({ auth, refresh }: { auth: Auth; refresh: () => void }) {
             >
               {theme === "dark" ? <Sun size={17} /> : <Moon size={17} />}
             </Button>
+            <AccessSwitch />
             <details className="user-menu">
               <summary>
                 <span className="avatar">
@@ -180,7 +185,7 @@ function Layout({ auth, refresh }: { auth: Auth; refresh: () => void }) {
               <div className="user-dropdown">
                 <p>
                   <UserRound size={16} />
-                  {auth.role.replaceAll("_", " ")}
+                  Linux account · UID {auth.uid}
                 </p>
                 <Button variant="ghost" onClick={() => void logout()}>
                   <LogOut size={15} />
@@ -269,8 +274,8 @@ function Layout({ auth, refresh }: { auth: Auth; refresh: () => void }) {
         <footer>
           LinuxPilot{" "}
           <span>
-            Native Linux administration · Application permissions enforced by
-            the server
+            Native Linux administration · Linux accounts and sudo membership,
+            enforced by the server
           </span>
         </footer>
       </div>

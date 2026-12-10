@@ -7,6 +7,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libpam0g-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -28,7 +29,11 @@ jobs:
       - run: npm run build --prefix frontend
       - run: cargo build --workspace --locked
       - run: npx --prefix frontend playwright install --with-deps chromium
+      # Signs in with two throwaway Linux accounts and runs the helper as root;
+      # only acceptable on a disposable runner.
       - run: npm run test:e2e --prefix frontend
+        env:
+          LINUXPILOT_E2E_SYSTEM: "1"
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -43,6 +48,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libpam0g-dev dpkg-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:

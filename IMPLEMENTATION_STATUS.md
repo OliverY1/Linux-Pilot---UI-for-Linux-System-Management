@@ -1,19 +1,20 @@
 # Implementation status
 
-LinuxPilot 0.1.1 is an **incomplete, security-sensitive development release**.
-It does not yet satisfy the full product definition of done. Updated 2026-12-07.
+LinuxPilot 0.2.0 is an **incomplete, security-sensitive development release**.
+It does not yet satisfy the full product definition of done. Updated 2026-12-10.
+
+> **0.2.0 was verified on one Debian 13 (trixie, amd64) server on 2026-12-10.**
+> It replaces application accounts with Linux account sign-in. See
+> [Linux account sign-in](#linux-account-sign-in-020) for exactly what ran.
+> arm64, Ubuntu, upgrades from 0.1.x and removal/purge are still untested.
 
 ## Completed and verified
 
 - Native Rust workspace; unprivileged Axum API and compiled React SPA; SQLite
   schema with embedded, versioned/checksummed SQLx migrations.
-- Initial administrator setup requiring a private one-time local token;
-  Argon2id passwords; login/logout; hashed session tokens; 12-hour expiration.
-- Backend granular role checks, Origin and CSRF checks, HttpOnly SameSite cookies,
-  configurable Secure cookies, rate limits, security headers, session revocation.
-- Application account creation/access changes with self-modification and last
-  administrator protection, plus self-service password change (`PUT /auth/password`)
-  requiring current-password verification. Account/password changes revoke prior sessions.
+- Hashed session tokens with 12-hour expiration, Origin and CSRF checks, HttpOnly
+  SameSite cookies, configurable Secure cookies, rate limits, security headers and
+  session revocation (verified in 0.1.1; sign-in itself changed in 0.2.0).
 - One shared real sysinfo collector, bounded metrics broadcast, authenticated
   WebSocket, permission/session revalidation, historical SQLite samples/retention,
   and `/etc/passwd` UID-to-username mapping on process snapshots.
@@ -28,20 +29,26 @@ It does not yet satisfy the full product definition of done. Updated 2026-12-07.
   storage, installed dpkg package search/metadata (`dpkg-query -s`), unprivileged
   `apt-get -s` update classification and transaction previews, and selected
   main-file SSH directives.
+- File manager (0.2.0): Columns/Icons/List views, keyboard navigation, type-ahead,
+  fuzzy filter, preview pane (text and images), context menus, copy/cut/paste,
+  drag-and-drop moves and uploads, pinned folders, a text editor with Ctrl+S and
+  conflict reload, and the existing mode/owner/ACL editors. Design after Strata;
+  no Strata code. Covered by Vitest component tests and by the browser workflow
+  against an installed server (create, edit, reopen, copy/paste, delete, folders,
+  filter, Columns/List views, preview, mode and ACL dialogs).
 - Capability-confined file listing, regular UTF-8 reading/atomic writing up to
   1 MiB with SHA-256 edit conflict detection, directory creation, rename/move,
   copy, delete (files/symlinks/empty dirs), raw upload/download, `getfacl` ACL
   inspection, mode/UID/GID inspection, and mode/ownership/ACL editors.
-- Persistent monitoring settings, sanitized configuration/roles/accounts JSON
+- Persistent monitoring settings, sanitized configuration JSON
   export (`GET /settings/export`), own session inventory (`current` indicator) and
   revocation, audit events, durable `operation_jobs` ledger (`GET /jobs`,
   `GET /jobs/{id}`) with bounded background worker (`POST /operations/async`) and
   startup crash recovery, deterministic explained security guidance and
   privileged-account inventory.
-- Independent helper authorization/validation: peer uid, root-owned per-actor
-  grants, safe policy ancestors, root-parented managed root, exact service allowlist,
-  bounded messages, serialized operations, and Unix socket IPC integration tests.
-  Installation grants nothing.
+- Helper validation: peer uid, safe policy ancestors, root-parented managed root,
+  exact service allowlist, bounded messages, serialized operations, and Unix socket
+  IPC integration tests (0.1.1; authorization changed in 0.2.0).
 - Helper `chmod`, `chown`, `set_acl` (via pinned `/proc/self/fd` descriptors), and
   regular-user `.ssh/authorized_keys` lifecycle tested against owned temporary
   fixtures; symlinks and multiple hard links rejected. pidfd signal worker tested
@@ -51,21 +58,49 @@ It does not yet satisfy the full product definition of done. Updated 2026-12-07.
 - MIT license, architecture/API/security/developer/install/configuration/testing/
   troubleshooting/release/dependency documentation; systemd/deb/CI sources.
 
-## Local OS authorization tooling added
+## Linux account sign-in (0.2.0)
 
-- `scripts/authorize-admin.py`, packaged as `/usr/sbin/linuxpilot-authorize`, lets
-  an OS administrator grant/revoke supported helper operations for an application
-  administrator. It does not change login usernames or run the HTTP server as root.
-- Root-only policy updates validate identity/role, ownership, file-root ancestors,
-  service allowlists and typed permission names. Other actors' grants are retained;
-  private recovery copies and rollback on failed helper activation are provided.
-- SQLite metadata reads run in a separate process under the service uid/gid with
-  no supplementary groups. Password hashes, sessions and setup tokens are not read.
-- Ten safe Python tests passed using temporary files/DBs and mocked systemctl;
-  real root activation still requires local sudo authentication and an existing
-  application administrator. Neither condition was available for agent activation.
-- The earlier suggested `root` login-name change was reverted after clarification:
-  the requested behavior is privileged system administration, not an account rename.
+Built and tested on Debian 13 (amd64) on 2026-12-10:
+
+- Sign-in with Linux accounts through PAM (`/etc/pam.d/linuxpilot`), done by the
+  helper in a short-lived child process. Regular accounts only (UID 1000–65533
+  with a login shell); root and system accounts are refused like a wrong password.
+- Limited access for everyone; administrative access for members of `sudo`
+  (configurable `admin_groups`) after entering the password again, as in cockpit.
+  The helper issues in-memory tokens and checks live group membership on every
+  operation; the API revalidates every 30 seconds and keeps tokens in memory only.
+- "Server administrator" switch on the Users page (`set_administrator`, via
+  `gpasswd`); no self-removal; generic group operations refuse administrator
+  groups, now including Ubuntu's `admin`.
+- Queued jobs are authorized again when they start, not only when queued.
+- Migration `0003_linux_accounts.sql` drops application accounts, roles and all
+  sessions. The setup token, `PUT /auth/password`, `/accounts` and the
+  `linuxpilot-authorize` CLI are removed; `[[grants]]` in the helper policy are
+  ignored with a warning. The package now enables and starts the helper.
+What ran, on Debian 13 with `libpam0g-dev` and Rust 1.100:
+
+- `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`
+  and `cargo test --workspace` (47 tests, including the helper tests as root);
+  `Cargo.lock` refreshed after removing `argon2`.
+- Prettier, TypeScript, Vitest (28 tests), the Vite build and the Python contract
+  checks.
+- `scripts/build-deb.sh`, then installing and reinstalling the package with
+  `apt-get`: both services start, the helper socket is `root:linuxpilot 0660`,
+  the API listens on `127.0.0.1:8080` only.
+- Refused sign-ins (wrong password, root, `nobody`, unknown user) all fail the
+  same way after the same delay; a foreign `Origin` is refused.
+- The browser workflow (`npm run test:e2e:remote`) with two throwaway accounts:
+  limited access, administrative access for a `sudo` member, a real `gpasswd`
+  administrator change and back, metrics, OS inventory, the file manager,
+  permissions, settings and sign-out.
+
+Bugs found and fixed by these runs: `.ssh` ownership failed as root (the
+directory was opened `O_PATH`, so `fchown` returned `EBADF`); a fresh install did
+not start the API; a click in the file list scrolled the page, so double clicks
+missed and context menus closed at once.
+
+Not yet run: `LINUXPILOT_E2E_SYSTEM=1 npm run test:e2e` (the self-contained CI
+variant), arm64, Ubuntu, upgrades from 0.1.x, removal and purge.
 
 ## Partially implemented / not root-integration verified
 
@@ -79,8 +114,8 @@ It does not yet satisfy the full product definition of done. Updated 2026-12-07.
   (requires running the opt-in harness inside a disposable VM).
 - Process signal dispatch pins PID/start time and drops to target uid for delivery;
   root helper uid-dropping path still needs disposable integration verification.
-- File permission UI is connected, but a helper grant is required for actual
-  privileged use; no production fixture claims are made.
+- File permission UI is connected and requires administrative access; no
+  production fixture claims are made.
 - UFW status and Docker container inventory work only if installed/readable by
   the API's OS identity. No docker or journal group membership is installed.
 - SSH directives are not effective configuration; timer inventory is loaded units
@@ -92,8 +127,7 @@ It does not yet satisfy the full product definition of done. Updated 2026-12-07.
 
 ## Missing functionality
 
-- OS user home-directory migration; editable/custom roles; application password
-  recovery, MFA and per-operation step-up re-auth.
+- OS user home-directory migration; second factors and one-time codes at sign-in.
 - Recursive file/permission/ACL changes, validated sudo policies, and file
   revision history.
 - Job-progress WebSocket streaming (queued jobs use polling via `/jobs/{id}`).
@@ -106,7 +140,7 @@ It does not yet satisfy the full product definition of done. Updated 2026-12-07.
 - Generated OpenAPI/TypeScript contracts; current contracts are hand maintained.
 - Fresh Debian/Ubuntu and ARM64/Raspberry Pi OS installation/integration matrix.
 
-## Tests and checks performed
+## Tests and checks performed (0.1.1)
 
 - `cargo fmt --all --check`: passed.
 - `cargo clippy --workspace --all-targets -- -D warnings`: passed.
@@ -130,36 +164,24 @@ It does not yet satisfy the full product definition of done. Updated 2026-12-07.
 - No real host users/groups/firewall/SSH/disks/services were modified. Tests signal
   only a spawned owned sleep fixture and change modes only in temporary file roots.
 
-## Initial-setup diagnostic improvement
-
-- Confirmed that the old development token is rejected by the installed system
-  service with the reported generic permission error; the two installations have
-  separate bootstrap tokens. No real account was created by that diagnostic.
-- Version 0.1.1 contains the setup diagnostic/whitespace fix and local root-grant
-  tooling. It has a new package version so package managers recognize the update.
-- Setup failures now use `invalid_setup_token`, record a secret-free audit event,
-  and trim only the bootstrap token's surrounding copied whitespace. Password
-  whitespace is preserved. Newly created token files include a terminal newline.
-- The setup form distinguishes package/source token locations and Linux passwords.
-  Backend and component regression coverage checks these behaviors. Deployment of
-  the installed root-owned binaries/assets still requires local sudo authentication.
-
 ## Known limitations and security assumptions
 
 - No independent audit or production readiness claim. Keep access private.
-- API compromise can exercise installed helper grants by impersonating application
-  actors. These grants limit operations; they do not establish end-user presence.
+- API compromise exposes passwords as they are typed and the administrative tokens
+  of sessions open at that moment. Without such a token it cannot run root
+  operations.
 - Debian uid/gid and known privileged-group heuristics are not complete NSS/sudo
   policy analysis. Custom privilege arrangements require OS-administrator review.
 - OS tools/PAM/NSS are trusted dependencies. Password memory is not guaranteed
   zeroized. Passwords/tokens/file contents are excluded from audit logs.
-- File writes replace ownership/mode with private API-owned files; SHA-256
+- File writes replace ownership/mode with private API-owned files, which also
+  drops modes, owners and ACLs set through the helper on the same file; SHA-256
   conflict detection catches concurrent edits, though no file revision rollback
   exists. Managed roots must exclude secrets and executables.
 - Journal/process visibility is OS-limited. Some hardware data are unavailable.
 - Rate limiting uses direct peer IP; reverse proxy users share its bucket.
 - Audit lives in the mutable application DB and expires after 90 days. It is not
-  tamper-proof. Backups contain password hashes/session material and need protection.
+  tamper-proof. Backups contain session material and need protection.
 - Installed managed files use `/srv/linuxpilot/files`, under a root-owned parent.
   Helper policy rejects symlink roots and writable/non-root-owned ancestors.
 - The native package currently requires glibc >=2.39 (derived from this build);
@@ -167,8 +189,9 @@ It does not yet satisfy the full product definition of done. Updated 2026-12-07.
 
 ## Exact next tasks
 
-1. Run disposable amd64/arm64 Debian/Ubuntu VM install/upgrade/remove/purge tests;
-   verify dedicated identities, sandbox, setup token, data preservation and backups.
+1. Run disposable amd64/arm64 Debian/Ubuntu VM install/upgrade/remove/purge
+   tests; verify identities, sandbox,
+   PAM sign-in, data preservation and backups.
 2. Execute `scripts/disposable-privileged-test.sh` inside a disposable VM snapshot
    to verify root helper mutations, uid-dropped signals, and service allowlists.
 3. Complete home-directory migration adapters and full configuration restore
@@ -178,5 +201,5 @@ It does not yet satisfy the full product definition of done. Updated 2026-12-07.
 5. Implement timed rollback and recovery confirmation for firewall/network/SSH.
 6. Finish typed user scheduling and Docker capability policy; implement terminal
    only after restricted OS identity mapping and session lifecycle tests exist.
-7. Add configurable roles, password recovery/MFA/step-up, generated contracts,
+7. Add second-factor sign-in, generated contracts,
    configuration backup/restore, external audit sink and signed release tooling.

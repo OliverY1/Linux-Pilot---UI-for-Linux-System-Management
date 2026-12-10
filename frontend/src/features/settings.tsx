@@ -1,25 +1,15 @@
-import { useId, useState, type FormEvent } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  Download,
-  Eye,
-  EyeOff,
-  KeyRound,
-  Plus,
-  Save,
-  ShieldCheck,
-  UserRound,
-} from "lucide-react";
-import { api, mutate, setCsrf } from "../services/api";
+import { useState, type FormEvent } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { Download, Save, ShieldCheck, UserRound } from "lucide-react";
+import { api, mutate } from "../services/api";
 import type {
   Settings as AppSettings,
-  Account,
   Audit,
   OperationJob,
   JsonValue,
   Capabilities,
 } from "../types/api";
-import { Allowed, useAllowed, useSession } from "../app/context";
+import { useAllowed, useSession } from "../app/context";
 import { useActions, Modal } from "../components/dialog";
 import { Button } from "../components/ui/button";
 import {
@@ -40,23 +30,22 @@ export function Settings() {
   });
   const { auth, refresh } = useSession(),
     { notify } = useActions();
-  const client = useQueryClient();
-  const passwordFormId = useId();
   const [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
-    [revoke, setRevoke] = useState(false),
-    [pwOpen, setPwOpen] = useState(false),
-    [pwError, setPwError] = useState(""),
-    [showCurrent, setShowCurrent] = useState(false),
-    [showNew, setShowNew] = useState(false);
+    [revoke, setRevoke] = useState(false);
   const canManage = useAllowed("settings.manage"),
-    canExport = useAllowed("accounts.manage") && useAllowed("audit.read");
+    canExport = canManage && useAllowed("audit.read");
   const sessions = useQuery({
     queryKey: ["sessions"],
     queryFn: () =>
-      api<{ created_at: number; expires_at: number; current: boolean }[]>(
-        "/sessions",
-      ),
+      api<
+        {
+          created_at: number;
+          expires_at: number;
+          current: boolean;
+          administrative: boolean;
+        }[]
+      >("/sessions"),
   });
   if (q.isPending) return <Loading />;
   if (q.error) return <Failure error={q.error} />;
@@ -89,33 +78,6 @@ export function Settings() {
       refresh();
     } catch (e) {
       setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-  async function updatePassword(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    setBusy(true);
-    setPwError("");
-    const f = new FormData(e.currentTarget);
-    try {
-      const res = await mutate<{ csrf: string }>(
-        "/auth/password",
-        {
-          current_password: String(f.get("current_password") ?? ""),
-          new_password: String(f.get("new_password") ?? ""),
-        },
-        "PUT",
-      );
-      setCsrf(res.csrf);
-      setPwOpen(false);
-      setShowCurrent(false);
-      setShowNew(false);
-      notify("Password updated and previous sessions revoked.");
-      await client.invalidateQueries({ queryKey: ["sessions"] });
-      await client.invalidateQueries({ queryKey: ["me"] });
-    } catch (err) {
-      setPwError((err as Error).message);
     } finally {
       setBusy(false);
     }
@@ -195,17 +157,25 @@ export function Settings() {
       <section className="panel settings-panel">
         <h3>
           <UserRound size={17} />
-          Your application identity
+          Your Linux account
         </h3>
         <p>
-          {auth.username} <Badge>{auth.role.replaceAll("_", " ")}</Badge>
+          {auth.username}{" "}
+          <Badge tone={auth.administrator ? "good" : "neutral"}>
+            {auth.administrator ? "Administrative access" : "Limited access"}
+          </Badge>
         </p>
         <p className="muted">
-          OS helper actor ID: <code>{auth.id}</code>
+          UID {auth.uid}.{" "}
+          {auth.can_administer
+            ? "This account is a server administrator (a member of the sudo group). Turn administrative access on or off from the top bar."
+            : "This account is not a server administrator. An administrator can grant that on the Users page."}{" "}
+          Change your password with <code>passwd</code> over SSH or on the
+          console; LinuxPilot uses the operating system&apos;s accounts.
         </p>
         <p>
           {sessions.data
-            ? `${sessions.data.length} active application session${sessions.data.length === 1 ? "" : "s"}${sessions.data.some((s) => s.current) ? " (including this browser)" : ""}`
+            ? `${sessions.data.length} active session${sessions.data.length === 1 ? "" : "s"} for ${auth.username}${sessions.data.some((s) => s.current) ? " (including this browser)" : ""}`
             : "Session inventory unavailable"}
           . Sessions expire after 12 hours.
         </p>
@@ -213,28 +183,12 @@ export function Settings() {
           <Button
             type="button"
             variant="outline"
-            onClick={() => {
-              setPwError("");
-              setShowCurrent(false);
-              setShowNew(false);
-              setPwOpen(true);
-            }}
-          >
-            <KeyRound size={15} />
-            Change password
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
             onClick={() => setRevoke(true)}
           >
-            Revoke all my sessions
+            Sign out everywhere
           </Button>
         </div>
       </section>
-      <Allowed permission="accounts.manage">
-        <Accounts />
-      </Allowed>
       <section className="panel settings-panel">
         <h3>Capability status</h3>
         <p className="muted">{caps.data?.privileged_operations}</p>
@@ -252,281 +206,20 @@ export function Settings() {
         )}
       </section>
       <Modal
-        open={pwOpen}
-        onOpenChange={(open) => {
-          if (!open && !busy) {
-            setPwOpen(false);
-            setPwError("");
-          }
-        }}
-        title="Change application password"
-        description="Verify your current password to set a new LinuxPilot password. All prior sessions are revoked."
-      >
-        <form onSubmit={updatePassword}>
-          {pwError && <Notice kind="error">{pwError}</Notice>}
-          <div className="field-group">
-            <label htmlFor={`${passwordFormId}-current`}>
-              Current password
-            </label>
-            <div className="password-row">
-              <input
-                id={`${passwordFormId}-current`}
-                name="current_password"
-                type={showCurrent ? "text" : "password"}
-                required
-                maxLength={256}
-                autoComplete="current-password"
-                enterKeyHint="next"
-              />
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                aria-pressed={showCurrent}
-                aria-label={
-                  showCurrent
-                    ? "Hide current password"
-                    : "Show current password"
-                }
-                onClick={() => setShowCurrent((v) => !v)}
-              >
-                {showCurrent ? <EyeOff size={15} /> : <Eye size={15} />}
-              </Button>
-            </div>
-          </div>
-          <div className="field-group">
-            <label htmlFor={`${passwordFormId}-new`}>New password</label>
-            <small id={`${passwordFormId}-hint`} className="muted">
-              Use 12 to 256 bytes with a unique passphrase.
-            </small>
-            <div className="password-row">
-              <input
-                id={`${passwordFormId}-new`}
-                name="new_password"
-                type={showNew ? "text" : "password"}
-                required
-                minLength={12}
-                maxLength={256}
-                autoComplete="new-password"
-                enterKeyHint="done"
-                aria-describedby={`${passwordFormId}-hint`}
-              />
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                aria-pressed={showNew}
-                aria-label={showNew ? "Hide new password" : "Show new password"}
-                onClick={() => setShowNew((v) => !v)}
-              >
-                {showNew ? <EyeOff size={15} /> : <Eye size={15} />}
-              </Button>
-            </div>
-          </div>
-          <div className="form-actions">
-            <Button
-              type="button"
-              variant="outline"
-              disabled={busy}
-              onClick={() => setPwOpen(false)}
-            >
-              Cancel
-            </Button>
-            <Button type="submit" disabled={busy}>
-              <KeyRound size={15} />
-              {busy ? "Updating…" : "Update password"}
-            </Button>
-          </div>
-        </form>
-      </Modal>
-      <Modal
         open={revoke}
         onOpenChange={setRevoke}
-        title="Revoke all sessions"
-        description="This signs you out on every browser immediately. You will need your password to sign in again."
+        title="Sign out everywhere"
+        description="This ends every LinuxPilot session of your Linux account, including administrative access, on every browser."
       >
         <Button
           variant="destructive"
           disabled={busy}
           onClick={() => void revokeAll()}
         >
-          Revoke sessions and sign out
+          Sign out everywhere
         </Button>
       </Modal>
     </>
-  );
-}
-function Accounts() {
-  const q = useQuery({
-      queryKey: ["accounts"],
-      queryFn: () => api<Account[]>("/accounts"),
-    }),
-    client = useQueryClient(),
-    { notify } = useActions(),
-    { auth } = useSession();
-  const [open, setOpen] = useState(false),
-    [edit, setEdit] = useState<Account | null>(null),
-    [error, setError] = useState(""),
-    [busy, setBusy] = useState(false);
-  async function submit(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    const f = new FormData(e.currentTarget);
-    setBusy(true);
-    setError("");
-    try {
-      if (edit)
-        await mutate(
-          `/accounts/${encodeURIComponent(edit.id)}`,
-          { role: f.get("role"), disabled: f.get("disabled") === "on" },
-          "PUT",
-        );
-      else
-        await mutate("/accounts", {
-          username: f.get("username"),
-          password: f.get("password"),
-          role: f.get("role"),
-        });
-      setOpen(false);
-      setEdit(null);
-      notify(
-        "Application account saved. Existing sessions for changed accounts were revoked.",
-      );
-      await client.invalidateQueries({ queryKey: ["accounts"] });
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <section>
-      <div className="section-toolbar">
-        <div>
-          <h3>Application accounts</h3>
-          <p className="muted">
-            These accounts sign in to LinuxPilot. They do not create Linux
-            users.
-          </p>
-        </div>
-        <Button
-          onClick={() => {
-            setOpen(true);
-            setError("");
-          }}
-        >
-          <Plus size={15} />
-          Add account
-        </Button>
-      </div>
-      {q.isPending ? (
-        <Loading />
-      ) : q.error ? (
-        <Failure error={q.error} />
-      ) : (
-        <DataTable
-          rows={q.data}
-          label="application accounts"
-          columns={[
-            { key: "username", label: "Username" },
-            { key: "role", label: "Role" },
-            {
-              key: "disabled",
-              label: "Access",
-              render: (u) => (
-                <Badge tone={u.disabled ? "warn" : "good"}>
-                  {u.disabled ? "Disabled" : "Active"}
-                </Badge>
-              ),
-            },
-            {
-              key: "id",
-              label: "OS helper actor ID",
-              render: (u) => <code>{u.id}</code>,
-            },
-            {
-              key: "actions",
-              label: "Actions",
-              render: (u) => (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={u.id === auth.id}
-                  onClick={() => {
-                    setEdit(u);
-                    setOpen(true);
-                    setError("");
-                  }}
-                >
-                  Edit access
-                </Button>
-              ),
-            },
-          ]}
-        />
-      )}
-      <Modal
-        open={open}
-        onOpenChange={(v) => {
-          if (!v && !busy) {
-            setOpen(false);
-            setEdit(null);
-          }
-        }}
-        title={edit ? `Edit ${edit.username}` : "Add application account"}
-        description={
-          edit
-            ? "Changing access revokes this account’s sessions. The last administrator is protected."
-            : "Application roles never create OS helper grants."
-        }
-      >
-        <form onSubmit={submit}>
-          {error && <Notice kind="error">{error}</Notice>}
-          {!edit && (
-            <>
-              <label>
-                Username
-                <input
-                  name="username"
-                  required
-                  pattern="[a-z][a-z0-9_\-]{0,31}"
-                />
-              </label>
-              <label>
-                Password
-                <input
-                  name="password"
-                  type="password"
-                  minLength={12}
-                  maxLength={256}
-                  required
-                  autoComplete="new-password"
-                />
-              </label>
-            </>
-          )}
-          <label>
-            Role
-            <select name="role" defaultValue={edit?.role ?? "viewer"}>
-              <option value="viewer">Viewer</option>
-              <option value="operator">Operator</option>
-              <option value="user_manager">User Manager</option>
-              <option value="administrator">Administrator</option>
-            </select>
-          </label>
-          {edit && (
-            <label className="checkbox">
-              <input
-                name="disabled"
-                type="checkbox"
-                defaultChecked={edit.disabled}
-              />
-              Disable application access
-            </label>
-          )}
-          <Button disabled={busy}>{busy ? "Saving…" : "Save account"}</Button>
-        </form>
-      </Modal>
-    </section>
   );
 }
 export function Security() {

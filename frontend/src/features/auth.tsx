@@ -3,11 +3,12 @@ import { Radar, LockKeyhole, ArrowRight, Server } from "lucide-react";
 import { mutate } from "../services/api";
 import { Button } from "../components/ui/button";
 import { Notice } from "../components/common";
+import { prefersAdministrative, rememberAdministrative } from "../app/access";
 export function AuthPage({
-  setup,
+  helperAvailable = true,
   onSuccess,
 }: {
-  setup: boolean;
+  helperAvailable?: boolean;
   onSuccess: () => void;
 }) {
   const [error, setError] = useState(""),
@@ -15,16 +16,16 @@ export function AuthPage({
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const form = new FormData(e.currentTarget);
+    const administrative = form.get("administrative") === "on";
     setBusy(true);
     setError("");
     try {
-      await mutate(setup ? "/auth/setup" : "/auth/login", {
-        username: form.get("username"),
+      await mutate("/auth/login", {
+        username: String(form.get("username") ?? "").trim(),
         password: form.get("password"),
-        ...(setup
-          ? { setup_token: String(form.get("token") ?? "").trim() }
-          : {}),
+        administrative,
       });
+      rememberAdministrative(administrative);
       onSuccess();
     } catch (e) {
       setError((e as Error).message);
@@ -56,7 +57,7 @@ export function AuthPage({
             </span>
             <span>
               <LockKeyhole size={18} />
-              Independent privilege controls
+              Your Linux account, your sudo rights
             </span>
           </div>
         </div>
@@ -65,41 +66,30 @@ export function AuthPage({
       <section className="auth-form">
         <div className="auth-card">
           <span className="badge good">LINUXPILOT / LOCAL ACCESS</span>
-          <h2>{setup ? "Prepare your cockpit" : "Welcome back"}</h2>
+          <h2>Sign in</h2>
           <p className="muted">
-            {setup
-              ? "Create the first application administrator. Linux system accounts stay separate."
-              : "Sign in to your server administration workspace."}
+            Use a Linux account on this server, as you would over SSH.
           </p>
+          {!helperAvailable && (
+            <Notice kind="error">
+              Sign-in is unavailable: the LinuxPilot helper service is not
+              running. Start it on the server with{" "}
+              <code>sudo systemctl start linuxpilot-helper</code>.
+            </Notice>
+          )}
           {error && <Notice kind="error">{error}</Notice>}
           <form onSubmit={submit}>
-            {setup && (
-              <label>
-                Initial setup token
-                <input
-                  aria-label="Initial setup token"
-                  name="token"
-                  type="password"
-                  required
-                  autoComplete="off"
-                />
-                <small>
-                  Installed package: /var/lib/linuxpilot/setup-token. Source
-                  run: data_dir/setup-token (default: var/setup-token). Copy
-                  only the token from the running installation; this is not your
-                  Linux password. The token is removed after setup.
-                </small>
-              </label>
-            )}
             <label>
-              Username
+              User name
               <input
                 name="username"
                 required
                 maxLength={32}
                 pattern="[a-z][a-z0-9_\-]{0,31}"
                 autoComplete="username"
-                autoFocus={!setup}
+                autoCapitalize="none"
+                spellCheck={false}
+                autoFocus
               />
             </label>
             <label>
@@ -109,26 +99,26 @@ export function AuthPage({
                 name="password"
                 type="password"
                 required
-                minLength={setup ? 12 : 1}
                 maxLength={256}
-                autoComplete={setup ? "new-password" : "current-password"}
+                autoComplete="current-password"
               />
-              {setup && (
-                <small>At least 12 bytes. Use a unique passphrase.</small>
-              )}
+            </label>
+            <label className="checkbox">
+              <input
+                type="checkbox"
+                name="administrative"
+                defaultChecked={prefersAdministrative()}
+              />
+              Use administrative access if this account is in the sudo group
             </label>
             <Button disabled={busy} type="submit">
-              {busy
-                ? "Connecting…"
-                : setup
-                  ? "Create administrator"
-                  : "Sign in"}
+              {busy ? "Signing in…" : "Sign in"}
               <ArrowRight size={16} />
             </Button>
           </form>
           <p className="auth-foot">
             <LockKeyhole size={14} />
-            Protected sessions. Everything stays on this server.
+            Checked by PAM on this server. Root cannot sign in.
           </p>
         </div>
       </section>

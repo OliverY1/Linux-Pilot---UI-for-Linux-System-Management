@@ -1,6 +1,6 @@
 {
   "name": "linuxpilot-web",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,7 +9,8 @@
     "test": "vitest run",
     "lint": "tsc --noEmit -p tsconfig.app.json",
     "test:e2e": "playwright test",
-    "format:check": "prettier --check \"src/**/*.{ts,tsx,css}\" \"e2e/**/*.ts\" \"*.ts\" \"*.json\""
+    "format:check": "prettier --check \"src/**/*.{ts,tsx,css}\" \"e2e/**/*.ts\" \"*.ts\" \"*.json\"",
+    "test:e2e:remote": "playwright test -c playwright.remote.config.ts"
   },
   "dependencies": {
     "@radix-ui/react-dialog": "^1.1.15",

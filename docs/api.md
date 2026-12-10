@@ -15,19 +15,51 @@ method/upgrade errors may still use framework responses.
 
 ## Authentication
 
-`GET /auth/status` returns `setup_required`. `POST /auth/setup` takes `username`,
-`password`, `setup_token`; `POST /auth/login` takes `username`, `password`.
+LinuxPilot has no accounts of its own. People sign in with their Linux account,
+and the privileged helper checks the password through PAM (`/etc/pam.d/linuxpilot`).
+Root, system accounts (UID below 1000) and accounts without a login shell are
+refused with the same `authentication_failed` error as a wrong password.
+
+A session starts with **limited access**: read-only views of the system. A member
+of an administrator group (`sudo` by default, see `admin_groups` in the helper
+policy) can turn on **administrative access** by entering their password again,
+like `sudo` or cockpit. The helper then issues a token that the API keeps in memory
+only and revalidates every 30 seconds; removing someone from `sudo` ends their
+administrative access within that time. Root operations are refused without it.
+
+| Method/path | Body | Result |
+| --- | --- | --- |
+| GET /auth/status | None | `authentication: "linux"`, `helper_available` |
+| POST /auth/login | username, password, administrative? | Session cookie; `csrf`, `administrator` |
+| GET /auth/me | None | username, uid, can_administer, administrator, permissions, csrf |
+| POST /auth/administrative | password | `administrator: true`; turns on administrative access |
+| DELETE /auth/administrative | None | `administrator: false`; returns to limited access |
+| POST /auth/logout | None | Ends the session and its administrative access |
+
 Include `Content-Type: application/json` and the exact configured `Origin`.
-A successful response sets an HttpOnly SameSite=Strict session cookie.
-`GET /auth/me` returns `id`, `username`, `role`, `permissions`, `csrf`.
-Use that token as `X-CSRF-Token` on subsequent mutations, including logout.
-`PUT /auth/password` requires `current_password` and `new_password`, verifies the
-current password, revokes all prior sessions for that account, and rotates the
-current session cookie and CSRF token.
-`POST /auth/logout` revokes the current session and clears its cookie.
-Tokens/passwords must never appear in URLs or application logs. An incorrect
-bootstrap token returns `invalid_setup_token` (403), separately from RBAC denial.
-Leading/trailing copied whitespace is ignored for setup tokens only.
+The session cookie is HttpOnly and SameSite=Strict. Use the `csrf` value as
+`X-CSRF-Token` on every later mutation, including logout. Passwords and tokens
+must never appear in URLs or logs.
+
+Sign-in errors: `authentication_failed` (401), `password_expired` (403; change the
+password over SSH or at the console), `account_unavailable` (403; the password was
+right but PAM's account checks refused, for example an expired or locked account),
+`authentication_unsupported` (403; PAM asked for more than one secret, such as a
+one-time code, which the web sign-in cannot answer), `too_many_attempts` (429), `rate_limited`
+(429; login and `POST /auth/administrative` share 8 attempts per minute per client
+address), `helper_unavailable` (503; the helper service is not running).
+Turning on administrative access can also return `not_administrator` (403).
+Routes that need administrative access return `administrative_access_required`
+(403) during limited access; `admin_session_invalid` (403) means the helper no
+longer accepts the session's administrative token and the client should refresh
+`/auth/me`.
+
+Permissions with limited access: `system.read`, `processes.read`, `users.read`,
+`groups.read`, `services.read`, `network.read`, `storage.read`, `packages.read`,
+`ssh.read`, `scheduler.read`, `security.read`. Administrative access adds
+`logs.read`, `files.read`, `files.write`, `permissions.read`, `permissions.manage`,
+`docker.read`, `audit.read`, `settings.manage`, `processes.manage`,
+`services.manage`, `users.create`, `users.modify`, `users.delete`, `groups.manage`.
 
 ## Read routes
 
@@ -37,7 +69,7 @@ Leading/trailing copied whitespace is ignored for setup tokens only.
 | /metrics | system.read | Latest Metrics or null |
 | /metrics/history | system.read | Latest 360 persisted samples, oldest first |
 | /processes | processes.read | Shared collector's process list |
-| /users | users.read | Local passwd inventory without hashes |
+| /users | users.read | Local passwd inventory without hashes, with an `administrator` flag |
 | /users/{username}/ssh-keys | users.modify | Authorized keys for a regular user via helper |
 | /groups | groups.read | Local group inventory without password fields |
 | /services | services.read | Loaded service and timer units via D-Bus |
@@ -53,18 +85,17 @@ Leading/trailing copied whitespace is ignored for setup tokens only.
 | /docker | docker.read | Local engine container inventory, where accessible |
 | /scheduler | scheduler.read | Loaded systemd timers |
 | /security/overview | security.read | Explained deterministic findings, UID 0 accounts |
-| /files?path=. | files.read | Up to 2000 managed-root entries and metadata |
+| /files?path=. | files.read | Up to 2000 entries with name, directory, symlink, size, mode, uid, gid and `modified` (Unix seconds) |
 | /files/content?path=relative | files.read | UTF-8 text up to 1 MiB and SHA-256 digest |
 | /files/download?path=relative | files.read | Raw confined regular file download up to 4 MiB |
 | /files/acl?path=relative | files.read | Regular file POSIX ACL entries via getfacl |
 | /settings | system.read | Configuration and effective monitoring preferences |
-| /settings/export | accounts.manage + audit.read | Sanitized configuration, roles, and accounts JSON export |
-| /accounts | accounts.manage | Application accounts, excluding hashes |
-| /sessions | authenticated | Own active session dates and `current` flag |
+| /settings/export | settings.manage + audit.read | Sanitized configuration and monitoring settings |
+| /sessions | authenticated | Own sessions with `current` and `administrative` flags |
 | /audit | audit.read | Latest 200 audit records |
 | /jobs | audit.read | Latest 100 durable privileged operation jobs |
 | /jobs/{id} | owner or audit.read | Status and result metadata for one job |
-| /capabilities | authenticated | Permissions, actor UUID, disabled capabilities |
+| /capabilities | authenticated | Permissions, username, administrator flags, disabled capabilities |
 
 Log query options: `unit=ssh.service`, `priority=0..7` (that severity and above),
 `since=2026-11-04 12:00:00`, `boot=true`, `cursor=<journal_cursor>`. URL-encode
@@ -76,10 +107,7 @@ return newest-first pages with `next_cursor` and `has_more` for older-entry pagi
 | Method/path | Permission | Body |
 | --- | --- | --- |
 | PUT /settings | settings.manage | sample_seconds (2..60), retention_days (1..30) |
-| PUT /auth/password | authenticated | current_password, new_password (12..256 bytes) |
-| POST /accounts | accounts.manage | username, password (12..256 bytes), role |
-| PUT /accounts/{id} | accounts.manage | role, disabled |
-| DELETE /sessions | authenticated | None; revoke all own sessions |
+| DELETE /sessions | authenticated | None; end all own sessions and their administrative access |
 | POST /files/directory | files.write | path |
 | PUT /files/content | files.write | path, content, confirmed:true, expected_sha256?, create_only? |
 | POST /files/rename | files.write | from, to, confirmed:true |
@@ -88,9 +116,7 @@ return newest-first pages with `next_cursor` and `has_more` for older-entry pagi
 | POST /files/upload | files.write | Query `path`, `confirmed=true`, `overwrite?`; raw body <= 1 MiB |
 | POST /packages/preview | packages.read | action (`upgrade` or `install`), packages (dry-run simulation) |
 
-Roles: viewer, operator, user_manager, administrator. Accounts cannot change
-their own role/disable themselves. Changes revoke target sessions; the last active
-administrator is protected. Custom role editing is not implemented.
+Passwords are changed with the `set_password` operation or on the server itself.
 
 ## Privileged operations
 
@@ -98,8 +124,10 @@ administrator is protected. Custom role editing is not implemented.
 and executes synchronously. `POST /operations/async` accepts the same payload,
 queues the operation into the bounded background worker (`202 Accepted` with
 `job_id`), and updates `operation_jobs` (`GET /jobs/{id}`).
-Both require the listed web permission and a matching root-owned actor grant.
-The helper may reject a target independently. The file path is relative to its
+Both require administrative access. The API sends the session's administrative
+token with the operation; the helper checks that the token is live and that its
+user is still in an administrator group before it runs anything, and again when a
+queued job starts. The helper may reject a target independently. The file path is relative to its
 policy's `file_root`. No arbitrary command field exists.
 
 | operation discriminator | Fields | Permission |
@@ -117,11 +145,17 @@ policy's `file_root`. No arbitrary command field exists.
 | rename_group | name, new_name | groups.manage |
 | delete_group | name | groups.manage |
 | group_member | group, username, add:boolean | groups.manage |
+| set_administrator | username, enabled:boolean | users.modify |
 | service | name, action | services.manage |
 | signal | pid, start_time, signal | processes.manage |
 | chmod | path, mode (integer) | permissions.manage |
 | chown | path, uid, gid | permissions.manage |
 | set_acl | path, entries | permissions.manage |
+
+`set_administrator` adds or removes a regular account from the first
+administrator group with `gpasswd`. People cannot remove their own rights, and
+`group_member` and the group operations refuse administrator groups, so this is the
+only way to change who can turn on administrative access.
 
 Service actions: start, stop, restart, reload, enable, disable; names must end in
 `.service` and be in the OS allowlist. Signals: terminate, kill, hangup. Process

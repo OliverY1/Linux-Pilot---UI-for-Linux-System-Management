@@ -14,6 +14,8 @@ import {
   Trash2,
   CalendarClock,
   KeySquare,
+  ShieldCheck,
+  ShieldOff,
 } from "lucide-react";
 import { api } from "../services/api";
 import type {
@@ -23,7 +25,7 @@ import type {
   Service,
   SshKeyEntry,
 } from "../types/api";
-import { useAllowed, Allowed } from "../app/context";
+import { useAllowed, Allowed, useSession } from "../app/context";
 import { useActions, Modal } from "../components/dialog";
 import { Button } from "../components/ui/button";
 import {
@@ -185,7 +187,8 @@ export function Users() {
     [deleteUser, setDeleteUser] = useState<string | null>(null),
     [removeHome, setRemoveHome] = useState(false);
   const canModify = useAllowed("users.modify"),
-    canDelete = useAllowed("users.delete");
+    canDelete = useAllowed("users.delete"),
+    { auth } = useSession();
   const sshKeys = useQuery({
     queryKey: ["ssh-keys", sshUser],
     queryFn: () =>
@@ -206,7 +209,7 @@ export function Users() {
       title: "Create Linux user",
       target: username,
       consequences:
-        "Create a regular account and home directory with the nologin shell. This does not create a LinuxPilot application account.",
+        "Create a regular account and home directory with the nologin shell. Give it a login shell and a password before it can sign in to LinuxPilot.",
     });
   }
   function modifyUser(e: FormEvent<HTMLFormElement>) {
@@ -247,8 +250,9 @@ export function Users() {
     <>
       <div className="section-toolbar">
         <Notice>
-          Application accounts are managed in Settings. Password hashes are
-          never read or returned.
+          These Linux accounts sign in to LinuxPilot. Server administrators
+          (members of the sudo group) can turn on administrative access.
+          Password hashes are never read or returned.
         </Notice>
         <Allowed permission="users.create">
           <Button onClick={() => setCreate(true)}>
@@ -287,6 +291,20 @@ export function Users() {
               </Badge>
             ),
           },
+          {
+            key: "administrator",
+            label: "Server administrator",
+            value: (u) => (u.administrator ? 1 : 0),
+            render: (u) =>
+              u.administrator ? (
+                <Badge tone="good">
+                  <ShieldCheck size={13} />
+                  Administrator
+                </Badge>
+              ) : (
+                "—"
+              ),
+          },
           { key: "shell", label: "Shell" },
           { key: "home", label: "Home directory" },
           {
@@ -294,6 +312,49 @@ export function Users() {
             label: "Actions",
             render: (u) => (
               <div className="row-actions">
+                <Button
+                  aria-label={
+                    u.administrator
+                      ? `Remove administrator rights from ${u.name}`
+                      : `Make ${u.name} a server administrator`
+                  }
+                  title={
+                    u.name === auth.username && u.administrator
+                      ? "You cannot remove your own administrator rights"
+                      : u.administrator
+                        ? "Remove server administrator rights"
+                        : "Make server administrator"
+                  }
+                  variant="ghost"
+                  size="sm"
+                  disabled={
+                    !canModify ||
+                    u.system ||
+                    (u.administrator && u.name === auth.username)
+                  }
+                  onClick={() =>
+                    confirm({
+                      operation: {
+                        operation: "set_administrator",
+                        username: u.name,
+                        enabled: !u.administrator,
+                      },
+                      title: u.administrator
+                        ? "Remove server administrator"
+                        : "Make server administrator",
+                      target: u.name,
+                      consequences: u.administrator
+                        ? `Remove ${u.name} from the sudo group. Their administrative access in LinuxPilot ends at once; sudo sessions already open on the server are not ended.`
+                        : `Add ${u.name} to the sudo group. They can then use sudo and turn on administrative access in LinuxPilot: full control of this server.`,
+                    })
+                  }
+                >
+                  {u.administrator ? (
+                    <ShieldOff size={15} />
+                  ) : (
+                    <ShieldCheck size={15} />
+                  )}
+                </Button>
                 <Button
                   title="Lock password login; keys and existing sessions remain active"
                   aria-label={`Lock ${u.name}`}

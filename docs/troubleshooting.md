@@ -3,38 +3,40 @@
 **API refuses root:** expected. Run as the normal development user or installed
 `linuxpilot` system identity. Only the separate helper requires root.
 
-**Setup token not visible:** it is stored at `data_dir/setup-token`, mode 0600.
-Read it locally under the correct identity. Successful setup removes it. Restart
-reuses a private existing token when no account exists. Do not print it into logs.
+**“The LinuxPilot helper service is not running”:** sign-in needs the helper.
+Check `systemctl status linuxpilot-helper` and `journalctl -u linuxpilot-helper`.
+It refuses to start when `/etc/linuxpilot/helper.toml` is not root-owned with mode
+0600, when `api_uid` does not match the `linuxpilot` account, or when a parent of
+`file_root` is writable by someone other than root. Its socket must match
+`helper_socket` in the API configuration.
 
-**“You do not have permission for this operation” during initial setup:** older
-builds use this generic error for a mismatched setup token. The installed system
-service uses `/var/lib/linuxpilot/setup-token`, independently of `var/setup-token`
-in a source checkout and `var/e2e/data/setup-token` in tests. Read the installed
-one locally with `sudo awk '1' /var/lib/linuxpilot/setup-token`; the newline helps
-avoid accidentally copying your shell prompt. Paste only the token into the token
-field, and choose an application username/password separately. Do not delete or
-replace the token file; the running service keeps the token loaded in memory.
-New builds report `invalid_setup_token` and trim copied surrounding whitespace.
+**Sign-in fails with the right password:** only regular accounts (UID 1000 or
+higher with a login shell from `/etc/shells`) can sign in; root and service
+accounts are always refused, with the same message as a wrong password. Check
+`journalctl -u linuxpilot-helper` for the reason, and that `/etc/pam.d/linuxpilot`
+exists. After 10 failures within 5 minutes an account name is paused until 5
+minutes after its first failure;
+`pam_faillock` may also have locked the account (`faillock --user NAME`).
+An expired password must be changed over SSH or at the console first.
+
+**“Administrative access” cannot be turned on:** the account must be in `sudo`
+(or another group in `admin_groups`). Add it with `sudo adduser NAME sudo`; no new
+sign-in is needed. Administrative access ends when the API or helper restarts;
+turn it on again from the top bar.
 
 **CSRF/Origin failures:** use the exact configured `public_origin`, including
 scheme/hostname/port. A frontend dev server needs its own origin in the API
-configuration. Login and setup also require Origin. After session revocation,
+configuration. Sign-in also requires Origin. After session revocation,
 sign in again; never disable the guard to work around proxy configuration.
 
 **Secure cookie is not sent:** use HTTPS when secure_cookies=true. TLS terminates
 at a trusted reverse proxy, while the API remains on loopback.
 
-**Privileged helper unavailable/denied:** the service is intentionally disabled
-and grants empty after installation. Check `systemctl status linuxpilot-helper`,
-its journal, API uid, socket mode, root-owned policy mode 0600, actor UUID,
-operation permission and exact service allowlist. Web Administrator is insufficient.
-After initial application setup, use `sudo linuxpilot-authorize --dry-run` and
-then `sudo linuxpilot-authorize` (or `sudo python3 scripts/authorize-admin.py`
-from the source checkout). This requires local sudo authentication; do not share
-your sudo password through a browser or chat. If no account exists, finish the
-setup page first. Service targets require explicit `--service NAME.service`.
-Do not add linuxpilot to sudo or docker to bypass the boundary.
+**Privileged operation denied:** the helper checks every operation itself. Service
+control works only for units listed in `services` in the helper policy, and
+account and group changes refuse root, system and service accounts and privileged
+groups. The helper's journal names the reason. Do not add `linuxpilot` to sudo or
+docker to work around the boundary.
 
 **Network/systemd/journal data unavailable:** verify the OS tools/system D-Bus
 exist and the API identity has appropriate read permission. Empty journals can
@@ -59,10 +61,9 @@ settings. History API output is capped, but retained samples still use disk.
 Audit retention is fixed at 90 days. Never copy a live WAL database without a
 consistent backup procedure. See release guide.
 
-**Forgot administrator password:** recovery UI/CLI is not implemented. Restore a
-known protected backup offline or follow a reviewed maintainer recovery procedure.
-Deleting the database erases application identities/history and is not a routine
-password-reset mechanism.
+**Forgot a password:** LinuxPilot uses Linux passwords. Reset it as for any other
+account (`sudo passwd NAME` over SSH or at the console), or from the Users page
+with another administrator's account.
 
 **Package cannot install on an older distribution:** libc dependency bounds come
 from the actual build. Build on the oldest target distro instead of overriding

@@ -8,8 +8,8 @@ shortcut.
 Use the [development guide](docs/development.md) and [test guide](docs/testing.md).
 Work in complete slices: typed contract, backend permission, helper policy when
 needed, OS adapter, accessible UI, meaningful tests and accurate documentation.
-Application roles and OS grants must remain independent. No arbitrary root
-commands, shell interpolation, unrestricted sudo rules or browser Docker socket.
+Root operations must stay behind the helper's administrative session check. No
+arbitrary root commands, shell interpolation, unrestricted sudo rules or browser Docker socket.
 
 Run formatting, Clippy, Rust tests, frontend component tests and the production
 build. Run the browser workflow for integration changes. Test OS mutation only

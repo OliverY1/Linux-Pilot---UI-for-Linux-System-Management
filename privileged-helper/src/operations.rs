@@ -11,9 +11,14 @@ use std::{
     process::Stdio,
 };
 use tokio::{io::AsyncWriteExt, process::Command};
-const PRIVILEGED_GROUPS: [&str; 11] = [
+/// Groups that grant root or root-equivalent access on Debian and derivatives.
+/// Membership is only changed through the explicit, audited
+/// `set_administrator` operation, never through generic group edits.
+/// `admin` is in Ubuntu's default sudoers and polkit configuration.
+const PRIVILEGED_GROUPS: [&str; 12] = [
     "root",
     "sudo",
+    "admin",
     "wheel",
     "docker",
     "lxd",
@@ -28,7 +33,7 @@ fn check_name(n: &str) -> anyhow::Result<()> {
     anyhow::ensure!(valid_name(n), "Invalid account or group name");
     Ok(())
 }
-fn regular_user_uid(n: &str) -> anyhow::Result<u32> {
+fn regular_user_uid(n: &str, policy: &Policy) -> anyhow::Result<u32> {
     check_name(n)?;
     let p = std::fs::read_to_string("/etc/passwd")?;
     let mut uid = None;
@@ -50,7 +55,7 @@ fn regular_user_uid(n: &str) -> anyhow::Result<u32> {
     let groups = std::fs::read_to_string("/etc/group")?;
     for line in groups.lines() {
         let f: Vec<_> = line.split(':').collect();
-        if f.len() == 4 && PRIVILEGED_GROUPS.contains(&f[0]) {
+        if f.len() == 4 && (PRIVILEGED_GROUPS.contains(&f[0]) || policy.is_admin_group(f[0])) {
             let gid = f[2].parse::<u32>().ok();
             anyhow::ensure!(
                 !(gid.is_some() && gid == primary) && !f[3].split(',').any(|u| u == n),
@@ -60,7 +65,7 @@ fn regular_user_uid(n: &str) -> anyhow::Result<u32> {
     }
     Ok(uid)
 }
-fn regular_user_by_uid(uid: u32) -> anyhow::Result<String> {
+fn regular_user_by_uid(uid: u32, policy: &Policy) -> anyhow::Result<String> {
     anyhow::ensure!(
         (1000..65534).contains(&uid),
         "Only regular user UIDs are permitted"
@@ -77,13 +82,13 @@ fn regular_user_by_uid(uid: u32) -> anyhow::Result<String> {
             }
         })
         .ok_or_else(|| anyhow::anyhow!("Target UID does not exist"))?;
-    regular_user_uid(&name)?;
+    regular_user_uid(&name, policy)?;
     Ok(name)
 }
-fn regular_group_gid(n: &str) -> anyhow::Result<u32> {
+fn regular_group_gid(n: &str, policy: &Policy) -> anyhow::Result<u32> {
     check_name(n)?;
     anyhow::ensure!(
-        !PRIVILEGED_GROUPS.contains(&n),
+        !PRIVILEGED_GROUPS.contains(&n) && !policy.is_admin_group(n),
         "Privileged groups are protected"
     );
     let p = std::fs::read_to_string("/etc/group")?;
@@ -98,7 +103,7 @@ fn regular_group_gid(n: &str) -> anyhow::Result<u32> {
     gid.filter(|v| (1000..65534).contains(v))
         .ok_or_else(|| anyhow::anyhow!("Only regular groups may be changed"))
 }
-fn regular_group_by_gid(gid: u32) -> anyhow::Result<String> {
+fn regular_group_by_gid(gid: u32, policy: &Policy) -> anyhow::Result<String> {
     anyhow::ensure!(
         (1000..65534).contains(&gid),
         "Only regular group GIDs are permitted"
@@ -115,7 +120,7 @@ fn regular_group_by_gid(gid: u32) -> anyhow::Result<String> {
             }
         })
         .ok_or_else(|| anyhow::anyhow!("Target GID does not exist"))?;
-    regular_group_gid(&name)?;
+    regular_group_gid(&name, policy)?;
     Ok(name)
 }
 fn api_primary_gid(api_uid: u32) -> Option<u32> {
@@ -140,8 +145,8 @@ fn api_username(api_uid: u32) -> Option<String> {
         }
     })
 }
-fn regular_user_identity(n: &str) -> anyhow::Result<(u32, u32, PathBuf)> {
-    let uid = regular_user_uid(n)?;
+fn regular_user_identity(n: &str, policy: &Policy) -> anyhow::Result<(u32, u32, PathBuf)> {
+    let uid = regular_user_uid(n, policy)?;
     let p = std::fs::read_to_string("/etc/passwd")?;
     let (gid, home) = p
         .lines()
@@ -192,7 +197,14 @@ fn manage_ssh_keys_in_home(
             }
             SshKeyAction::Add(_) => {
                 home_dir.create_dir(".ssh")?;
-                let dir = home_dir.open_dir(".ssh")?;
+                // A real descriptor: cap-std's open_dir uses O_PATH on Linux,
+                // and fchown on an O_PATH descriptor always fails with EBADF.
+                let dir = home_dir.open_with(
+                    ".ssh",
+                    OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW),
+                )?;
                 use cap_std::fs::PermissionsExt;
                 home_dir.set_permissions(".ssh", cap_std::fs::Permissions::from_mode(0o700))?;
                 if is_root {
@@ -409,22 +421,84 @@ fn open_confined_regular_file(file_root: &Path, path: &str) -> anyhow::Result<ca
     );
     Ok(file)
 }
-pub fn validate(op: &Operation, policy: &Policy) -> anyhow::Result<()> {
+/// The local account (from `/etc/passwd`, which `gpasswd` edits) that the
+/// administrator switch may change: a regular, non-service account.
+fn administrator_candidate(n: &str, policy: &Policy) -> anyhow::Result<(u32, u32)> {
+    check_name(n)?;
+    let passwd = std::fs::read_to_string("/etc/passwd")?;
+    let (uid, gid) = passwd
+        .lines()
+        .find_map(|l| {
+            let f: Vec<_> = l.split(':').collect();
+            (f.len() == 7 && f[0] == n)
+                .then(|| Some((f[2].parse::<u32>().ok()?, f[3].parse::<u32>().ok()?)))
+                .flatten()
+        })
+        .ok_or_else(|| anyhow::anyhow!("Only local accounts can be made server administrators"))?;
+    anyhow::ensure!(
+        (1000..65534).contains(&uid) && uid != policy.api_uid && n != "linuxpilot",
+        "Only regular user accounts can be server administrators"
+    );
+    Ok((uid, gid))
+}
+/// Supplementary members of a group in `/etc/group`, and its gid.
+fn local_group(name: &str) -> anyhow::Result<Option<(u32, Vec<String>)>> {
+    let groups = std::fs::read_to_string("/etc/group")?;
+    Ok(groups.lines().find_map(|l| {
+        let f: Vec<_> = l.split(':').collect();
+        (f.len() == 4 && f[0] == name).then(|| {
+            Some((
+                f[2].parse::<u32>().ok()?,
+                f[3].split(',')
+                    .filter(|m| !m.is_empty())
+                    .map(String::from)
+                    .collect(),
+            ))
+        })?
+    }))
+}
+pub fn validate(op: &Operation, policy: &Policy, actor: &str) -> anyhow::Result<()> {
     op.validate_input().map_err(|e| anyhow::anyhow!(e))?;
     match op {
+        Operation::SetAdministrator { username, enabled } => {
+            let (_, primary_gid) = administrator_candidate(username, policy)?;
+            let group = policy
+                .admin_groups
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("No administrator group is configured"))?;
+            if *enabled {
+                anyhow::ensure!(
+                    local_group(group)?.is_some(),
+                    "The administrator group {group} does not exist"
+                );
+            } else {
+                anyhow::ensure!(
+                    username != actor,
+                    "You cannot remove your own administrator rights"
+                );
+                for g in &policy.admin_groups {
+                    if let Some((gid, _)) = local_group(g)? {
+                        anyhow::ensure!(
+                            gid != primary_gid,
+                            "{g} is this account's primary group; change it on the console"
+                        );
+                    }
+                }
+            }
+        }
         Operation::CreateUser { username } => {
             check_name(username)?;
             anyhow::ensure!(username != "linuxpilot", "Service account is protected");
         }
         Operation::LockUser { username, .. } => {
-            regular_user_uid(username)?;
+            regular_user_uid(username, policy)?;
         }
         Operation::ModifyUser {
             username,
             shell,
             comment,
         } => {
-            regular_user_uid(username)?;
+            regular_user_uid(username, policy)?;
             anyhow::ensure!(
                 shell.is_some() || comment.is_some(),
                 "Specify a shell or comment to update"
@@ -440,7 +514,7 @@ pub fn validate(op: &Operation, policy: &Policy) -> anyhow::Result<()> {
             username,
             expire_date,
         } => {
-            regular_user_uid(username)?;
+            regular_user_uid(username, policy)?;
             if let Some(d) = expire_date {
                 anyhow::ensure!(valid_iso_date(d), "Invalid expiration date");
             }
@@ -448,17 +522,17 @@ pub fn validate(op: &Operation, policy: &Policy) -> anyhow::Result<()> {
         Operation::ListSshKeys { username }
         | Operation::AddSshKey { username, .. }
         | Operation::RemoveSshKey { username, .. } => {
-            regular_user_identity(username)?;
+            regular_user_identity(username, policy)?;
         }
         Operation::DeleteUser { username, .. } => {
-            let uid = regular_user_uid(username)?;
+            let uid = regular_user_uid(username, policy)?;
             anyhow::ensure!(
                 uid != policy.api_uid && uid != unsafe { libc::geteuid() },
                 "Service and helper accounts cannot be deleted"
             );
         }
         Operation::SetPassword { username, password } => {
-            regular_user_uid(username)?;
+            regular_user_uid(username, policy)?;
             anyhow::ensure!(
                 password.len() >= 12
                     && password.len() <= 256
@@ -469,15 +543,15 @@ pub fn validate(op: &Operation, policy: &Policy) -> anyhow::Result<()> {
         Operation::CreateGroup { name } => {
             check_name(name)?;
             anyhow::ensure!(
-                !PRIVILEGED_GROUPS.contains(&name.as_str()),
+                !PRIVILEGED_GROUPS.contains(&name.as_str()) && !policy.is_admin_group(name),
                 "Protected group"
             );
         }
         Operation::RenameGroup { name, new_name } => {
-            regular_group_gid(name)?;
+            regular_group_gid(name, policy)?;
             check_name(new_name)?;
             anyhow::ensure!(
-                !PRIVILEGED_GROUPS.contains(&new_name.as_str()),
+                !PRIVILEGED_GROUPS.contains(&new_name.as_str()) && !policy.is_admin_group(new_name),
                 "Protected target group"
             );
             let groups = std::fs::read_to_string("/etc/group")?;
@@ -487,7 +561,7 @@ pub fn validate(op: &Operation, policy: &Policy) -> anyhow::Result<()> {
             anyhow::ensure!(!exists, "Target group name already exists");
         }
         Operation::DeleteGroup { name } => {
-            let gid = regular_group_gid(name)?;
+            let gid = regular_group_gid(name, policy)?;
             let passwd = std::fs::read_to_string("/etc/passwd")?;
             let in_use = passwd.lines().any(|l| {
                 let f: Vec<_> = l.split(':').collect();
@@ -501,8 +575,8 @@ pub fn validate(op: &Operation, policy: &Policy) -> anyhow::Result<()> {
         Operation::GroupMember {
             group, username, ..
         } => {
-            regular_user_uid(username)?;
-            regular_group_gid(group)?;
+            regular_user_uid(username, policy)?;
+            regular_group_gid(group, policy)?;
         }
         Operation::Service { name, .. } => {
             anyhow::ensure!(
@@ -543,10 +617,10 @@ pub fn validate(op: &Operation, policy: &Policy) -> anyhow::Result<()> {
                 "Use a relative file path without traversal"
             );
             if *uid != policy.api_uid {
-                regular_user_by_uid(*uid)?;
+                regular_user_by_uid(*uid, policy)?;
             }
             if Some(*gid) != api_primary_gid(policy.api_uid) {
-                regular_group_by_gid(*gid)?;
+                regular_group_by_gid(*gid, policy)?;
             }
         }
         Operation::SetAcl { path, entries } => {
@@ -580,12 +654,12 @@ pub fn validate(op: &Operation, policy: &Policy) -> anyhow::Result<()> {
                     match entry.subject_type {
                         AclSubjectType::User => {
                             if api_user.as_deref() != Some(subject.as_str()) {
-                                regular_user_uid(subject)?;
+                                regular_user_uid(subject, policy)?;
                             }
                         }
                         AclSubjectType::Group => {
                             if api_group.as_deref() != Some(subject.as_str()) {
-                                regular_group_gid(subject)?;
+                                regular_group_gid(subject, policy)?;
                             }
                         }
                         AclSubjectType::Mask | AclSubjectType::Other => {
@@ -705,25 +779,90 @@ pub fn command_spec(op: &Operation) -> Option<(&'static str, Vec<String>)> {
         _ => None,
     }
 }
-pub async fn execute(op: Operation, policy: &Policy) -> anyhow::Result<Option<serde_json::Value>> {
-    validate(&op, policy)?;
+/// Run a fixed OS tool with a clean environment and no shell.
+async fn run_tool(path: &str, args: &[String], stdin: Option<String>) -> anyhow::Result<()> {
+    let mut child = Command::new(path)
+        .args(args)
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("LC_ALL", "C")
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    if let Some(input) = stdin {
+        let mut pipe = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("stdin unavailable"))?;
+        let mut bytes = input.into_bytes();
+        let written = pipe.write_all(&bytes).await;
+        bytes.fill(0);
+        written?;
+        drop(pipe);
+    }
+    let status = tokio::time::timeout(std::time::Duration::from_secs(25), child.wait()).await??;
+    anyhow::ensure!(
+        status.success(),
+        "OS command failed; consult the system journal"
+    );
+    Ok(())
+}
+/// `actor` is the Linux account whose administrator token authorized `op`.
+pub async fn execute(
+    op: Operation,
+    policy: &Policy,
+    actor: &str,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    validate(&op, policy, actor)?;
     match &op {
+        Operation::SetAdministrator { username, enabled } => {
+            if *enabled {
+                let group = &policy.admin_groups[0];
+                let already = local_group(group)?.is_some_and(|(_, m)| m.contains(username));
+                if !already {
+                    run_tool(
+                        "/usr/bin/gpasswd",
+                        &["--add".into(), username.clone(), group.clone()],
+                        None,
+                    )
+                    .await?;
+                }
+            } else {
+                for group in &policy.admin_groups {
+                    if local_group(group)?.is_some_and(|(_, m)| m.contains(username)) {
+                        run_tool(
+                            "/usr/bin/gpasswd",
+                            &["--delete".into(), username.clone(), group.clone()],
+                            None,
+                        )
+                        .await?;
+                    }
+                }
+            }
+            return Ok(None);
+        }
         Operation::ListSshKeys { username } => {
-            let (uid, gid, home) = regular_user_identity(username)?;
+            let (uid, gid, home) = regular_user_identity(username, policy)?;
             return manage_ssh_keys_in_home(&home, uid, gid, SshKeyAction::List);
         }
         Operation::AddSshKey {
             username,
             public_key,
         } => {
-            let (uid, gid, home) = regular_user_identity(username)?;
+            let (uid, gid, home) = regular_user_identity(username, policy)?;
             return manage_ssh_keys_in_home(&home, uid, gid, SshKeyAction::Add(public_key));
         }
         Operation::RemoveSshKey {
             username,
             public_key,
         } => {
-            let (uid, gid, home) = regular_user_identity(username)?;
+            let (uid, gid, home) = regular_user_identity(username, policy)?;
             return manage_ssh_keys_in_home(&home, uid, gid, SshKeyAction::Remove(public_key));
         }
         Operation::Chmod { path, mode } => {
@@ -779,11 +918,16 @@ pub async fn execute(op: Operation, policy: &Policy) -> anyhow::Result<Option<se
             anyhow::ensure!(fd >= 0, "pidfd_open unavailable or process missing");
             let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
             let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
-            let uid = status.lines().find_map(|l| {
-                l.strip_prefix("Uid:")
-                    .and_then(|v| v.split_whitespace().next())
-                    .and_then(|v| v.parse::<u32>().ok())
-            });
+            let id_field = |prefix: &str| {
+                status.lines().find_map(|l| {
+                    l.strip_prefix(prefix)
+                        .and_then(|v| v.split_whitespace().next())
+                        .and_then(|v| v.parse::<u32>().ok())
+                })
+            };
+            let uid = id_field("Uid:");
+            let gid = id_field("Gid:")
+                .ok_or_else(|| anyhow::anyhow!("Process group identity unavailable"))?;
             anyhow::ensure!(
                 uid.is_some_and(|u| (1000..65534).contains(&u) && u != policy.api_uid),
                 "Only regular user processes can receive signals"
@@ -821,6 +965,7 @@ pub async fn execute(op: Operation, policy: &Policy) -> anyhow::Result<Option<se
             let mut worker = Command::new(std::env::current_exe()?);
             worker
                 .args(["--signal-worker", &raw_fd.to_string(), &sig.to_string()])
+                .gid(gid)
                 .uid(uid.unwrap())
                 .env_clear()
                 .stdin(Stdio::null())
@@ -847,32 +992,11 @@ pub async fn execute(op: Operation, policy: &Policy) -> anyhow::Result<Option<se
         _ => {}
     }
     let (path, args) = command_spec(&op).ok_or_else(|| anyhow::anyhow!("Unsupported operation"))?;
-    let mut child = Command::new(path)
-        .args(args)
-        .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .env("LC_ALL", "C")
-        .stdin(if matches!(op, Operation::SetPassword { .. }) {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    if let Operation::SetPassword { username, password } = op {
-        let mut stdin = child.stdin.take().unwrap();
-        stdin
-            .write_all(format!("{username}:{password}\n").as_bytes())
-            .await?;
-        drop(stdin);
-    }
-    let status = tokio::time::timeout(std::time::Duration::from_secs(25), child.wait()).await??;
-    anyhow::ensure!(
-        status.success(),
-        "OS command failed; consult the system journal"
-    );
+    let stdin = match op {
+        Operation::SetPassword { username, password } => Some(format!("{username}:{password}\n")),
+        _ => None,
+    };
+    run_tool(path, &args, stdin).await?;
     Ok(None)
 }
 /// Used only by a child after setuid. A caller can never gain signal authority
@@ -912,12 +1036,7 @@ pub fn signal_worker(args: &[String]) -> Option<anyhow::Result<()>> {
 mod tests {
     use super::*;
     fn policy() -> Policy {
-        Policy {
-            api_uid: 991,
-            file_root: "/srv/files".into(),
-            grants: vec![],
-            services: vec!["nginx.service".into()],
-        }
+        crate::authorization::test_policy(991, "/srv/files".into())
     }
     #[test]
     fn validates_without_executing() {
@@ -943,7 +1062,7 @@ mod tests {
                 signal: ProcessSignal::Kill,
             },
         ] {
-            assert!(validate(&op, &policy()).is_err());
+            assert!(validate(&op, &policy(), "tester").is_err());
         }
     }
     #[test]
@@ -951,7 +1070,7 @@ mod tests {
         let op = Operation::CreateUser {
             username: "alice".into(),
         };
-        assert!(validate(&op, &policy()).is_ok());
+        assert!(validate(&op, &policy(), "tester").is_ok());
         let (path, args) = command_spec(&op).unwrap();
         assert_eq!(path, "/usr/sbin/useradd");
         assert_eq!(&args[args.len() - 2..], &["--", "alice"]);
@@ -980,6 +1099,7 @@ mod tests {
                 mode: 0o640,
             },
             &p,
+            "tester",
         )
         .await
         .unwrap();
@@ -994,7 +1114,8 @@ mod tests {
                     path: "link".into(),
                     mode: 0o600
                 },
-                &p
+                &p,
+                "tester",
             )
             .await
             .is_err()
@@ -1006,7 +1127,8 @@ mod tests {
                     path: "document".into(),
                     mode: 0o600
                 },
-                &p
+                &p,
+                "tester",
             )
             .await
             .is_err()
@@ -1047,6 +1169,51 @@ mod tests {
         assert!(!status.success());
     }
     #[test]
+    fn administrator_rights_only_change_through_the_explicit_switch() {
+        let p = policy();
+        for (user, enabled) in [("root", true), ("daemon", true), ("nobody", false)] {
+            let op = Operation::SetAdministrator {
+                username: user.into(),
+                enabled,
+            };
+            assert!(validate(&op, &p, "tester").is_err(), "{user}");
+        }
+        // Generic group edits can never create or join an administrator group,
+        // including Ubuntu's sudoers/polkit `admin` group.
+        for op in [
+            Operation::CreateGroup {
+                name: "admin".into(),
+            },
+            Operation::RenameGroup {
+                name: "staff2".into(),
+                new_name: "sudo".into(),
+            },
+            Operation::GroupMember {
+                group: "sudo".into(),
+                username: "alice".into(),
+                add: true,
+            },
+            Operation::GroupMember {
+                group: "admin".into(),
+                username: "alice".into(),
+                add: true,
+            },
+        ] {
+            assert!(validate(&op, &p, "tester").is_err());
+        }
+        // Removing your own rights is refused.
+        if let Ok(name) = std::env::var("USER")
+            && administrator_candidate(&name, &p).is_ok()
+        {
+            let op = Operation::SetAdministrator {
+                username: name.clone(),
+                enabled: false,
+            };
+            let err = validate(&op, &p, &name).unwrap_err().to_string();
+            assert!(err.contains("your own"), "{err}");
+        }
+    }
+    #[test]
     fn extended_command_specs_and_boundaries() {
         let mut p = policy();
         p.api_uid = 991;
@@ -1078,7 +1245,7 @@ mod tests {
                 gid: 1000,
             },
         ] {
-            assert!(validate(&op, &p).is_err());
+            assert!(validate(&op, &p, "tester").is_err());
         }
 
         let (bin, args) = command_spec(&Operation::ModifyUser {
@@ -1211,6 +1378,7 @@ mod tests {
                 entries: entries.clone(),
             },
             &p,
+            "tester",
         )
         .await
         .unwrap();
@@ -1221,6 +1389,7 @@ mod tests {
                     entries,
                 },
                 &p,
+                "tester",
             )
             .await
             .is_err()
@@ -1240,12 +1409,7 @@ mod tests {
         let target = root.join("owned.txt");
         std::fs::write(&target, "data").unwrap();
         symlink("owned.txt", root.join("link")).unwrap();
-        let p = Policy {
-            api_uid: uid,
-            file_root: root,
-            grants: vec![],
-            services: vec![],
-        };
+        let p = crate::authorization::test_policy(uid, root);
         execute(
             Operation::Chown {
                 path: "owned.txt".into(),
@@ -1253,6 +1417,7 @@ mod tests {
                 gid,
             },
             &p,
+            "tester",
         )
         .await
         .unwrap();
@@ -1264,6 +1429,7 @@ mod tests {
                     gid,
                 },
                 &p,
+                "tester",
             )
             .await
             .is_err()

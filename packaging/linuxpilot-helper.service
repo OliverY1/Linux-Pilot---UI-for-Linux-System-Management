@@ -1,5 +1,5 @@
 [Unit]
-Description=LinuxPilot narrowly scoped privileged helper
+Description=LinuxPilot privileged helper (sign-in and administrative operations)
 After=local-fs.target
 
 [Service]
@@ -22,8 +22,10 @@ RestrictRealtime=true
 LockPersonality=true
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
 # Account tools need /etc, home directories, PAM and NSS. This service cannot
-# share the API's read-only filesystem sandbox. Independent policy grants are
-# mandatory; do not add a generic command operation.
+# share the API's read-only filesystem sandbox. Every operation is checked
+# against a live administrative session and the policy; never add a generic
+# command operation. PAM or NSS modules that talk to the network directly
+# (pam_ldap without sssd) need AF_INET and AF_INET6 added through a drop-in.
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_KILL CAP_SETGID CAP_SETUID CAP_AUDIT_WRITE
 
 [Install]

@@ -63,6 +63,12 @@ pub enum Operation {
         username: String,
         public_key: String,
     },
+    /// Grants or removes server administrator rights: membership of the
+    /// helper's configured administrator group (`sudo` on Debian).
+    SetAdministrator {
+        username: String,
+        enabled: bool,
+    },
     CreateGroup {
         name: String,
     },
@@ -282,6 +288,7 @@ impl Operation {
             | Self::DeleteUser { username, .. }
             | Self::SetPassword { username, .. }
             | Self::ListSshKeys { username }
+            | Self::SetAdministrator { username, .. }
                 if !valid_name(username) =>
             {
                 return Err("Invalid account name");
@@ -396,7 +403,8 @@ impl Operation {
             | Self::SetPassword { .. }
             | Self::ListSshKeys { .. }
             | Self::AddSshKey { .. }
-            | Self::RemoveSshKey { .. } => "users.modify",
+            | Self::RemoveSshKey { .. }
+            | Self::SetAdministrator { .. } => "users.modify",
             Self::DeleteUser { .. } => "users.delete",
             Self::CreateGroup { .. }
             | Self::RenameGroup { .. }
@@ -418,6 +426,7 @@ impl Operation {
             Self::ListSshKeys { .. } => "list_ssh_keys",
             Self::AddSshKey { .. } => "add_ssh_key",
             Self::RemoveSshKey { .. } => "remove_ssh_key",
+            Self::SetAdministrator { .. } => "set_administrator",
             Self::CreateGroup { .. } => "create_group",
             Self::RenameGroup { .. } => "rename_group",
             Self::DeleteGroup { .. } => "delete_group",
@@ -440,7 +449,8 @@ impl Operation {
             | Self::SetPassword { username, .. }
             | Self::ListSshKeys { username }
             | Self::AddSshKey { username, .. }
-            | Self::RemoveSshKey { username, .. } => username.clone(),
+            | Self::RemoveSshKey { username, .. }
+            | Self::SetAdministrator { username, .. } => username.clone(),
             Self::CreateGroup { name }
             | Self::DeleteGroup { name }
             | Self::Service { name, .. } => name.clone(),
@@ -455,11 +465,99 @@ impl Operation {
         }
     }
 }
-#[derive(Serialize, Deserialize)]
+/// Requests accepted on the helper socket. The helper verifies the socket
+/// peer's uid before it parses any request.
+///
+/// Root operations are only reachable with an administrator token that the
+/// helper itself issued after PAM authentication of a member of an
+/// administrator group. The API cannot mint such tokens.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "request", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HelperRequest {
+    /// Authenticate a Linux account through PAM. With `elevate`, also issue an
+    /// administrator token when the account belongs to an administrator group.
+    Authenticate {
+        username: String,
+        password: String,
+        #[serde(default)]
+        elevate: bool,
+    },
+    /// Re-authenticate a signed-in Linux account and issue an administrator token.
+    Elevate { username: String, password: String },
+    /// Succeeds while an administrator token is live and its account is still
+    /// an administrator. The API uses it to end administrative access promptly.
+    Validate { token: String },
+    /// Invalidate an administrator token. Unknown tokens are ignored.
+    Revoke { token: String },
+    /// Non-secret configuration the API presents: the administrator groups.
+    Status,
+    /// Perform one typed root operation with a live administrator token.
+    Operate { token: String, operation: Operation },
+}
+// Passwords and tokens must never reach logs through Debug formatting.
+impl std::fmt::Debug for HelperRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Authenticate {
+                username, elevate, ..
+            } => f
+                .debug_struct("Authenticate")
+                .field("username", username)
+                .field("elevate", elevate)
+                .finish_non_exhaustive(),
+            Self::Elevate { username, .. } => f
+                .debug_struct("Elevate")
+                .field("username", username)
+                .finish_non_exhaustive(),
+            Self::Validate { .. } => f.debug_struct("Validate").finish_non_exhaustive(),
+            Self::Revoke { .. } => f.debug_struct("Revoke").finish_non_exhaustive(),
+            Self::Status => f.write_str("Status"),
+            Self::Operate { operation, .. } => f
+                .debug_struct("Operate")
+                .field("operation", operation)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+/// A Linux account as resolved by the helper through NSS after authentication.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct HelperRequest {
-    pub actor: String,
-    pub operation: Operation,
+pub struct Identity {
+    pub username: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub groups: Vec<String>,
+    /// Member of an administrator group, so it may turn on administrative access.
+    pub can_administer: bool,
+}
+/// `data` of a successful `Authenticate` or `Elevate` response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthenticationResult {
+    pub identity: Identity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_token: Option<String>,
+}
+/// Helper error codes that the API maps to specific HTTP responses.
+pub mod codes {
+    pub const AUTHENTICATION_FAILED: &str = "authentication_failed";
+    pub const TOO_MANY_ATTEMPTS: &str = "too_many_attempts";
+    pub const PASSWORD_EXPIRED: &str = "password_expired";
+    pub const NOT_ADMINISTRATOR: &str = "not_administrator";
+    pub const ADMIN_SESSION_INVALID: &str = "admin_session_invalid";
+    pub const OPERATION_REJECTED: &str = "operation_rejected";
+}
+/// Administrator tokens are 256-bit random values in lowercase hex.
+pub fn valid_admin_token(token: &str) -> bool {
+    token.len() == 64
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+/// Passwords cross the helper protocol unchanged. PAM receives them as C strings,
+/// so NUL is impossible; newlines are refused to keep the PAM worker framing exact.
+pub fn valid_login_password(password: &str) -> bool {
+    !password.is_empty() && password.len() <= 256 && !password.contains(['\0', '\n', '\r'])
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HelperResponse {
@@ -489,6 +587,54 @@ pub fn valid_service(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn protocol_never_debug_prints_secrets() {
+        let request = HelperRequest::Authenticate {
+            username: "alice".into(),
+            password: "correct horse battery".into(),
+            elevate: true,
+        };
+        let text = format!("{request:?}");
+        assert!(text.contains("alice") && !text.contains("horse"));
+        let token = "a".repeat(64);
+        let operate = HelperRequest::Operate {
+            token: token.clone(),
+            operation: Operation::SetPassword {
+                username: "bob".into(),
+                password: "another-secret-value".into(),
+            },
+        };
+        let text = format!("{operate:?}");
+        assert!(!text.contains(&token) && !text.contains("another-secret"));
+        assert!(valid_admin_token(&token));
+        assert!(!valid_admin_token(&"A".repeat(64)));
+        assert!(!valid_admin_token("abc"));
+        assert!(valid_login_password("x"));
+        assert!(!valid_login_password(""));
+        assert!(!valid_login_password("a\nb"));
+    }
+    #[test]
+    fn protocol_round_trips_and_rejects_unknown_fields() {
+        let json = serde_json::to_string(&HelperRequest::Revoke {
+            token: "b".repeat(64),
+        })
+        .unwrap();
+        assert!(json.contains(r#""request":"revoke""#));
+        assert!(serde_json::from_str::<HelperRequest>(&json).is_ok());
+        assert!(
+            serde_json::from_str::<HelperRequest>(
+                r#"{"request":"revoke","token":"x","actor":"admin"}"#
+            )
+            .is_err()
+        );
+        let set_admin = Operation::SetAdministrator {
+            username: "alice".into(),
+            enabled: true,
+        };
+        assert!(set_admin.validate_input().is_ok());
+        assert_eq!(set_admin.permission(), "users.modify");
+        assert_eq!(set_admin.kind(), "set_administrator");
+    }
     #[test]
     fn names_reject_injection() {
         for n in ["", "-root", "root;id", "a/b", "a\n", "Root"] {

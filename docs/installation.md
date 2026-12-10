@@ -11,27 +11,44 @@ Build and inspect a package using README instructions. Inspect with
 an OS administrator; running the web application as root is rejected.
 
 ```sh
-sudo scripts/install.sh /absolute/path/to/linuxpilot_0.1.1_amd64.deb
-sudo cat /var/lib/linuxpilot/setup-token
+sudo scripts/install.sh /absolute/path/to/linuxpilot_0.2.0_amd64.deb
 ```
 
-Open http://127.0.0.1:8080 and create the first administrator. The token is removed
-on successful setup. It is never embedded in web assets or printed by the API.
+Open http://127.0.0.1:8080 and sign in with a Linux account on the server, as with
+cockpit. Any regular account (UID 1000 or higher with a login shell) can sign in
+and gets **limited access**: read-only views of the system. Root and system
+accounts cannot sign in. Members of the `sudo` group can click **Limited access**
+in the top bar, enter their password again and get **administrative access**.
+Tick *Sign in with administrative access* on the sign-in page to do that at once;
+the browser remembers the choice.
+
+If no account is in `sudo` yet (a Debian installation where a root password was
+set leaves the first user out of it), add one at the console or over SSH:
+
+```sh
+sudo adduser alice sudo        # or, as root: adduser alice sudo
+```
+
+Group changes are read live, so alice can turn on administrative access in her
+next attempt without signing out. Removing her from `sudo` ends her administrative
+access within 30 seconds.
 
 Installed layout:
 
 | Path | Purpose |
 | --- | --- |
 | `/usr/bin/linuxpilot` | Unprivileged API |
-| `/usr/libexec/linuxpilot/linuxpilot-helper` | Optional privileged helper |
+| `/usr/libexec/linuxpilot/linuxpilot-helper` | Privileged helper: sign-in and root operations |
 | `/usr/share/linuxpilot/web` | Static frontend |
 | `/etc/linuxpilot/linuxpilot.toml` | Server configuration |
-| `/etc/linuxpilot/helper.toml` | Root-owned independent grants (0600) |
+| `/etc/linuxpilot/helper.toml` | Root-owned helper policy (0600) |
+| `/etc/pam.d/linuxpilot` | PAM service for sign-in (follows `common-auth`) |
 | `/var/lib/linuxpilot` | Private state (0700) |
 | `/srv/linuxpilot/files` | Managed file root |
-| `/run/linuxpilot/helper.sock` | Optional IPC socket |
+| `/run/linuxpilot/helper.sock` | Helper socket, reachable only by the API account |
 
-Logs go to journald (`journalctl -u linuxpilot`), rather than a separate log file.
+Logs go to journald (`journalctl -u linuxpilot -u linuxpilot-helper`), rather than
+a separate log file.
 The `linuxpilot` identity has no login shell and is not added to sudo, docker,
 adm or systemd-journal. Read visibility follows those OS restrictions.
 
@@ -62,64 +79,45 @@ location / {
 LinuxPilot does not trust forwarded client-IP headers. Rate limits behind a local
 proxy are shared by its direct peer IP. Configure edge rate limits as needed.
 
-## Enable administrative operations
+## Administrative access
 
-Read the security model first. Create an application administrator through the
-initial setup page, using the installed token at `/var/lib/linuxpilot/setup-token`.
-No OS account needs to be named root. Then run locally on the server:
+Administrative access in LinuxPilot gives what `sudo` already gives the same
+account, through a narrow set of typed operations: creating and changing regular
+accounts and groups, file modes, owners and ACLs in the managed file area, process
+signals, SSH keys and the services listed in the helper policy. There is no
+terminal or generic command operation. Read the [security model](security-model.md)
+before you rely on it.
 
-```sh
-sudo linuxpilot-authorize --dry-run
-sudo linuxpilot-authorize
+The helper policy at `/etc/linuxpilot/helper.toml` is root-owned and read on every
+request, so changes need no restart:
+
+```toml
+api_uid = 999                      # written by the package
+file_root = "/srv/linuxpilot/files"
+services = ["nginx.service"]       # units administrators may control; none by default
+# admin_groups = ["sudo"]          # groups that may turn on administrative access
+# disallowed_users = ["root"]      # extra accounts that may never sign in
 ```
 
-The command selects the sole enabled application administrator; with multiple
-administrators, specify `--user NAME`. It grants only the implemented typed helper
-permissions: user creation/password operations, regular groups, file mode changes,
-process signals and service management. Target restrictions continue to apply.
-It cannot enable unimplemented package/firewall/network/terminal functionality.
+The **Users** page shows who is a server administrator. An administrator can
+make another regular account one, or remove the rights again; this adds or removes
+the account from the first group in `admin_groups` with `gpasswd`. Nobody can
+remove their own rights from the browser, so an administrator cannot lock everyone
+out by mistake. Never list `linuxpilot.service` or `linuxpilot-helper.service` in
+`services`, and never point `file_root` at `/`, `/etc`, executable paths or the
+database directory. Keep a separate recovery connection.
 
-Service control additionally requires explicit unit names:
-
-```sh
-sudo linuxpilot-authorize --user admin --service nginx.service
-```
-
-Repeat `--service` for each permitted unit. This allowlist is shared by all
-actors granted `services.manage`; adding a unit makes it available to each of
-those actors. The command updates root-owned grants and
-starts/enables only `linuxpilot-helper.service`; it does not start/stop the listed
-application services. Existing grants for other actors are retained. A private
-backup of the previous policy is created; a helper activation failure restores
-the old policy. Account reads run as the unprivileged service identity, so this
-tool does not leave root-owned SQLite WAL/SHM files behind.
-
-To revoke an account's OS permissions, including a disabled/demoted account:
-
-```sh
-sudo linuxpilot-authorize --user admin --revoke
-```
-
-The helper reloads the policy for every request; no restart is required to revoke.
-Only an OS administrator can run this command. The browser cannot grant itself
-OS permissions. Python 3.11+ is required and declared by the package.
-
-When working directly from this source checkout against an existing installation,
-the same tool is available without installing the new package:
-
-```sh
-sudo python3 scripts/authorize-admin.py
-```
-
-Policy is reloaded before every request. Removing grants denies subsequent
-requests immediately. Never point helper/file roots at `/`, `/etc`, executable
-paths, the database directory itself, or another sensitive tree. Keep a separate
-recovery connection. Do not enable unverified adapters on a production system.
+If your accounts come from LDAP or another directory through `sssd`, sign-in works
+as for SSH. PAM or NSS modules that contact the network directly (without sssd)
+need `AF_INET AF_INET6` added to the helper's `RestrictAddressFamilies` through a
+systemd drop-in. Sign-ins that ask for a second factor are refused with
+`authentication_unsupported`; one-time codes are not supported yet.
 
 ## Uninstall
 
 Package removal stops/disables both services. State, managed files, the generated
 helper policy and dedicated service identity are retained, including on purge.
+Purge removes the package's configuration files, including `/etc/pam.d/linuxpilot`.
 They are administrator data. Inspect and back them up before manually removing
 `/srv/linuxpilot/files`, `/var/lib/linuxpilot`, `/etc/linuxpilot/helper.toml`, or the service account.
 No uninstall hook deletes OS users, groups or files created through the helper.

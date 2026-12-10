@@ -5,8 +5,9 @@ import { DataTable } from "./common";
 import { Sidebar } from "../app/navigation";
 import { SessionContext, Allowed } from "../app/context";
 import { AuthPage } from "../features/auth";
+import { AccessSwitch } from "../app/access";
 import * as apiClient from "../services/api";
-import { symbolic } from "../features/files";
+import { symbolic } from "../features/files/model";
 import type { Auth } from "../types/api";
 describe("connected interface components", () => {
   it("provides all 19 navigation destinations", () => {
@@ -46,14 +47,15 @@ describe("connected interface components", () => {
     expect(screen.queryByText("alice")).not.toBeInTheDocument();
     expect(screen.getByText("beta")).toBeInTheDocument();
   });
-  it("hides actions without an application permission", () => {
-    const auth = {
-      id: "viewer",
+  it("hides administrative actions in a limited session", () => {
+    const auth: Auth = {
       username: "reader",
-      role: "viewer",
-      permissions: ["system.read"],
+      uid: 1001,
+      can_administer: false,
+      administrator: false,
+      permissions: ["system.read", "users.read"],
       csrf: "csrf",
-    } as Auth;
+    };
     render(
       <SessionContext.Provider value={{ auth, refresh: () => {} }}>
         <Allowed permission="users.create">
@@ -63,46 +65,61 @@ describe("connected interface components", () => {
     );
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
-  it("requires a setup token and strong password in the initial form", () => {
-    render(<AuthPage setup onSuccess={vi.fn()} />);
-    expect(screen.getByLabelText("Initial setup token")).toBeRequired();
-    expect(screen.getByLabelText("Password")).toHaveAttribute(
-      "minlength",
-      "12",
-    );
-    expect(
-      screen.getByRole("button", { name: "Create administrator" }),
-    ).toHaveAttribute("type", "submit");
-  });
-  it("trims a copied setup token without altering the password", async () => {
+  it("signs in with a Linux account and remembers administrative access", async () => {
     const request = vi.spyOn(apiClient, "mutate").mockResolvedValue({});
     const success = vi.fn();
+    localStorage.removeItem("linuxpilot-administrative");
     try {
-      render(<AuthPage setup onSuccess={success} />);
-      fireEvent.change(screen.getByLabelText("Initial setup token"), {
-        target: { value: "  copied-token  " },
-      });
-      fireEvent.change(screen.getByLabelText("Username"), {
-        target: { value: "admin" },
+      render(<AuthPage onSuccess={success} />);
+      expect(screen.queryByLabelText("Initial setup token")).toBeNull();
+      const administrative = screen.getByRole("checkbox");
+      expect(administrative).toBeChecked();
+      fireEvent.change(screen.getByLabelText("User name"), {
+        target: { value: "alice" },
       });
       fireEvent.change(screen.getByLabelText("Password"), {
         target: { value: "  keep these spaces  " },
       });
-      const form = screen
-        .getByRole("button", { name: "Create administrator" })
-        .closest("form")!;
-      fireEvent.submit(form);
+      fireEvent.click(administrative);
+      fireEvent.submit(
+        screen.getByRole("button", { name: "Sign in" }).closest("form")!,
+      );
       await waitFor(() =>
-        expect(request).toHaveBeenCalledWith("/auth/setup", {
-          username: "admin",
+        expect(request).toHaveBeenCalledWith("/auth/login", {
+          username: "alice",
           password: "  keep these spaces  ",
-          setup_token: "copied-token",
+          administrative: false,
         }),
       );
       await waitFor(() => expect(success).toHaveBeenCalledOnce());
+      expect(localStorage.getItem("linuxpilot-administrative")).toBe("off");
     } finally {
       request.mockRestore();
     }
+  });
+  it("explains when the helper service is not running", () => {
+    render(<AuthPage helperAvailable={false} onSuccess={vi.fn()} />);
+    expect(screen.getByText(/helper service is not running/)).toBeVisible();
+  });
+  it("shows the access level and offers administrative access", () => {
+    const auth: Auth = {
+      username: "alice",
+      uid: 1000,
+      can_administer: true,
+      administrator: false,
+      permissions: ["system.read"],
+      csrf: "csrf",
+    };
+    render(
+      <SessionContext.Provider value={{ auth, refresh: () => {} }}>
+        <AccessSwitch />
+      </SessionContext.Provider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Limited access" }));
+    expect(screen.getByLabelText("Password for alice")).toBeRequired();
+    expect(
+      screen.getByRole("button", { name: "Authenticate" }),
+    ).toHaveAttribute("type", "submit");
   });
   it("renders Unix permission bits accurately", () => {
     expect(symbolic("0640")).toBe("rw-r-----");

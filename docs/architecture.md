@@ -6,15 +6,33 @@ updates, and persists history in SQLite. OS inventory is read from OS APIs and
 fixed executable paths, never an application copy of the account database.
 
 The API runs as the dedicated linuxpilot user. Its SQLite database contains only
-application identities, sessions, role assignments, settings, metrics, and audit
-metadata. OS users and application users are separate identities.
+sessions, settings, metrics, operation jobs and audit metadata. There are no
+application accounts: people sign in with their Linux accounts, as with cockpit.
+
+```mermaid
+sequenceDiagram
+  participant B as Browser
+  participant A as API (linuxpilot)
+  participant H as Helper (root)
+  B->>A: POST /auth/login (name, password)
+  A->>H: Authenticate
+  H->>H: NSS checks, PAM in a child process
+  H-->>A: identity (+ admin token if requested and in sudo)
+  A-->>B: session cookie, limited or administrative access
+  B->>A: POST /operations (CSRF)
+  A->>H: Operate (admin token, typed operation)
+  H->>H: token live? still in sudo? operation allowed?
+  H-->>A: result
+```
 
 A separate root helper listens on a mode 0660 Unix socket. It checks SO_PEERCRED
-against the configured API uid, then checks the application's stable actor UUID
-against a root-owned policy granting specific operations. No grants are enabled
-by installation. Web roles cannot alter that policy. Neither arbitrary commands
-nor shell scripts cross this boundary. Typed targets are validated again in the
-helper. Administrative enablement requires an OS administrator to install grants.
+against the configured API uid and refuses every other peer. It checks passwords
+through PAM, issues administrative tokens to members of `admin_groups` (`sudo`) and
+keeps them in memory. Every root operation carries such a token; the helper
+checks that it is live and that its account is still an administrator before it
+validates the typed target again and runs a fixed command. Neither arbitrary
+commands nor shell scripts cross this boundary. Its root-owned policy names the
+API uid, managed file root, controllable services and administrator groups.
 
 Filesystem access uses capability directory handles, with no ambient user paths.
 Risky networking, package mutation, terminal, Docker control, and disk mutation
