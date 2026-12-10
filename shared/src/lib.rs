@@ -117,6 +117,12 @@ pub enum Operation {
         #[serde(default)]
         allow_removals: Vec<String>,
     },
+    /// Enable or disable a third-party APT repository drop-in under
+    /// `/etc/apt/sources.list.d/` without bypassing GPG verification.
+    SetAptSource {
+        file: String,
+        enabled: bool,
+    },
     /// A UFW firewall change protected by a timed dead-man's-switch rollback.
     Firewall {
         change: FirewallChange,
@@ -271,6 +277,28 @@ pub fn valid_transaction_id(id: &str) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
+}
+/// Primary OS APT repository files that LinuxPilot refuses to disable so core
+/// Debian/Ubuntu security updates remain active.
+pub const PROTECTED_APT_SOURCE_FILES: &[&str] = &[
+    "sources.list",
+    "debian.sources",
+    "ubuntu.sources",
+    "official-package-repositories.list",
+    "official-package-repositories.sources",
+];
+pub fn is_protected_apt_source_file(file: &str) -> bool {
+    PROTECTED_APT_SOURCE_FILES.contains(&file)
+}
+/// Drop-in filename under `/etc/apt/sources.list.d/` ending in `.list` or `.sources`.
+pub fn valid_apt_source_file(file: &str) -> bool {
+    (6..=128).contains(&file.len())
+        && !file.starts_with(['.', '-'])
+        && !file.contains("..")
+        && (file.ends_with(".list") || file.ends_with(".sources"))
+        && file
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1036,6 +1064,14 @@ impl Operation {
                     return Err("Invalid list of approved removals");
                 }
             }
+            Self::SetAptSource { file, .. } => {
+                if !valid_apt_source_file(file) {
+                    return Err("Invalid APT source drop-in filename");
+                }
+                if is_protected_apt_source_file(file) {
+                    return Err("Primary OS package repositories cannot be disabled");
+                }
+            }
             Self::Firewall {
                 change,
                 rollback_seconds,
@@ -1138,7 +1174,7 @@ impl Operation {
             Self::Service { .. } => "services.manage",
             Self::Signal { .. } => "processes.manage",
             Self::Chmod { .. } | Self::Chown { .. } | Self::SetAcl { .. } => "permissions.manage",
-            Self::Packages { .. } => "packages.manage",
+            Self::Packages { .. } | Self::SetAptSource { .. } => "packages.manage",
             Self::Firewall { .. } => "firewall.manage",
             Self::SshConfig { .. } => "ssh.manage",
             Self::ConfirmRollback { domain, .. } | Self::RevertRollback { domain, .. } => {
@@ -1181,6 +1217,7 @@ impl Operation {
                 PackageAction::Purge => "package_purge",
                 PackageAction::Repair => "package_repair",
             },
+            Self::SetAptSource { .. } => "set_apt_source",
             Self::Firewall { change, .. } => match change {
                 FirewallChange::Enable => "firewall_enable",
                 FirewallChange::Disable => "firewall_disable",
@@ -1242,6 +1279,9 @@ impl Operation {
                 } else {
                     packages.join(" ")
                 }
+            }
+            Self::SetAptSource { file, enabled } => {
+                format!("{file}:{}", if *enabled { "enabled" } else { "disabled" })
             }
             Self::Firewall { change, .. } => match change {
                 FirewallChange::Enable => "enable".into(),
@@ -2120,5 +2160,39 @@ mod tests {
         assert!(base64_decode("abc").is_none());
         assert!(base64_decode("@@@@").is_none());
         assert!(base64_decode("ab=c").is_none());
+    }
+    #[test]
+    fn apt_source_operation_validates_filenames_and_protects_os_repos() {
+        for ok in ["cursor.list", "vscode.sources", "docker_ce-stable.list"] {
+            let op = Operation::SetAptSource {
+                file: ok.into(),
+                enabled: false,
+            };
+            assert!(op.validate_input().is_ok(), "{ok}");
+            assert_eq!(op.permission(), "packages.manage");
+            assert_eq!(op.kind(), "set_apt_source");
+        }
+        for bad in [
+            "",
+            ".list",
+            "-bad.list",
+            "../cursor.list",
+            "sub/cursor.list",
+            "cursor.conf",
+            "sources.list",
+            "ubuntu.sources",
+            "debian.sources",
+            "official-package-repositories.list",
+        ] {
+            assert!(
+                Operation::SetAptSource {
+                    file: bad.into(),
+                    enabled: false,
+                }
+                .validate_input()
+                .is_err(),
+                "{bad}"
+            );
+        }
     }
 }

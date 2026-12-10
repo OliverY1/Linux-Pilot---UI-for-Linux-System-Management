@@ -81,6 +81,7 @@ Permissions with limited access: `system.read`, `processes.read`, `users.read`,
 | /storage | storage.read | lsblk tree, swap, RAID information |
 | /packages?q= | packages.read | Installed dpkg packages, up to 500 matches |
 | /packages/updates | packages.read | Pending updates from an APT simulation with their security class, `lists_updated` (Unix time of the newest package list), `reboot_required` and `reboot_packages`, `interrupted` (an unfinished dpkg run), `error` (why APT could not simulate, or null) and `management` (whether the helper policy allows package transactions) |
+| /packages/sources | packages.read | Configured APT repositories from `/etc/apt/sources.list` and `/etc/apt/sources.list.d/*.{list,sources}` (`file`, `format`, `enabled`, `protected`, `uris`, `suites`, `components`, `signed_by`, `keyring_exists`, `management`) |
 | /packages/{name} | packages.read | Package metadata from dpkg-query -s |
 | /ssh | ssh.read | Effective OpenSSH settings (`sshd -T`), systemd service/socket activation state, managed drop-in overrides (`00-linuxpilot.conf`), management flag, and any pending timed rollback |
 | /docker | docker.read | Helper-backed Docker engine inventory (version, containers, images, volumes, networks, opt-in `management` flag) |
@@ -154,6 +155,7 @@ policy's `file_root`. No arbitrary command field exists.
 | chown | path, uid, gid | permissions.manage |
 | set_acl | path, entries | permissions.manage |
 | packages | action, packages, allow_removals | packages.manage |
+| set_apt_source | file, enabled:boolean | packages.manage |
 | firewall | change, rollback_seconds? | firewall.manage |
 | ssh_config | settings, rollback_seconds? | ssh.manage |
 | confirm_rollback | domain (`firewall` \| `ssh`), id | firewall.manage / ssh.manage |

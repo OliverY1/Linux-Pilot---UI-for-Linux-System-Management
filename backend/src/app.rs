@@ -126,6 +126,7 @@ pub fn router(s: AppState) -> Router {
         .route("/storage", get(crate::api::storage))
         .route("/packages", get(crate::api::packages))
         .route("/packages/updates", get(crate::api::package_updates))
+        .route("/packages/sources", get(crate::api::package_sources))
         .route("/packages/preview", post(crate::api::package_preview))
         .route("/packages/{name}", get(crate::api::package_detail))
         .route("/ssh", get(crate::api::ssh))

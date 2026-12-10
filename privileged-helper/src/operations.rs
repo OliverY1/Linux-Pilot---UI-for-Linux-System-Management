@@ -669,7 +669,7 @@ pub fn validate(op: &Operation, policy: &Policy, actor: &str) -> anyhow::Result<
                 }
             }
         }
-        Operation::Packages { .. } => {
+        Operation::Packages { .. } | Operation::SetAptSource { .. } => {
             anyhow::ensure!(
                 policy.package_management,
                 "Package management is turned off in the helper policy"
@@ -876,6 +876,10 @@ pub async fn execute(
             return crate::packages::start(*action, packages, allow_removals, policy)
                 .await
                 .map(Some);
+        }
+        Operation::SetAptSource { file, enabled } => {
+            crate::packages::set_apt_source(file, *enabled, policy)?;
+            return Ok(None);
         }
         Operation::Firewall {
             change,

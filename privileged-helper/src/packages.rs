@@ -9,9 +9,13 @@
 //! the helper or the API. A transaction that upgrades LinuxPilot itself, and so
 //! restarts both, still runs to the end; the API picks up its result again.
 use crate::authorization::Policy;
-use linuxpilot_shared::{PackageAction, TransactionStatus, valid_transaction_id};
+use linuxpilot_shared::{
+    PackageAction, TransactionStatus, is_protected_apt_source_file, valid_apt_source_file,
+    valid_transaction_id,
+};
 use std::{
     collections::{HashMap, HashSet},
+    io::{Read, Write},
     path::Path,
     process::Stdio,
     time::Duration,
@@ -436,6 +440,243 @@ pub async fn status(id: &str, release: bool) -> anyhow::Result<TransactionStatus
     })
 }
 
+const APT_SOURCES_D: &str = "/etc/apt/sources.list.d";
+const MAX_SOURCE_BYTES: usize = 64 * 1024;
+
+fn has_apt_uri_scheme(token: &str) -> bool {
+    [
+        "http://",
+        "https://",
+        "ftp://",
+        "file:",
+        "copy:",
+        "cdrom:",
+        "mirror://",
+        "mirror+http://",
+        "mirror+https://",
+        "tor+http://",
+        "tor+https://",
+    ]
+    .iter()
+    .any(|prefix| token.starts_with(prefix))
+}
+
+fn is_apt_one_line_entry(trimmed: &str) -> bool {
+    let rest = if let Some(r) = trimmed.strip_prefix("deb-src") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("deb") {
+        r
+    } else {
+        return false;
+    };
+    if !rest.starts_with([' ', '\t']) {
+        return false;
+    }
+    let mut after = rest.trim_start();
+    if after.starts_with('[') {
+        let Some(end) = after.find(']') else {
+            return false;
+        };
+        after = after[end + 1..].trim_start();
+    }
+    let first_token = after.split_whitespace().next().unwrap_or("");
+    has_apt_uri_scheme(first_token)
+}
+
+fn strip_comment_prefix(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with('#') {
+        return None;
+    }
+    Some(trimmed.trim_start_matches('#').trim_start())
+}
+
+pub fn rewrite_apt_list(content: &str, enabled: bool) -> anyhow::Result<String> {
+    let mut out = Vec::new();
+    let mut found = false;
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if is_apt_one_line_entry(trimmed) {
+            found = true;
+            if enabled {
+                out.push(line.to_string());
+            } else {
+                out.push(format!("# {trimmed}"));
+            }
+        } else if let Some(uncommented) = strip_comment_prefix(line)
+            && is_apt_one_line_entry(uncommented)
+        {
+            found = true;
+            if enabled {
+                out.push(uncommented.to_string());
+            } else {
+                out.push(line.to_string());
+            }
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    anyhow::ensure!(found, "No valid APT repository entry found in file");
+    let mut rendered = out.join("\n");
+    rendered.push('\n');
+    Ok(rendered)
+}
+
+pub fn rewrite_apt_deb822(content: &str, enabled: bool) -> anyhow::Result<String> {
+    let desired = if enabled {
+        "Enabled: yes"
+    } else {
+        "Enabled: no"
+    };
+    let mut stanzas: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let mut in_pgp = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----") {
+            in_pgp = true;
+        }
+        if trimmed.contains("-----END PGP PUBLIC KEY BLOCK-----") {
+            in_pgp = false;
+        }
+        if trimmed.is_empty() && !in_pgp {
+            if !current.is_empty() {
+                stanzas.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(line.to_string());
+        }
+    }
+    if !current.is_empty() {
+        stanzas.push(current);
+    }
+
+    let mut found = false;
+    let mut rendered_stanzas = Vec::new();
+    for stanza in stanzas {
+        let has_repo_fields = stanza.iter().any(|l| {
+            !l.starts_with([' ', '\t', '#'])
+                && l.split_once(':').is_some_and(|(k, _)| {
+                    matches!(k.trim().to_ascii_lowercase().as_str(), "types" | "uris")
+                })
+        });
+        if !has_repo_fields {
+            rendered_stanzas.push(stanza.join("\n"));
+            continue;
+        }
+        found = true;
+        let mut updated = Vec::with_capacity(stanza.len() + 1);
+        let mut saw_enabled = false;
+        let mut inserted = false;
+        for line in &stanza {
+            let is_top_field = !line.starts_with([' ', '\t', '#']) && line.contains(':');
+            if is_top_field {
+                let key = line.split_once(':').map(|(k, _)| k.trim()).unwrap_or("");
+                if key.eq_ignore_ascii_case("Enabled") {
+                    if !saw_enabled {
+                        updated.push(desired.to_string());
+                        saw_enabled = true;
+                        inserted = true;
+                    }
+                    continue;
+                }
+            }
+            updated.push(line.clone());
+        }
+        if !inserted {
+            let pos = updated
+                .iter()
+                .position(|l| !l.starts_with([' ', '\t', '#']) && l.contains(':'))
+                .unwrap_or(0);
+            updated.insert(pos, desired.to_string());
+        }
+        rendered_stanzas.push(updated.join("\n"));
+    }
+    anyhow::ensure!(
+        found,
+        "No valid DEB822 APT repository stanza found in source file"
+    );
+    let mut rendered = rendered_stanzas.join("\n\n");
+    rendered.push('\n');
+    Ok(rendered)
+}
+
+pub fn set_apt_source_in_dir(dir_path: &Path, file: &str, enabled: bool) -> anyhow::Result<()> {
+    use cap_std::fs::{OpenOptions, OpenOptionsExt, Permissions, PermissionsExt};
+    use std::os::fd::AsRawFd;
+
+    anyhow::ensure!(
+        valid_apt_source_file(file),
+        "Invalid APT source drop-in filename"
+    );
+    anyhow::ensure!(
+        !is_protected_apt_source_file(file),
+        "Primary OS package repositories cannot be disabled"
+    );
+    let dir = cap_std::fs::Dir::open_ambient_dir(dir_path, cap_std::ambient_authority())?;
+    let meta = dir
+        .symlink_metadata(file)
+        .map_err(|_| anyhow::anyhow!("APT source file {file} was not found"))?;
+    anyhow::ensure!(
+        meta.is_file() && !meta.is_symlink(),
+        "APT source must be a regular non-symlink file"
+    );
+    let f = dir.open_with(
+        file,
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK),
+    )?;
+    let mut raw = Vec::new();
+    f.take(MAX_SOURCE_BYTES as u64 + 1).read_to_end(&mut raw)?;
+    anyhow::ensure!(
+        raw.len() <= MAX_SOURCE_BYTES,
+        "APT source file exceeds 64 KiB"
+    );
+    let content =
+        String::from_utf8(raw).map_err(|_| anyhow::anyhow!("APT source file is not UTF-8"))?;
+    let updated = if file.ends_with(".sources") {
+        rewrite_apt_deb822(&content, enabled)?
+    } else {
+        rewrite_apt_list(&content, enabled)?
+    };
+
+    let suffix = crate::sessions::random_token()
+        .map(|t| t[..16].to_string())
+        .unwrap_or_else(|_| format!("{:016x}", std::process::id()));
+    let temp = format!(".linuxpilot-{suffix}.tmp");
+    let mut tmp = dir.open_with(
+        &temp,
+        OpenOptions::new().write(true).create_new(true).mode(0o644),
+    )?;
+    let res = (|| -> anyhow::Result<()> {
+        tmp.write_all(updated.as_bytes())?;
+        // Ensure 0644 root:root despite helper UMask=0077 and Group=linuxpilot so `_apt` can read it.
+        tmp.set_permissions(Permissions::from_mode(0o644))?;
+        unsafe {
+            if libc::geteuid() == 0 && libc::fchown(tmp.as_raw_fd(), 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        tmp.sync_all()?;
+        dir.rename(&temp, &dir, file)?;
+        Ok(())
+    })();
+    if let Err(err) = res {
+        let _ = dir.remove_file(&temp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub fn set_apt_source(file: &str, enabled: bool, policy: &Policy) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        policy.package_management,
+        "Package management is turned off in the helper policy"
+    );
+    set_apt_source_in_dir(Path::new(APT_SOURCES_D), file, enabled)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -610,5 +851,64 @@ linuxpilot-apt-fedcba9876543210.service loaded failed failed LinuxPilot package 
             apt_error("W: warning\nE: Unable to locate package nope\n"),
             "Unable to locate package nope"
         );
+    }
+
+    #[test]
+    fn rewrites_apt_list_and_deb822_sources_cleanly_in_tempdir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let list_path = tmp.path().join("cursor.list");
+        std::fs::write(
+            &list_path,
+            "### THIS FILE IS AUTOMATICALLY CONFIGURED ###\n\
+             # You may comment out this entry, but any other modifications may be lost.\n\
+             deb [arch=amd64,arm64] https://downloads.cursor.com/aptrepo stable main\n",
+        )
+        .unwrap();
+
+        set_apt_source_in_dir(tmp.path(), "cursor.list", false).unwrap();
+        let disabled = std::fs::read_to_string(&list_path).unwrap();
+        assert!(disabled.contains("# You may comment out this entry"));
+        assert!(disabled.contains(
+            "\n# deb [arch=amd64,arm64] https://downloads.cursor.com/aptrepo stable main\n"
+        ));
+
+        set_apt_source_in_dir(tmp.path(), "cursor.list", true).unwrap();
+        let reenabled = std::fs::read_to_string(&list_path).unwrap();
+        assert!(reenabled.contains("# You may comment out this entry"));
+        assert!(reenabled.contains(
+            "\ndeb [arch=amd64,arm64] https://downloads.cursor.com/aptrepo stable main\n"
+        ));
+
+        let deb822_path = tmp.path().join("vscode.sources");
+        std::fs::write(
+            &deb822_path,
+            "### THIS FILE IS AUTOMATICALLY CONFIGURED ###\n\
+             Types: deb\n\
+             URIs: https://packages.microsoft.com/repos/code\n\
+             Suites: stable\n\
+             Components: main\n\
+             Signed-By: /usr/share/keyrings/microsoft.gpg\n",
+        )
+        .unwrap();
+
+        set_apt_source_in_dir(tmp.path(), "vscode.sources", false).unwrap();
+        let deb_disabled = std::fs::read_to_string(&deb822_path).unwrap();
+        assert!(deb_disabled.contains("Enabled: no\nTypes: deb\n"));
+
+        set_apt_source_in_dir(tmp.path(), "vscode.sources", true).unwrap();
+        let deb_enabled = std::fs::read_to_string(&deb822_path).unwrap();
+        assert!(deb_enabled.contains("Enabled: yes\nTypes: deb\n"));
+        assert!(!deb_enabled.contains("Enabled: no"));
+
+        // Protected OS repos and symlinks are strictly refused.
+        std::fs::write(
+            tmp.path().join("ubuntu.sources"),
+            "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: noble\n",
+        )
+        .unwrap();
+        assert!(set_apt_source_in_dir(tmp.path(), "ubuntu.sources", false).is_err());
+
+        std::os::unix::fs::symlink(&list_path, tmp.path().join("link.list")).unwrap();
+        assert!(set_apt_source_in_dir(tmp.path(), "link.list", false).is_err());
     }
 }

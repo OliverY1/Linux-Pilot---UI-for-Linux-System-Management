@@ -10,6 +10,8 @@ import {
 } from "lucide-react";
 import { api, mutate } from "../services/api";
 import type {
+  AptSource,
+  AptSourcesResponse,
   OperationJob,
   PackageAction,
   PackagePreview,
@@ -56,6 +58,131 @@ export function parseNames(text: string) {
         .filter(Boolean),
     ),
   ];
+}
+
+export interface AptRepoDiagnostic {
+  url: string;
+  reason: string;
+  keyId?: string;
+  source?: AptSource;
+}
+
+function normalizeRepoUri(uri: string) {
+  return uri.trim().replace(/\/+$/, "").toLowerCase();
+}
+
+function matchAptSource(
+  url: string,
+  sources: AptSource[],
+): AptSource | undefined {
+  const target = normalizeRepoUri(url);
+  return sources.find((s) =>
+    s.uris.some((u) => {
+      const candidate = normalizeRepoUri(u);
+      return (
+        candidate.length > 0 &&
+        (target === candidate ||
+          target.startsWith(`${candidate}/`) ||
+          candidate.startsWith(`${target}/`))
+      );
+    }),
+  );
+}
+
+/**
+ * Extracts structured repository errors (missing/expired GPG keys, unsigned
+ * InRelease metadata, missing Release files) from `apt-get update` output.
+ */
+export function diagnoseAptOutput(
+  output: string,
+  sources: AptSource[] = [],
+): AptRepoDiagnostic[] {
+  if (!output) return [];
+  const byUrl = new Map<string, AptRepoDiagnostic>();
+  const record = (url: string, reason: string, keyId?: string) => {
+    const cleanUrl = url.trim().replace(/\/+$/, "");
+    if (!cleanUrl) return;
+    const existing = byUrl.get(cleanUrl);
+    // Keep the more specific GPG key diagnostic over a generic "is not signed" follow-up line.
+    if (existing?.keyId && !keyId) return;
+    byUrl.set(cleanUrl, {
+      url: cleanUrl,
+      reason,
+      keyId: keyId ?? existing?.keyId,
+      source: matchAptSource(cleanUrl, sources),
+    });
+  };
+
+  let lastErrUrl: string | null = null;
+  for (const raw of output.split("\n")) {
+    const line = raw.trim();
+    const errMatch = line.match(/^Err:\d+\s+(\S+)/);
+    if (errMatch) {
+      lastErrUrl = errMatch[1];
+      continue;
+    }
+    const gpgMatch = line.match(
+      /^W:\s+GPG error:\s+(\S+)\s+\S+\s+\S+:\s+(.+)$/,
+    );
+    if (gpgMatch) {
+      const [, url, detail] = gpgMatch;
+      const noPub = detail.match(/NO_PUBKEY\s+([0-9A-F]{8,40})/i);
+      const expKey = detail.match(/EXPKEYSIG\s+([0-9A-F]{8,40})/i);
+      if (noPub) {
+        record(
+          url,
+          `Missing GPG public key (${noPub[1]}). The repository vendor rotated or has not installed its signing key on this server.`,
+          noPub[1],
+        );
+      } else if (expKey) {
+        record(
+          url,
+          `Expired GPG signing key (${expKey[1]}). Install the vendor's updated signing key before trusting updates from this repository.`,
+          expKey[1],
+        );
+      } else {
+        record(url, `GPG signature verification failed: ${detail}`);
+      }
+      continue;
+    }
+    if (lastErrUrl) {
+      const noPub = line.match(/NO_PUBKEY\s+([0-9A-F]{8,40})/i);
+      const expKey = line.match(/EXPKEYSIG\s+([0-9A-F]{8,40})/i);
+      if (noPub) {
+        record(
+          lastErrUrl,
+          `Missing GPG public key (${noPub[1]}). The repository vendor rotated or has not installed its signing key on this server.`,
+          noPub[1],
+        );
+      } else if (expKey) {
+        record(
+          lastErrUrl,
+          `Expired GPG signing key (${expKey[1]}). Install the vendor's updated signing key before trusting updates from this repository.`,
+          expKey[1],
+        );
+      }
+    }
+    const unsignedMatch = line.match(
+      /^E:\s+The repository '(\S+)\s+[^']*' is not signed\.$/,
+    );
+    if (unsignedMatch) {
+      record(
+        unsignedMatch[1],
+        "Repository metadata could not be verified with a trusted GPG key, so APT refused it.",
+      );
+      continue;
+    }
+    const noReleaseMatch = line.match(
+      /^E:\s+The repository '(\S+)\s+[^']*' does not have a Release file\.$/,
+    );
+    if (noReleaseMatch) {
+      record(
+        noReleaseMatch[1],
+        "Repository does not publish a Release file for this Debian/Ubuntu suite (404 or unsupported distribution codename).",
+      );
+    }
+  }
+  return [...byUrl.values()];
 }
 export function describe(request: TransactionRequest) {
   const names = request.packages.join(", ");
@@ -107,11 +234,18 @@ export function describe(request: TransactionRequest) {
 
 export function Packages() {
   const canManage = useAllowed("packages.manage");
+  const client = useQueryClient();
   const [search, setSearch] = useState(""),
     [applied, setApplied] = useState(""),
     [detail, setDetail] = useState<string | null>(null),
     [install, setInstall] = useState(""),
-    [request, setRequest] = useState<TransactionRequest | null>(null);
+    [request, setRequest] = useState<TransactionRequest | null>(null),
+    [sourceToggle, setSourceToggle] = useState<{
+      source: AptSource;
+      enabled: boolean;
+    } | null>(null),
+    [sourceBusy, setSourceBusy] = useState(false),
+    [sourceError, setSourceError] = useState("");
   const installed = useQuery({
     queryKey: ["packages", applied],
     queryFn: () =>
@@ -125,6 +259,11 @@ export function Packages() {
     queryFn: () => api<PackageUpdates>("/packages/updates"),
     retry: false,
   });
+  const sources = useQuery({
+    queryKey: ["package-sources"],
+    queryFn: () => api<AptSourcesResponse>("/packages/sources"),
+    retry: false,
+  });
   const info = useQuery({
     queryKey: ["package-detail", detail],
     queryFn: () => api<RecordValue>(`/packages/${encodeURIComponent(detail!)}`),
@@ -135,6 +274,27 @@ export function Packages() {
   const writable = canManage && managed;
   function start(action: PackageAction, packages: string[] = []) {
     setRequest({ action, packages });
+  }
+  async function applySourceToggle() {
+    if (!sourceToggle) return;
+    setSourceBusy(true);
+    setSourceError("");
+    try {
+      await mutate("/operations", {
+        operation: {
+          operation: "set_apt_source",
+          file: sourceToggle.source.file,
+          enabled: sourceToggle.enabled,
+        },
+        confirmed: true,
+      });
+      await client.invalidateQueries({ queryKey: ["package-sources"] });
+      setSourceToggle(null);
+    } catch (e) {
+      setSourceError((e as Error).message);
+    } finally {
+      setSourceBusy(false);
+    }
   }
 
   return (
@@ -243,6 +403,95 @@ export function Packages() {
           </>
         )}
       </section>
+
+      {sources.data && sources.data.sources.length > 0 && (
+        <section className="panel settings-panel">
+          <div className="section-toolbar">
+            <h3>APT repositories</h3>
+            <span className="muted">
+              {sources.data.sources.filter((s) => s.enabled).length} of{" "}
+              {sources.data.sources.length} enabled
+            </span>
+          </div>
+          <DataTable
+            rows={sources.data.sources}
+            label="APT repositories"
+            columns={[
+              {
+                key: "file",
+                label: "Source",
+                render: (s) => (
+                  <>
+                    <strong>{s.file}</strong>{" "}
+                    {s.protected && <Badge tone="neutral">System</Badge>}
+                  </>
+                ),
+              },
+              {
+                key: "uris",
+                label: "Repository",
+                render: (s) => (
+                  <div>
+                    <div>{s.uris.join(", ")}</div>
+                    <span className="muted">
+                      {[s.suites.join(", "), s.components.join(" ")]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </span>
+                  </div>
+                ),
+              },
+              {
+                key: "signed_by",
+                label: "Signing key",
+                render: (s) =>
+                  s.keyring_exists === false ? (
+                    <Badge tone="warn">Missing keyring</Badge>
+                  ) : (
+                    <span className="muted">
+                      {s.signed_by ?? "System keyring"}
+                    </span>
+                  ),
+              },
+              {
+                key: "enabled",
+                label: "State",
+                render: (s) => (
+                  <Badge tone={s.enabled ? "good" : "neutral"}>
+                    {s.enabled ? "Enabled" : "Disabled"}
+                  </Badge>
+                ),
+              },
+              ...(writable
+                ? [
+                    {
+                      key: "actions",
+                      label: "",
+                      render: (s: AptSource) =>
+                        s.protected ? (
+                          <span className="muted">Protected</span>
+                        ) : (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => {
+                              setSourceError("");
+                              setSourceToggle({
+                                source: s,
+                                enabled: !s.enabled,
+                              });
+                            }}
+                          >
+                            {s.enabled ? "Disable…" : "Enable…"}
+                          </Button>
+                        ),
+                    },
+                  ]
+                : []),
+            ]}
+          />
+        </section>
+      )}
 
       {writable && (
         <form
@@ -380,7 +629,50 @@ export function Packages() {
           </>
         )}
       </Modal>
-      <TransactionDialog request={request} onClose={() => setRequest(null)} />
+      <TransactionDialog
+        request={request}
+        sources={sources.data?.sources ?? []}
+        writable={writable}
+        onClose={() => setRequest(null)}
+      />
+      <Modal
+        open={sourceToggle !== null}
+        onOpenChange={(open) => !open && !sourceBusy && setSourceToggle(null)}
+        title={
+          sourceToggle
+            ? `${sourceToggle.enabled ? "Enable" : "Disable"} ${sourceToggle.source.file}`
+            : "APT repository"
+        }
+        description={
+          sourceToggle
+            ? sourceToggle.enabled
+              ? `Re-enables ${sourceToggle.source.uris.join(", ")} in /etc/apt/sources.list.d/${sourceToggle.source.file}. Run Refresh package lists afterwards to download its package index.`
+              : `Comments out or sets Enabled: no in /etc/apt/sources.list.d/${sourceToggle.source.file} (${sourceToggle.source.uris.join(", ")}) so broken third-party repositories do not block apt-get update. You can re-enable it here once its GPG key or URL is fixed.`
+            : ""
+        }
+      >
+        {sourceError && <Notice kind="error">{sourceError}</Notice>}
+        <div className="form-actions">
+          <Button
+            variant="outline"
+            disabled={sourceBusy}
+            onClick={() => setSourceToggle(null)}
+          >
+            Cancel
+          </Button>
+          <Button
+            variant={sourceToggle?.enabled ? "default" : "destructive"}
+            disabled={sourceBusy}
+            onClick={() => void applySourceToggle()}
+          >
+            {sourceBusy
+              ? "Applying…"
+              : sourceToggle?.enabled
+                ? "Enable repository"
+                : "Disable repository"}
+          </Button>
+        </div>
+      </Modal>
     </>
   );
 }
@@ -392,14 +684,19 @@ export function Packages() {
  */
 export function TransactionDialog({
   request,
+  sources = [],
+  writable = false,
   onClose,
 }: {
   request: TransactionRequest | null;
+  sources?: AptSource[];
+  writable?: boolean;
   onClose: () => void;
 }) {
   const client = useQueryClient();
   const [jobId, setJobId] = useState<string | null>(null),
     [busy, setBusy] = useState(false),
+    [disablingFile, setDisablingFile] = useState<string | null>(null),
     [error, setError] = useState("");
   const output = useRef<HTMLPreElement>(null);
   const previewed = !!request && PREVIEWED.includes(request.action);
@@ -469,6 +766,42 @@ export function TransactionDialog({
       setBusy(false);
     }
   }
+
+  async function disableSourceAndRetry(file: string) {
+    if (!request) return;
+    setDisablingFile(file);
+    setError("");
+    try {
+      await mutate("/operations", {
+        operation: {
+          operation: "set_apt_source",
+          file,
+          enabled: false,
+        },
+        confirmed: true,
+      });
+      await client.invalidateQueries({ queryKey: ["package-sources"] });
+      const started = await mutate<{ job_id: string }>("/operations/async", {
+        operation: {
+          operation: "packages",
+          action: request.action,
+          packages: request.packages,
+          allow_removals: removals,
+        },
+        confirmed: true,
+      });
+      setJobId(started.job_id);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setDisablingFile(null);
+    }
+  }
+
+  const diagnostics =
+    job.data?.status === "failed"
+      ? diagnoseAptOutput(job.data.output ?? "", sources)
+      : [];
 
   return (
     <Modal
@@ -560,6 +893,49 @@ export function TransactionDialog({
               stop it; its result stays in the list of privileged operation
               jobs.
             </p>
+          )}
+          {diagnostics.length > 0 && (
+            <Notice kind="error">
+              <strong>
+                APT rejected{" "}
+                {diagnostics.length === 1
+                  ? "a configured repository"
+                  : `${diagnostics.length} configured repositories`}
+                .
+              </strong>{" "}
+              Other signed repositories were still checked, but APT exits with
+              status 100 rather than trusting unverified metadata:
+              <ul className="package-list">
+                {diagnostics.map((d) => (
+                  <li key={d.url}>
+                    <div>
+                      <strong>{d.source ? d.source.file : d.url}</strong>{" "}
+                      {d.source && <span className="muted">({d.url})</span>} —{" "}
+                      {d.reason}
+                    </div>
+                    {writable &&
+                      d.source &&
+                      !d.source.protected &&
+                      d.source.enabled && (
+                        <div className="row-actions" style={{ marginTop: 6 }}>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={disablingFile !== null}
+                            onClick={() =>
+                              void disableSourceAndRetry(d.source!.file)
+                            }
+                          >
+                            {disablingFile === d.source.file
+                              ? "Disabling and retrying…"
+                              : `Disable ${d.source.file} and retry refresh`}
+                          </Button>
+                        </div>
+                      )}
+                  </li>
+                ))}
+              </ul>
+            </Notice>
           )}
           <pre ref={output} className="package-output" aria-label="Output">
             {job.data?.output || " "}

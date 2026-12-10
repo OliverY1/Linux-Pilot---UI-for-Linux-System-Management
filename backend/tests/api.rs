@@ -375,6 +375,7 @@ async fn protects_every_inventory_route() {
         "/storage",
         "/packages",
         "/packages/updates",
+        "/packages/sources",
         "/packages/bash",
         "/ssh",
         "/docker",

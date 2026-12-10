@@ -97,6 +97,12 @@ pub async fn package_updates(State(s): State<AppState>, a: Auth) -> ApiResult<Js
     status["management"] = json!(helper::package_management(&s).await);
     Ok(Json(status))
 }
+pub async fn package_sources(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
+    a.require("packages.read")?;
+    let mut data = inventory::package_sources().await?;
+    data["management"] = json!(helper::package_management(&s).await);
+    Ok(Json(data))
+}
 pub async fn package_detail(a: Auth, Path(name): Path<String>) -> ApiResult<Json<Value>> {
     a.require("packages.read")?;
     Ok(Json(inventory::package_detail(&name).await?))

@@ -291,6 +291,266 @@ pub async fn package_updates() -> ApiResult<Value> {
         "error": error,
     }))
 }
+fn is_apt_uri(token: &str) -> bool {
+    [
+        "http://",
+        "https://",
+        "ftp://",
+        "file:",
+        "copy:",
+        "cdrom:",
+        "mirror://",
+        "mirror+http://",
+        "mirror+https://",
+        "tor+http://",
+        "tor+https://",
+    ]
+    .iter()
+    .any(|p| token.starts_with(p))
+}
+fn parse_one_line_entry(trimmed: &str) -> Option<(String, String, Vec<String>, Option<String>)> {
+    let rest = trimmed
+        .strip_prefix("deb-src")
+        .or_else(|| trimmed.strip_prefix("deb"))?;
+    if !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let mut after = rest.trim_start();
+    let mut signed_by = None;
+    if after.starts_with('[') {
+        let end = after.find(']')?;
+        let opts = &after[1..end];
+        for opt in opts.split_whitespace() {
+            if let Some(val) = opt.strip_prefix("signed-by=") {
+                signed_by = Some(val.trim_matches('"').to_string());
+            }
+        }
+        after = after[end + 1..].trim_start();
+    }
+    let mut parts = after.split_whitespace();
+    let uri = parts.next()?.to_string();
+    if !is_apt_uri(&uri) {
+        return None;
+    }
+    let suite = parts.next().unwrap_or("").to_string();
+    let components: Vec<String> = parts.map(String::from).collect();
+    Some((uri, suite, components, signed_by))
+}
+fn parse_apt_list_file(file: &str, path: &Path, content: &str, protected: bool) -> Option<Value> {
+    let mut uris = Vec::new();
+    let mut suites = Vec::new();
+    let mut components = Vec::new();
+    let mut signed_by: Option<String> = None;
+    let mut active_count = 0usize;
+    let mut commented_count = 0usize;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (is_commented, candidate) = if trimmed.starts_with('#') {
+            (true, trimmed.trim_start_matches('#').trim_start())
+        } else {
+            (false, trimmed)
+        };
+        let clean = candidate.split('#').next().unwrap_or("").trim();
+        if let Some((uri, suite, comps, sb)) = parse_one_line_entry(clean) {
+            if is_commented {
+                commented_count += 1;
+            } else {
+                active_count += 1;
+            }
+            if !uris.contains(&uri) {
+                uris.push(uri);
+            }
+            if !suite.is_empty() && !suites.contains(&suite) {
+                suites.push(suite);
+            }
+            for c in comps {
+                if !components.contains(&c) {
+                    components.push(c);
+                }
+            }
+            if signed_by.is_none() {
+                signed_by = sb;
+            }
+        }
+    }
+    if active_count == 0 && commented_count == 0 {
+        return None;
+    }
+    let keyring_exists = signed_by.as_deref().map(|s| Path::new(s).exists());
+    Some(json!({
+        "file": file,
+        "path": path.to_string_lossy(),
+        "format": "list",
+        "enabled": active_count > 0,
+        "protected": protected,
+        "uris": uris,
+        "suites": suites,
+        "components": components,
+        "signed_by": signed_by,
+        "keyring_exists": keyring_exists,
+    }))
+}
+fn parse_apt_deb822_file(file: &str, path: &Path, content: &str, protected: bool) -> Option<Value> {
+    let mut uris = Vec::new();
+    let mut suites = Vec::new();
+    let mut components = Vec::new();
+    let mut signed_by: Option<String> = None;
+    let mut inline_key = false;
+    let mut stanzas = Vec::new();
+    let mut cur = Vec::new();
+    let mut in_pgp = false;
+    for line in content.lines() {
+        let t = line.trim();
+        if t.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----") {
+            in_pgp = true;
+            inline_key = true;
+        }
+        if t.contains("-----END PGP PUBLIC KEY BLOCK-----") {
+            in_pgp = false;
+        }
+        if t.is_empty() && !in_pgp {
+            if !cur.is_empty() {
+                stanzas.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(line);
+        }
+    }
+    if !cur.is_empty() {
+        stanzas.push(cur);
+    }
+
+    let mut active_stanzas = 0usize;
+    let mut total_stanzas = 0usize;
+    for stanza in stanzas {
+        let mut has_uris = false;
+        let mut stanza_enabled = true;
+        for line in stanza {
+            if line.starts_with([' ', '\t', '#']) {
+                continue;
+            }
+            let Some((raw_k, raw_v)) = line.split_once(':') else {
+                continue;
+            };
+            let k = raw_k.trim().to_ascii_lowercase();
+            let v = raw_v.trim();
+            match k.as_str() {
+                "enabled" => {
+                    stanza_enabled = !matches!(
+                        v.to_ascii_lowercase().as_str(),
+                        "no" | "false" | "0" | "off"
+                    );
+                }
+                "uris" => {
+                    for u in v.split_whitespace() {
+                        has_uris = true;
+                        let s = u.to_string();
+                        if !uris.contains(&s) {
+                            uris.push(s);
+                        }
+                    }
+                }
+                "suites" => {
+                    for s in v.split_whitespace() {
+                        let st = s.to_string();
+                        if !suites.contains(&st) {
+                            suites.push(st);
+                        }
+                    }
+                }
+                "components" => {
+                    for c in v.split_whitespace() {
+                        let cm = c.to_string();
+                        if !components.contains(&cm) {
+                            components.push(cm);
+                        }
+                    }
+                }
+                "signed-by" if signed_by.is_none() && !v.is_empty() => {
+                    signed_by = Some(v.to_string());
+                }
+                _ => {}
+            }
+        }
+        if has_uris {
+            total_stanzas += 1;
+            if stanza_enabled {
+                active_stanzas += 1;
+            }
+        }
+    }
+    if total_stanzas == 0 {
+        return None;
+    }
+    let (sb_display, keyring_exists) = if inline_key {
+        (Some("inline PGP key".to_string()), Some(true))
+    } else {
+        let exists = signed_by
+            .as_deref()
+            .map(|s| s.split_whitespace().all(|p| Path::new(p).exists()));
+        (signed_by, exists)
+    };
+    Some(json!({
+        "file": file,
+        "path": path.to_string_lossy(),
+        "format": "deb822",
+        "enabled": active_stanzas > 0,
+        "protected": protected,
+        "uris": uris,
+        "suites": suites,
+        "components": components,
+        "signed_by": sb_display,
+        "keyring_exists": keyring_exists,
+    }))
+}
+pub fn read_apt_sources(sources_list: &Path, sources_d: &Path) -> Vec<Value> {
+    let mut rows = Vec::new();
+    if let Ok(content) = std::fs::read_to_string(sources_list)
+        && let Some(parsed) = parse_apt_list_file("sources.list", sources_list, &content, true)
+    {
+        rows.push(parsed);
+    }
+    if let Ok(entries) = std::fs::read_dir(sources_d) {
+        let mut files: Vec<_> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                if linuxpilot_shared::valid_apt_source_file(&name) {
+                    Some((name, e.path()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in files {
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let protected = linuxpilot_shared::is_protected_apt_source_file(&name);
+            let parsed = if name.ends_with(".sources") {
+                parse_apt_deb822_file(&name, &path, &content, protected)
+            } else {
+                parse_apt_list_file(&name, &path, &content, protected)
+            };
+            if let Some(row) = parsed {
+                rows.push(row);
+            }
+        }
+    }
+    rows
+}
+pub async fn package_sources() -> ApiResult<Value> {
+    let sources = read_apt_sources(
+        Path::new("/etc/apt/sources.list"),
+        Path::new("/etc/apt/sources.list.d"),
+    );
+    Ok(json!({ "sources": sources }))
+}
 /// `reboot-required` and the packages that asked for it, as written by
 /// Debian's and Ubuntu's package hooks into `run_dir`.
 pub fn reboot_state(run_dir: &Path) -> (bool, Vec<String>) {
@@ -571,5 +831,57 @@ Conf openssl (3.0.13-0ubuntu3.5 Ubuntu:24.04/noble-security [amd64])
         std::fs::write(updates.path().join("0001"), "").unwrap();
         assert!(dpkg_interrupted(updates.path()));
         assert!(!dpkg_interrupted(&updates.path().join("missing")));
+    }
+    #[test]
+    fn parses_apt_list_and_deb822_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_list = tmp.path().join("sources.list");
+        let dir = tmp.path().join("sources.list.d");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            &main_list,
+            "# Commented default\n\
+             deb http://deb.debian.org/debian bookworm main contrib\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("cursor.list"),
+            "# Vendor repo\n\
+             # deb [arch=amd64] https://downloads.cursor.com/aptrepo stable main\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("vscode.sources"),
+            "Types: deb\n\
+             URIs: https://packages.microsoft.com/repos/code\n\
+             Suites: stable\n\
+             Components: main\n\
+             Signed-By: /nonexistent/microsoft.gpg\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("ubuntu.sources"),
+            "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: noble\n",
+        )
+        .unwrap();
+
+        let rows = read_apt_sources(&main_list, &dir);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["file"], "sources.list");
+        assert_eq!(rows[0]["protected"], true);
+        assert_eq!(rows[0]["enabled"], true);
+
+        assert_eq!(rows[1]["file"], "cursor.list");
+        assert_eq!(rows[1]["protected"], false);
+        assert_eq!(rows[1]["enabled"], false);
+        assert_eq!(rows[1]["uris"][0], "https://downloads.cursor.com/aptrepo");
+
+        assert_eq!(rows[2]["file"], "ubuntu.sources");
+        assert_eq!(rows[2]["protected"], true);
+
+        assert_eq!(rows[3]["file"], "vscode.sources");
+        assert_eq!(rows[3]["format"], "deb822");
+        assert_eq!(rows[3]["enabled"], true);
+        assert_eq!(rows[3]["keyring_exists"], false);
     }
 }

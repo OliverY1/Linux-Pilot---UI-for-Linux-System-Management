@@ -218,6 +218,11 @@ export type Operation =
       allow_removals: string[];
     }
   | {
+      operation: "set_apt_source";
+      file: string;
+      enabled: boolean;
+    }
+  | {
       operation: "firewall";
       change: FirewallChange;
       rollback_seconds?: number;
@@ -481,4 +486,20 @@ export interface PackagePreview {
   /** Protected packages the transaction would remove: it will be refused. */
   protected: string[];
   output: string;
+}
+export interface AptSource {
+  file: string;
+  path: string;
+  format: "list" | "deb822";
+  enabled: boolean;
+  protected: boolean;
+  uris: string[];
+  suites: string[];
+  components: string[];
+  signed_by: string | null;
+  keyring_exists: boolean | null;
+}
+export interface AptSourcesResponse {
+  sources: AptSource[];
+  management: boolean;
 }
