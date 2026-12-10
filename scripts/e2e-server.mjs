@@ -38,7 +38,14 @@ const quiet = (args) => {
 let installedPam = false;
 const children = [];
 function cleanup() {
-  for (const child of children) if (child.exitCode === null) child.kill("SIGTERM");
+  for (const child of children) {
+    if (child.exitCode === null) {
+      try {
+        child.kill("SIGTERM");
+      } catch {}
+    }
+  }
+  quiet(["pkill", "-TERM", "-f", "/srv/linuxpilot-e2e/linuxpilot-helper"]);
   for (const { username } of Object.values(accounts)) quiet(["userdel", "--remove", username]);
   quiet(["rm", "-rf", system, "/srv/linuxpilot-e2e"]);
   if (installedPam) quiet(["rm", "-f", pam]);
@@ -57,18 +64,26 @@ if (!existsSync(pam)) {
   sudo(["install", "-m", "0644", resolve(root, "packaging/pam/linuxpilot"), pam]);
   installedPam = true;
 }
+// The helper refuses a file root whose parents are not root-owned.
+// Install the helper binary under /srv/linuxpilot-e2e (0755, executable FS) so
+// user-dropped workers (--fs-worker, --signal-worker) can exec it even when the
+// checkout sits inside a 0750 home directory (Ubuntu 24.04 default).
+const skel = "/srv/linuxpilot-e2e/empty-skel";
+const helperBin = "/srv/linuxpilot-e2e/linuxpilot-helper";
+sudo(["install", "-d", "-m", "0755", "-o", "root", "-g", "root", system, "/srv/linuxpilot-e2e", skel]);
+sudo(["install", "-d", "-m", "0700", "-o", String(process.getuid()), "-g", String(process.getgid()), files]);
+sudo(["install", "-m", "0755", "-o", "root", "-g", "root", resolve(root, "target/debug/linuxpilot-helper"), helperBin]);
 for (const [role, { username, password }] of Object.entries(accounts)) {
-  sudo(["useradd", "--create-home", "--shell", "/bin/bash", "--", username]);
+  // Use an empty skeleton and --no-log-init so useradd never copies large CI
+  // runner /etc/skel trees or stalls initializing sparse lastlog/faillog files.
+  sudo(["useradd", "--create-home", "--no-log-init", "--skel", skel, "--shell", "/bin/bash", "--", username]);
   sudo(["chpasswd"], `${username}:${password}\n`);
   if (role === "admin") sudo(["gpasswd", "--add", username, "sudo"]);
 }
-// The helper refuses a file root whose parents are not root-owned.
-sudo(["install", "-d", "-m", "0755", "-o", "root", "-g", "root", system, "/srv/linuxpilot-e2e"]);
-sudo(["install", "-d", "-m", "0700", "-o", String(process.getuid()), "-g", String(process.getgid()), files]);
 const policy = `api_uid = ${process.getuid()}\nfile_root = "${files}"\nsocket = "${system}/helper.sock"\n`;
 sudo(["install", "-m", "0600", "-o", "root", "-g", "root", "/dev/stdin", `${system}/helper.toml`], policy);
 
-const helper = spawn("sudo", ["-n", resolve(root, "target/debug/linuxpilot-helper"), `${system}/helper.toml`], {
+const helper = spawn("sudo", ["-n", helperBin, `${system}/helper.toml`], {
   stdio: "inherit",
 });
 children.push(helper);

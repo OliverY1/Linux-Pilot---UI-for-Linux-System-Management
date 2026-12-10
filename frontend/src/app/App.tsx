@@ -229,8 +229,11 @@ function Layout({ auth, refresh }: { auth: Auth; refresh: () => void }) {
               <Route path="/processes" element={<Processes />} />
               <Route path="/users" element={<Users />} />
               <Route path="/groups" element={<Groups />} />
-              <Route path="/permissions" element={<Files permissions />} />
-              <Route path="/files" element={<Files />} />
+              <Route
+                path="/permissions"
+                element={<Files key="permissions" permissions />}
+              />
+              <Route path="/files" element={<Files key="files" />} />
               <Route path="/services" element={<Services />} />
               <Route path="/logs" element={<LogViewer />} />
               <Route path="/packages" element={<Packages />} />

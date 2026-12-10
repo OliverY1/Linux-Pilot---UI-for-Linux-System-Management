@@ -218,11 +218,16 @@ test("Linux sign-in, limited and administrative access, and server administratio
     .click();
   await expect(item("reports")).toHaveCount(0);
   await page.getByRole("link", { name: "Permissions", exact: true }).click();
-  await item("check.txt").click({ button: "right" });
+  await page.getByRole("button", { name: "New file", exact: true }).click();
+  await page.getByLabel("File name").fill("policy.txt");
+  await page.getByRole("button", { name: "Create and open" }).click();
+  await expect(page.getByLabel("Contents", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await item("policy.txt").click({ button: "right" });
   await page.getByRole("menuitem", { name: /Edit permissions/ }).click();
   await expect(page.getByRole("dialog")).toContainText("0600");
   await page.getByRole("button", { name: "Close", exact: true }).click();
-  await item("check.txt").click({ button: "right" });
+  await item("policy.txt").click({ button: "right" });
   await page.getByRole("menuitem", { name: /Edit ACL/ }).click();
   await expect(page.getByRole("dialog")).toContainText("owner user");
   await page.getByRole("button", { name: "Close", exact: true }).click();
