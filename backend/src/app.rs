@@ -253,7 +253,20 @@ async fn guard(State(s): State<AppState>, req: Request, next: Next) -> Response 
         let password_attempt = login
             || (path == "/api/v1/auth/administrative" && req.method() == Method::POST)
             || (path == "/api/v1/auth/2fa/disable" && req.method() == Method::POST);
-        let key = format!("{}:{ip}", if password_attempt { "auth" } else { "api" });
+        // 6-digit TOTP verification endpoints get their own strict OTP budget.
+        let totp_attempt = req.method() == Method::POST
+            && matches!(
+                path.as_str(),
+                "/api/v1/auth/2fa/confirm" | "/api/v1/auth/2fa/recovery-codes"
+            );
+        let (bucket, max_requests) = if password_attempt {
+            ("auth", 8u32)
+        } else if totp_attempt {
+            ("totp", 10u32)
+        } else {
+            ("api", 600u32)
+        };
+        let key = format!("{bucket}:{ip}");
         let mut limits = s.limits.lock().await;
         if limits.len() >= 10000 {
             limits.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(60));
@@ -271,7 +284,7 @@ async fn guard(State(s): State<AppState>, req: Request, next: Next) -> Response 
             *item = (Instant::now(), 0);
         }
         item.1 += 1;
-        if item.1 > if password_attempt { 8 } else { 600 } {
+        if item.1 > max_requests {
             return ApiError(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limited",

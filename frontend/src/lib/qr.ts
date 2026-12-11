@@ -268,15 +268,23 @@ function createTemplate(version: number): {
 
 function drawFormat(modules: boolean[][], size: number, mask: number) {
   const fmt = bchFormatInfo(mask);
-  for (let i = 0; i < 15; i += 1) {
-    const bit = ((fmt >>> i) & 1) === 1;
-    if (i < 6) modules[8][i] = bit;
-    else if (i < 8) modules[8][i + 1] = bit;
-    else modules[8][size - 15 + i] = bit;
-
-    if (i < 8) modules[size - 1 - i][8] = bit;
-    else if (i < 9) modules[15 - i][8] = bit;
-    else modules[14 - i][8] = bit;
+  // ISO/IEC 18004 Figure 19: bit 0 is LSB, bit 14 is MSB.
+  // First copy around top-left finder: (0..5,8), (7,8), (8,8), (8,7), (8,5..0).
+  for (let i = 0; i <= 5; i += 1) {
+    modules[i][8] = ((fmt >>> i) & 1) === 1;
+  }
+  modules[7][8] = ((fmt >>> 6) & 1) === 1;
+  modules[8][8] = ((fmt >>> 7) & 1) === 1;
+  modules[8][7] = ((fmt >>> 8) & 1) === 1;
+  for (let i = 9; i < 15; i += 1) {
+    modules[8][14 - i] = ((fmt >>> i) & 1) === 1;
+  }
+  // Second copy: top-right horizontal (bits 0..7) and bottom-left vertical (bits 8..14).
+  for (let i = 0; i < 8; i += 1) {
+    modules[8][size - 1 - i] = ((fmt >>> i) & 1) === 1;
+  }
+  for (let i = 8; i < 15; i += 1) {
+    modules[size - 15 + i][8] = ((fmt >>> i) & 1) === 1;
   }
 }
 

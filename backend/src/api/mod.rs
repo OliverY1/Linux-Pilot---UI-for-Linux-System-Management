@@ -439,7 +439,16 @@ pub async fn run_job_worker(s: AppState, mut rx: tokio::sync::mpsc::Receiver<Que
         let _lock = s.privileged_lock.lock().await;
         // The helper checks the token when the job runs, not when it was queued:
         // signing out or losing administrator rights cancels queued work.
+        let deleted_user = match &job.operation {
+            Operation::DeleteUser { username, .. } => Some(username.clone()),
+            _ => None,
+        };
         let result = run_privileged(&s, &job.session_hash, job.token, job.operation).await;
+        if result.is_ok()
+            && let Some(ref user) = deleted_user
+        {
+            auth::purge_deleted_user(&s, user).await;
+        }
         if let Some(transaction) = result.as_ref().ok().and_then(transactions::started) {
             let _ = s
                 .audit(Some(&job.actor), job.permission, &job.target, "started")
@@ -519,7 +528,16 @@ pub async fn operate(
     s.publish_job(&job_id).await;
     s.audit(Some(&a.username), permission, &target, "requested")
         .await?;
+    let deleted_user = match &body.operation {
+        Operation::DeleteUser { username, .. } => Some(username.clone()),
+        _ => None,
+    };
     let result = run_privileged(&s, &a.session_hash, token, body.operation).await;
+    if result.is_ok()
+        && let Some(ref user) = deleted_user
+    {
+        auth::purge_deleted_user(&s, user).await;
+    }
     if let Some(transaction) = result.as_ref().ok().and_then(transactions::started) {
         s.audit(Some(&a.username), permission, &target, "started")
             .await?;
@@ -808,7 +826,7 @@ fn validate_backup_bundle(s: &AppState, bundle: &BackupBundle) -> ApiResult<Vali
     })
 }
 async fn apply_preferences(s: &AppState, b: &Settings) -> ApiResult<()> {
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     for (k, v) in [
         ("sample_seconds", b.sample_seconds),
         ("retention_days", b.retention_days),

@@ -707,7 +707,25 @@ pub async fn restore(
     );
     let mut last_error: Option<anyhow::Error> = None;
     for cmd in commands {
-        if let Err(err) = run_ip_checked(&cmd).await {
+        let is_route_replace =
+            cmd.iter().any(|a| a == "route") && cmd.iter().any(|a| a == "replace");
+        let mut attempt_err = None;
+        let max_attempts = if is_route_replace && was_up { 4 } else { 1 };
+        for attempt in 0..max_attempts {
+            match run_ip_checked(&cmd).await {
+                Ok(()) => {
+                    attempt_err = None;
+                    break;
+                }
+                Err(err) => {
+                    attempt_err = Some(err);
+                    if attempt + 1 < max_attempts {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                    }
+                }
+            }
+        }
+        if let Some(err) = attempt_err {
             tracing::warn!(error = %err, args = ?cmd, "network rollback step warning");
             last_error = Some(err);
         }

@@ -27,6 +27,12 @@ class ContractParityTests(unittest.TestCase):
 
         self.assertEqual(rust_ops, ts_ops)
 
+        openapi_rs = (ROOT / 'backend/src/modules/openapi.rs').read_text(encoding='utf-8')
+        op_list_match = re.search(r'let operation_names = \[(.*?)\];', openapi_rs, re.DOTALL)
+        self.assertIsNotNone(op_list_match)
+        openapi_ops = set(re.findall(r'"([a-z0-9_]+)"', op_list_match.group(1)))
+        self.assertEqual(rust_ops, openapi_ops)
+
     @staticmethod
     def _permission_list(source: str, name: str) -> set:
         block = re.search(name + r': &\[&str\] = &\[(.*?)\];', source, re.DOTALL)

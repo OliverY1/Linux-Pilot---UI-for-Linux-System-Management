@@ -153,6 +153,30 @@ pub fn forget_admin(s: &AppState, session_hash: &str) -> Option<String> {
         .remove(session_hash)
         .map(|a| a.token)
 }
+/// Remove all sessions, in-memory admin tokens, and TOTP enrollment/recovery
+/// records for a deleted Linux account so a future account with the same name
+/// never inherits stale sessions or 2FA secrets.
+pub async fn purge_deleted_user(s: &AppState, username: &str) {
+    let hashes: Vec<String> =
+        sqlx::query_scalar("SELECT token_hash FROM sessions WHERE username=?")
+            .bind(username)
+            .fetch_all(&s.db)
+            .await
+            .unwrap_or_default();
+    for hash in hashes {
+        if let Some(tok) = forget_admin(s, &hash) {
+            let _ = helper::call(s, HelperRequest::Revoke { token: tok }).await;
+        }
+    }
+    let _ = sqlx::query("DELETE FROM sessions WHERE username=?")
+        .bind(username)
+        .execute(&s.db)
+        .await;
+    let _ = sqlx::query("DELETE FROM user_totp WHERE username=?")
+        .bind(username)
+        .execute(&s.db)
+        .await;
+}
 /// Forget and revoke administrative access; the helper call is best effort.
 pub async fn revoke_admin(s: &AppState, session_hash: &str) {
     if let Some(token) = forget_admin(s, session_hash) {
@@ -649,7 +673,7 @@ pub async fn totp_confirm(
             "Invalid authenticator code; check your device clock and try again",
         ));
     };
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query("UPDATE user_totp SET enabled=1, verified_at=?, last_used_step=? WHERE username=?")
         .bind(ts)
         .bind(step)
@@ -689,10 +713,17 @@ pub async fn totp_disable(
         },
     )
     .await;
-    if let Err(e) = response {
-        s.audit(Some(&auth.username), "auth.2fa.disable", "", e.1)
-            .await?;
-        return Err(e);
+    let response = match response {
+        Ok(r) => r,
+        Err(e) => {
+            s.audit(Some(&auth.username), "auth.2fa.disable", "", e.1)
+                .await?;
+            return Err(e);
+        }
+    };
+    let result = authentication_result(response)?;
+    if result.identity.username != auth.username {
+        return Err(authentication_failed());
     }
     let secret_b32: String = row.get("secret_b32");
     let last_used_step: Option<i64> = row.get("last_used_step");
@@ -742,7 +773,7 @@ pub async fn totp_regenerate_recovery(
             "Enter a valid current 6-digit authenticator code to regenerate recovery codes",
         ));
     };
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     let updated = sqlx::query(
         "UPDATE user_totp SET last_used_step=? WHERE username=? AND (last_used_step IS NULL OR last_used_step < ?)",
     )

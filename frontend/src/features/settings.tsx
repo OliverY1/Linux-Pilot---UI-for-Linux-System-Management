@@ -309,7 +309,10 @@ export function Settings() {
           <dl className="details-list">
             {Object.entries(q.data)
               .filter(
-                ([k]) => !["sample_seconds", "retention_days"].includes(k),
+                ([k]) =>
+                  !["sample_seconds", "retention_days", "audit_sink"].includes(
+                    k,
+                  ),
               )
               .map(([k, v]) => (
                 <div key={k}>
@@ -317,6 +320,23 @@ export function Settings() {
                   <dd>{String(v)}</dd>
                 </div>
               ))}
+            {q.data.audit_sink && (
+              <div>
+                <dt>audit sink</dt>
+                <dd>
+                  {[
+                    q.data.audit_sink.file_configured
+                      ? `JSONL (${q.data.audit_sink.file_path ?? "enabled"})`
+                      : null,
+                    q.data.audit_sink.syslog_enabled
+                      ? "Syslog (/dev/log)"
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(", ") || "SQLite hash chain only"}
+                </dd>
+              </div>
+            )}
           </dl>
           <p className="muted">
             Binding and file roots are changed in the server's TOML
@@ -631,7 +651,7 @@ export function Settings() {
                 maxLength={10}
                 autoComplete="one-time-code"
                 inputMode="numeric"
-                pattern="[0-9]{6}"
+                pattern="\s*[0-9]{3}[\s\-]?[0-9]{3}\s*"
                 value={totpCode}
                 onChange={(e) => setTotpCode(e.target.value)}
                 placeholder="123456"
@@ -695,7 +715,7 @@ export function Settings() {
               maxLength={10}
               autoComplete="one-time-code"
               inputMode="numeric"
-              pattern="[0-9]{6}"
+              pattern="\s*[0-9]{3}[\s\-]?[0-9]{3}\s*"
               value={regenCode}
               onChange={(e) => setRegenCode(e.target.value)}
             />

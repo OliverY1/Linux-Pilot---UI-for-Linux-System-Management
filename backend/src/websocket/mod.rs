@@ -239,8 +239,10 @@ pub async fn jobs(
             {
                 return;
             }
+            let require_audit = filter_job_id
+                .as_ref()
+                .is_none_or(|(_, job)| job.actor != auth.username);
             let target_id = filter_job_id.map(|(id, _)| id);
-            let require_audit = target_id.is_none();
             let mut validation = tokio::time::interval(std::time::Duration::from_secs(5));
             loop {
                 tokio::select! {

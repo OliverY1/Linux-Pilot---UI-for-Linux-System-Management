@@ -45,6 +45,13 @@ describe("settings", () => {
           public_origin: "http://127.0.0.1:8080",
           file_root: "/srv/linuxpilot/files",
           secure_cookies: false,
+          audit_sink: {
+            file_configured: false,
+            file_path: null,
+            syslog_enabled: false,
+            errors: 0,
+            last_error: null,
+          },
         } as never;
       }
       if (path === "/capabilities") {
@@ -75,6 +82,8 @@ describe("settings", () => {
       name: /Download OpenAPI 3.1 schema/,
     });
     expect(openapiLink).toHaveAttribute("href", "/api/v1/openapi.json");
+    expect(screen.getByText("SQLite hash chain only")).toBeInTheDocument();
+    expect(screen.queryByText("[object Object]")).not.toBeInTheDocument();
     expect(
       screen.getByText(
         /Turn on administrative access to validate or restore configuration backups/,
@@ -93,6 +102,13 @@ describe("settings", () => {
           public_origin: "http://127.0.0.1:8080",
           file_root: "/srv/linuxpilot/files",
           secure_cookies: false,
+          audit_sink: {
+            file_configured: false,
+            file_path: null,
+            syslog_enabled: false,
+            errors: 0,
+            last_error: null,
+          },
         } as never;
       }
       if (path === "/capabilities") {
@@ -191,6 +207,13 @@ describe("settings", () => {
           public_origin: "http://127.0.0.1:8080",
           file_root: "/srv/linuxpilot/files",
           secure_cookies: false,
+          audit_sink: {
+            file_configured: false,
+            file_path: null,
+            syslog_enabled: false,
+            errors: 0,
+            last_error: null,
+          },
         } as never;
       }
       if (path === "/capabilities") {

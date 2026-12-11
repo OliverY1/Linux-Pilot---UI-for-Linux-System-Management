@@ -232,7 +232,10 @@ pub async fn audit_with_sink(
     outcome: &str,
 ) -> Result<AuditEvent, sqlx::Error> {
     let _guard = AUDIT_LOCK.lock().await;
-    let mut tx = pool.begin().await?;
+    // Acquire the SQLite writer lock up front so concurrent WAL writes (such as
+    // background metrics persistence) wait on busy_timeout instead of triggering
+    // SQLITE_BUSY_SNAPSHOT when upgrading a deferred read snapshot.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let latest: Option<String> = sqlx::query_scalar(
         "SELECT entry_hash FROM audit WHERE entry_hash IS NOT NULL ORDER BY id DESC LIMIT 1",
     )
@@ -285,7 +288,7 @@ pub async fn audit_with_sink(
 /// retained audit entries remain continuously verifiable.
 pub async fn prune_audit(pool: &SqlitePool, cutoff: i64) -> Result<usize, sqlx::Error> {
     let _guard = AUDIT_LOCK.lock().await;
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let rows = sqlx::query("SELECT id, timestamp, entry_hash FROM audit ORDER BY id ASC")
         .fetch_all(&mut *tx)
         .await?;
@@ -588,5 +591,47 @@ mod tests {
         let msg = format_syslog_message("srv01", &ev);
         assert!(msg.starts_with("<86>linuxpilot-audit: host=srv01 id=7 "));
         assert!(!msg.contains('\n') && !msg.contains('\r'));
+    }
+
+    #[tokio::test]
+    async fn concurrent_metrics_and_audit_writes_never_hit_busy_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = open(&dir.path().join("concurrent.db")).await.unwrap();
+
+        let p_metrics = pool.clone();
+        let metrics_writer = tokio::spawn(async move {
+            for i in 0..40i64 {
+                sqlx::query("INSERT OR REPLACE INTO metrics(timestamp,payload) VALUES(?,?)")
+                    .bind(1_700_000_000 + i)
+                    .bind(r#"{"cpu":1.0}"#)
+                    .execute(&p_metrics)
+                    .await
+                    .unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let p_audit = pool.clone();
+        let audit_writer = tokio::spawn(async move {
+            for i in 0..40usize {
+                audit(
+                    &p_audit,
+                    Some("alice"),
+                    "files.delete",
+                    &format!("f{i}"),
+                    "success",
+                )
+                .await
+                .unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+
+        metrics_writer.await.unwrap();
+        audit_writer.await.unwrap();
+
+        let v = verify_audit_chain(&pool).await.unwrap();
+        assert!(v.valid, "chain must stay intact: {v:?}");
+        assert_eq!(v.chained_entries, 40);
     }
 }

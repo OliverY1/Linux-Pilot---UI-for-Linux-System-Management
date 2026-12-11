@@ -2049,3 +2049,52 @@ async fn audit_hash_chain_verify_export_external_sink_and_ws_jobs_work() {
     assert_eq!(bad_verify["valid"], false);
     assert!(bad_verify["broken_at_id"].is_i64());
 }
+#[tokio::test]
+async fn totp_confirm_has_strict_rate_limit_and_purge_cleans_deleted_user() {
+    let f = Fixture::new().await;
+    let user = f.session(Limited).await;
+    assert_eq!(
+        f.call("POST", "/auth/2fa/setup", Some(&user), json!({}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    // 10 bad TOTP confirmation attempts exhaust the dedicated OTP budget; 11th returns 429.
+    for _ in 0..10 {
+        assert_eq!(
+            f.call(
+                "POST",
+                "/auth/2fa/confirm",
+                Some(&user),
+                json!({ "code": "000000" })
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        f.call(
+            "POST",
+            "/auth/2fa/confirm",
+            Some(&user),
+            json!({ "code": "000000" })
+        )
+        .await
+        .0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // Purging a deleted user revokes their sessions and deletes their user_totp row.
+    auth::purge_deleted_user(&f.state, &user.2).await;
+    assert_eq!(
+        f.call("GET", "/auth/me", Some(&user), Value::Null).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let totp_left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_totp WHERE username=?")
+        .bind(&user.2)
+        .fetch_one(&f.state.db)
+        .await
+        .unwrap();
+    assert_eq!(totp_left, 0);
+}
