@@ -47,6 +47,16 @@ versioned migrations during startup. A migration failure prevents startup.
 Running services are restarted by package hooks; inspect journal errors after
 upgrade and review the helper policy's `services` list.
 
+### Upgrading from 0.11.0 to 0.11.1
+
+0.11.1 is a security and reliability maintenance release:
+
+- No SQLite migration or helper policy changes are required (`0006` remains the latest schema).
+- Uses `BEGIN IMMEDIATE` for SQLite write transactions (`audit_with_sink`, `prune_audit`, `totp_confirm`, `totp_regenerate_recovery`, `apply_preferences`), preventing `SQLITE_BUSY_SNAPSHOT` errors under concurrent metrics/audit writes.
+- Fixes ISO/IEC 18004 Figure 19 format-information bit ordering in the built-in SVG QR generator so authenticator apps scan TOTP provisioning codes reliably, and allows spaces/hyphens in TOTP confirmation inputs.
+- Adds a dedicated `10/min` rate-limit bucket on `/api/v1/auth/2fa/confirm` and `/api/v1/auth/2fa/recovery-codes`, verifies helper identity in `totp_disable`, and automatically purges `sessions` and `user_totp` rows when `DeleteUser` succeeds.
+- Fixes `/api/v1/ws/jobs?job_id=...` session revalidation when watching another user's job, formats `audit_sink` cleanly on Settings, and adds carrier-negotiation retries when restoring static routes during network rollback.
+
 ### Upgrading from 0.10 to 0.11
 
 0.11 adds real-time job progress WebSocket streaming, tamper-evident SHA-256 hash-chained audit logging, and an optional external audit sink:

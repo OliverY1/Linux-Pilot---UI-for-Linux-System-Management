@@ -21,7 +21,7 @@ Manage Debian, Ubuntu, and Raspberry Pi OS servers from your browser—without c
 ![LinuxPilot Overview with administrative access, live WebSocket telemetry, and server health summary](docs/screenshots/overview.png)
 
 > [!NOTE]
-> **Active development release (`0.11.0`):** LinuxPilot is a security-sensitive server administration tool and has not yet undergone an independent security audit or full disposable-VM distribution test matrix. Keep access private over an SSH tunnel, VPN, or TLS reverse proxy, and review [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) before installing.
+> **Active development release (`0.11.1`):** LinuxPilot is a security-sensitive server administration tool and has not yet undergone an independent security audit or full disposable-VM distribution test matrix. Keep access private over an SSH tunnel, VPN, or TLS reverse proxy, and review [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) before installing.
 
 ---
 
@@ -100,7 +100,7 @@ cargo build --release --workspace --locked
 scripts/build-deb.sh
 
 # Install the generated package from target/packages/
-sudo scripts/install.sh target/packages/linuxpilot_0.11.0_amd64.deb
+sudo scripts/install.sh target/packages/linuxpilot_0.11.1_amd64.deb
 ```
 
 ### Access securely
@@ -119,6 +119,7 @@ Open `http://127.0.0.1:8080`, sign in with your Linux account, click **Limited a
 
 | Version | Highlights |
 | :--- | :--- |
+| **0.11.1** | Maintenance & security hardening: SQLite `BEGIN IMMEDIATE` audit write fix, ISO/IEC 18004 QR format-bit fix, strict TOTP rate limit & deleted-user 2FA/session purge, `/ws/jobs` revalidation fix, and NIC carrier rollback retries. |
 | **0.11.0** | Real-time job progress WebSocket streaming (`/ws/jobs`), SHA-256 hash-chained audit verification (`/audit/verify`), chronological NDJSON audit export (`/audit/export`), and optional append-only JSONL / `/dev/log` syslog sinks. |
 | **0.10.0** | Rollback-guarded runtime `iproute2` network configuration (interfaces, MTU, IPv4/IPv6 CIDR addresses, static routes) with loopback/link-local protection and persistence backend detection. |
 | **0.9.0** | RFC 6238 TOTP two-factor authentication, zero-dependency SVG QR provisioning, replay protection, and 8 single-use recovery codes. |

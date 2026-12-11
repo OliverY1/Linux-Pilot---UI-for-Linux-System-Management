@@ -1,7 +1,14 @@
 # Implementation status
 
-LinuxPilot 0.11.0 is an **incomplete, security-sensitive development release**.
+LinuxPilot 0.11.1 is an **incomplete, security-sensitive development release**.
 It does not yet satisfy the full product definition of done. Updated 2026-12-11.
+
+> **0.11.1 fixes SQLite `SQLITE_BUSY_SNAPSHOT` audit write races, QR format-bit ordering, and 2FA/WS hardening**
+> across versions 0.8.0–0.11.0: switches write transactions to `BEGIN IMMEDIATE`,
+> fixes ISO/IEC 18004 Figure 19 format bits in `frontend/src/lib/qr.ts`, adds a
+> dedicated `10/min` OTP rate limit and deleted-user session/2FA cleanup,
+> tightens `/ws/jobs?job_id=...` revalidation, formats `audit_sink` cleanly on
+> Settings, and adds carrier retries on physical NIC network rollback.
 
 > **0.11.0 adds Real-Time Job WebSocket Streaming, Tamper-Evident SHA-256 Hash-Chained Audit Logging & External Audit Sinks**
 > via `GET /api/v1/ws/jobs` (live operation job transitions and streaming APT
