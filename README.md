@@ -1,192 +1,179 @@
+<div align="center">
+
 # LinuxPilot
 
-Native, self-hosted Linux server administration, built with Rust and React.
-LinuxPilot manages the machine it runs on. It needs no cloud service, Docker
-runtime, AI, or language model.
+**Native, self-hosted Linux server administration built with Rust and React.**
 
-**Development release:** monitoring, OS inspection, confined text-file & home-directory workflows,
-APT package and repository management, rollback-guarded UFW firewall, OpenSSH server, and runtime
-network configuration, opt-in Docker inspection/control, typed systemd scheduled
-user jobs, SMART storage/mount administration, and a restricted non-root browser PTY terminal work today. People sign in with Linux accounts, as in cockpit.
-0.11.0 adds real-time job progress WebSocket streaming (`/ws/jobs`), SHA-256 hash-chained audit integrity verification (`/audit/verify`), NDJSON audit exports, and optional append-only JSONL / `/dev/log` syslog audit sinks; 0.10.0 adds rollback-guarded runtime network configuration (interfaces, MTU, IPv4/IPv6 addresses, and static routes with loopback protection and automatic dead-man's-switch rollback); 0.9.0 adds TOTP two-factor sign-in with QR provisioning and single-use recovery codes; 0.8.0 adds OpenAPI 3.1 schema generation and configuration backup/restore validation; 0.7.0 adds the restricted browser PTY terminal (native Rust POSIX PTY, OS identity mapping, idle timeouts, xterm.js UI); 0.6.0 adds SMART disk health telemetry, `/etc/fstab` & mount administration, and APT repository diagnostics/toggling; 0.5.0 adds helper-backed Docker inspection/control and typed non-root systemd
-scheduled tasks; 0.3.0 was verified in the browser (including real package
-installs and removals) on Debian 12 (arm64), and sign-in was also verified on
-Debian 13 (amd64).
-Most privileged administration has not yet been validated in disposable
-distribution integration tests. This is
-not a complete production release. See [implementation status](IMPLEMENTATION_STATUS.md)
-and the [checkable plan](IMPLEMENTATION_PLAN.md) before installation.
+Manage Debian, Ubuntu, and Raspberry Pi OS servers from your browser—without cloud dependencies, agents, containers, or a Node.js runtime.
 
-![LinuxPilot 0.9.0 Overview with administrative access, captured by Playwright on a real Linux Mint 22.3 host](docs/screenshots/overview.png)
+[![CI](https://github.com/OliverY1/LinuxPilot/actions/workflows/ci.yml/badge.svg)](https://github.com/OliverY1/LinuxPilot/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/OliverY1/LinuxPilot?color=3cbfa6)](https://github.com/OliverY1/LinuxPilot/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Platforms](https://img.shields.io/badge/platforms-Debian%20%7C%20Ubuntu%20%7C%20Raspberry%20Pi%20OS-informational)
+![Architectures](https://img.shields.io/badge/arch-amd64%20%7C%20arm64-informational)
 
-## Implemented capabilities
+**[Website](https://oliveryouness.se/linuxpilot/)** · **[Releases](https://github.com/OliverY1/LinuxPilot/releases)** · **[Installation](docs/installation.md)** · **[Security Model](docs/security-model.md)** · **[API & OpenAPI](docs/api.md)**
 
-- Sign in with your Linux account through PAM. Everyone gets limited, read-only
-  access; members of `sudo` can turn on administrative access with their
-  password, as in cockpit.
-- Revocable sessions, CSRF and Origin checks, permission enforcement, real-time
-  job progress WebSocket streaming (`/ws/jobs`), SHA-256 hash-chained audit
-  integrity verification (`/audit/verify`, `/audit/export`), and optional
-  append-only JSONL / `/dev/log` syslog external audit sinks.
-- Live CPU, per-core usage, memory, swap, disk, throughput, uptime and sensors;
-  one collector, authenticated WebSocket updates, SQLite history and charts.
-- Real local Linux account/group inventory, process details, D-Bus systemd units
-  and dependencies, bounded system journal queries and JSON export.
-- Network interfaces/routes/DNS/listeners and block-device trees. No mock
-  production data.
-- Helper-backed Docker inspection and opt-in container control: administrators
-  can inspect containers, images, volumes, networks and bounded container logs
-  without adding the API user to the `docker` group; setting
-  `docker_management = true` in `/etc/linuxpilot/helper.toml` unlocks start,
-  stop, restart, pause, unpause and non-forced container removal.
-- Typed Scheduled Tasks (`systemd` timers): inspect system and managed timers
-  with schedules, next/last run times and log links; create, edit, enable,
-  disable, trigger and delete hardened `linuxpilot-job-*` user timers running
-  as non-root accounts with `NoNewPrivileges=yes` and `systemd-analyze calendar`
-  validation.
-- Rollback-guarded runtime network management: inspect live `iproute2`
-  interfaces, MTU, IPv4/IPv6 addresses, routing tables, DNS, listening sockets,
-  and detected persistent backend (`netplan`, `NetworkManager`,
-  `systemd-networkd`, `ifupdown`); toggle interface link state, adjust MTU,
-  add/remove addresses, and add/delete static routes with loopback/link-local
-  protection and automatic timed rollback (`linuxpilot-rollback-network.timer`).
-- Rollback-guarded UFW firewall management: read live rules, default policies,
-  IPv6 and logging state through the helper; add/delete typed rules, update
-  defaults/logging, and enable/disable UFW. Every change starts a transient
-  systemd rollback timer (30–300 s, default 60 s) that restores the pre-change
-  UFW snapshot automatically unless confirmed.
-- Rollback-guarded OpenSSH server management: inspect effective `sshd -T`
-  configuration and systemd service/`ssh.socket` activation; manage typed
-  overrides in `/etc/ssh/sshd_config.d/00-linuxpilot.conf` (validated with
-  `sshd -t` before reloading) with lockout guards and automatic timed rollback.
-- Package management with APT: refresh package lists, see pending and security
-  updates, upgrade, install, remove and purge packages, and finish an interrupted
-  dpkg run. Every transaction is previewed; the helper refuses one that would
-  remove a protected package or anything that was not in the preview. It runs
-  as a transient systemd unit with live output, and survives LinuxPilot upgrading
-  and restarting itself. A restart-required notice follows kernel and library
-  updates.
-- A keyboard-first [file manager](docs/file-manager.md) for the managed file area,
-  with Columns, Icons and List views, fuzzy filtering, a preview pane, drag and
-  drop, copy/cut/paste, uploads, a text editor with conflict detection and mode,
-  owner and ACL editors. Its design follows [Strata](https://github.com/lgse/strata).
-  Every path is confined to one directory; there is no general root file access.
-- Session revocation, monitoring preferences, theme, searchable/sortable/paginated
-  tables and responsive navigation.
-- Separate privileged helper with peer-credential checks that runs sign-in and a
-  fixed set of typed account/group/service/process/file-permission operations,
-  each checked against a live administrative session.
+</div>
 
-Persistent network profile authoring, recursive ACLs and home
-directory moves remain unavailable. Each corresponding interface explains its
-actual capability limits.
+---
 
-## Run from source
+![LinuxPilot Overview with administrative access, live WebSocket telemetry, and server health summary](docs/screenshots/overview.png)
 
-LinuxPilot targets Debian (and Ubuntu and Raspberry Pi OS) with systemd. Use a
-current stable Rust toolchain, Node.js 24, npm and `libpam0g-dev`. Fresh-system
-installation and ARM64 runtime verification remain pending.
+> [!NOTE]
+> **Active development release (`0.11.0`):** LinuxPilot is a security-sensitive server administration tool and has not yet undergone an independent security audit or full disposable-VM distribution test matrix. Keep access private over an SSH tunnel, VPN, or TLS reverse proxy, and review [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) before installing.
 
-```sh
-npm ci --prefix frontend
-npm run build --prefix frontend
-cargo build --workspace
-```
+---
 
-Sign-in needs the privileged helper running as root next to the API, which runs
-as your normal **unprivileged** user. The [developer guide](docs/development.md)
-has the exact commands. There are no default passwords: you sign in with your
-Linux account. `var/` contains private local development data.
+## Why LinuxPilot
 
-For frontend hot reload, use the configuration in the [developer guide](docs/development.md).
-The production frontend is served by the Rust executable from disk; no Node
-process is required at runtime.
+- **Privilege-separated by design** — The web and WebSocket server (`linuxpilot`) runs as an unprivileged system user with an empty Linux capability set. Only the separate root helper (`linuxpilot-helper`) validates live administrative tokens over a `SO_PEERCRED`-checked Unix socket and executes fixed, typed allowlisted operations—never arbitrary shell strings.
+- **Real Linux identity + 2FA** — Sign in with existing Linux accounts via PAM, optionally protected by RFC 6238 TOTP authenticator codes and single-use recovery codes. Everyone starts with limited read-only access; members of `sudo` elevate explicitly with a password prompt.
+- **Dead-man's-switch rollback** — Connectivity-sensitive mutations (UFW firewall, OpenSSH overrides, and runtime `iproute2` network changes) snapshot pre-change state and arm a transient systemd rollback timer (30–300 s) that restores the previous state automatically if you lose access before confirming.
+- **Single-host, zero runtime bloat** — Compiled Rust binaries serve the static React bundle directly from disk. No cloud service, Docker daemon, Python runtime, or Node.js process is required in production.
 
-## Architecture and stack
+---
+
+## Capabilities
+
+| Domain | Included Features |
+| :--- | :--- |
+| **Access & Security** | PAM Linux sign-in, explicit `sudo` elevation, RFC 6238 TOTP 2FA with SVG QR provisioning & 8 single-use recovery codes, HttpOnly `SameSite=Strict` sessions, CSRF/Origin enforcement, SHA-256 hash-chained audit verification (`/audit/verify`), chronological NDJSON export (`/audit/export`), optional append-only JSONL & `/dev/log` syslog external audit sinks. |
+| **Monitoring & Logs** | Unified `sysinfo` collector over authenticated WebSockets (`/ws/metrics`), historical SQLite charts (CPU, per-core usage, RAM, swap, disk, network throughput, load, hardware sensors), process table & `pidfd`-pinned signaling, cursor-paginated `journalctl` viewer with live WebSocket streaming (`/ws/logs`), real-time job progress streaming (`/ws/jobs`). |
+| **Network, Firewall & SSH** | Rollback-guarded runtime `iproute2` interface state, MTU, IPv4/IPv6 CIDR addresses, and static routes (loopback/link-local/kernel-route protected, persistence backend detection); rollback-guarded UFW rules, defaults & logging; rollback-guarded OpenSSH drop-in overrides (`/etc/ssh/sshd_config.d/00-linuxpilot.conf`) validated with `sshd -t` and Ubuntu 24.04+ `ssh.socket` detection. |
+| **Packages, Storage & Docker** | APT refresh, upgrade, install, remove, purge, and `dpkg --configure -a` executed in restart-surviving transient systemd units with mandatory `apt-get -s` preview & protected-package guards; third-party APT `.list`/`.sources` toggling & GPG diagnostics; hierarchical `lsblk` tree, SMART disk health (`smartctl`), `/etc/fstab` & mount/unmount/TRIM actions; helper-backed Docker inventory, bounded logs, and opt-in container control (`docker_management = false` by default). |
+| **Files, Terminal & Automation** | Keyboard-first [File Manager](docs/file-manager.md) (Columns/Icons/List views, fuzzy filter, preview pane, drag-and-drop, SHA-256 conflict-checked editor) supporting both your Linux home directory (privilege-dropped worker) and the confined managed root, plus mode/owner/POSIX ACL editors; restricted non-root browser PTY terminal (`@xterm/xterm`, native Rust POSIX PTY, idle timeouts, zero keystroke logging); hardened non-root `linuxpilot-job-*` systemd timers; OpenAPI 3.1.0 spec (`/api/v1/openapi.json`) & validated configuration backup/restore. |
+
+> **Current limits:** Persistent netplan/NetworkManager profile authoring, recursive POSIX ACLs, and OS home-directory moves are intentionally not enabled yet. See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) for the exact scope and verification matrix.
+
+---
+
+## Architecture
 
 ```mermaid
 flowchart LR
-  Browser[React browser UI] -->|HTTP + authenticated WebSocket| API[Unprivileged Axum API]
-  API --> DB[(SQLite)]
-  API --> Read[sysinfo / system D-Bus / bounded OS queries]
-  API -->|protected Unix socket| Helper[Privileged typed helper]
-  Helper --> PAM[PAM sign-in and sudo group check]
-  Policy[Root-owned policy] --> Helper
-  Helper --> OS[Explicitly permitted OS operations]
+  Browser["React SPA (TypeScript + Vite)"] -->|"HTTP + WebSockets (Metrics / Logs / Jobs / Terminal)"| API["linuxpilot (unprivileged Axum service)"]
+  API --> DB[("SQLite + SHA-256 Audit Chain")]
+  API -.->|"Optional"| Sink["External Audit Sink (JSONL / syslog)"]
+  API --> Read["sysinfo · D-Bus · journalctl · iproute2"]
+  API -->|"SO_PEERCRED Unix Socket"| Helper["linuxpilot-helper (root)"]
+  Policy["/etc/linuxpilot/helper.toml (0600 root)"] --> Helper
+  Helper --> PAM["PAM Sign-in & sudo Check"]
+  Helper --> Rollback["Transient systemd Rollback Timers"]
+  Helper --> OS["Typed OS Adapters & Privilege-Dropped Workers"]
 ```
 
-Rust, Axum, Tokio, Serde, SQLx/SQLite, sysinfo, zbus and tracing power the server.
-React, strict TypeScript, Vite, Tailwind, locally owned shadcn-style components,
-Radix dialogs, React Router, TanStack Query, Recharts and Lucide power the UI.
-See [architecture](docs/architecture.md) and [security model](docs/security-model.md).
+- **Backend:** Rust (edition 2024), Axum, Tokio, SQLx/SQLite, `sysinfo`, `zbus`, `cap-std`, `sha2`, `tracing`.
+- **Frontend:** React, strict TypeScript, Vite, Tailwind CSS, Radix dialogs, TanStack Query, React Router, Recharts, `@xterm/xterm`, Lucide icons.
 
-## Packages and installation
+For deeper design details, see [docs/architecture.md](docs/architecture.md) and [docs/security-model.md](docs/security-model.md).
+
+---
+
+## Quick Start
+
+### Install from a `.deb` release
+
+Prebuilt packages for `amd64` and `arm64` with `SHA256SUMS` are published on [GitHub Releases](https://github.com/OliverY1/LinuxPilot/releases):
 
 ```sh
-cargo build --release --workspace --locked
+# 1. Download the release package and checksums (substitute arm64 on Raspberry Pi / ARM servers)
+curl -fsSLO https://github.com/OliverY1/LinuxPilot/releases/latest/download/SHA256SUMS
+# Download the matching linuxpilot_<version>_<arch>.deb from Releases, then verify:
+sha256sum -c SHA256SUMS --ignore-missing
+
+# 2. Install both systemd services (linuxpilot + linuxpilot-helper)
+sudo apt-get install ./linuxpilot_*.deb
+```
+
+### Build from source
+
+Requires Debian, Ubuntu, or Raspberry Pi OS with systemd, a current stable Rust toolchain, Node.js 24, `libpam0g-dev`, and `dpkg-dev` (for `.deb` packaging):
+
+```sh
+git clone https://github.com/OliverY1/LinuxPilot.git
+cd LinuxPilot
+
+npm ci --prefix frontend
 npm run build --prefix frontend
+cargo build --release --workspace --locked
 scripts/build-deb.sh
+
+# Install the generated package from target/packages/
+sudo scripts/install.sh target/packages/linuxpilot_0.11.0_amd64.deb
 ```
 
-This creates a native `.deb` under `target/packages/`. The script requires
-`dpkg-dev` and computes libc dependencies from the binaries. Build natively on the
-oldest distribution you intend to support. CI defines native amd64/arm64 jobs;
-that configuration is not evidence of a completed ARM64 release.
+### Access securely
 
-Review the package and status before installing:
+`linuxpilot` binds to `127.0.0.1:8080` by default. Forward the port over SSH (or place it behind a VPN / TLS reverse proxy—never expose plain HTTP on an untrusted network):
 
 ```sh
-sudo scripts/install.sh target/packages/linuxpilot_0.9.0_amd64.deb
+ssh -L 8080:127.0.0.1:8080 your-server
 ```
 
-The API binds to loopback and runs as `linuxpilot`; the helper runs as root and
-checks sign-ins. Open the page and sign in with a Linux account. Members of `sudo`
-click **Limited access** in the top bar to turn on administrative access; add an
-account with `sudo adduser NAME sudo`. Services that administrators may control
-are listed in `/etc/linuxpilot/helper.toml`. See [installation](docs/installation.md),
-[configuration](docs/configuration.md) and [upgrades](docs/releasing.md).
-For remote access, use an SSH tunnel, VPN or TLS reverse proxy. Never expose the
-HTTP port directly on an untrusted network.
+Open `http://127.0.0.1:8080`, sign in with your Linux account, click **Limited access** in the top bar to unlock administrative actions (requires membership in `sudo`), and optionally enroll TOTP 2FA under **Settings**. Service control allowlists and feature toggles live in `/etc/linuxpilot/helper.toml` (see [docs/configuration.md](docs/configuration.md)).
 
-## Development and verification
+---
+
+## Release History
+
+| Version | Highlights |
+| :--- | :--- |
+| **0.11.0** | Real-time job progress WebSocket streaming (`/ws/jobs`), SHA-256 hash-chained audit verification (`/audit/verify`), chronological NDJSON audit export (`/audit/export`), and optional append-only JSONL / `/dev/log` syslog sinks. |
+| **0.10.0** | Rollback-guarded runtime `iproute2` network configuration (interfaces, MTU, IPv4/IPv6 CIDR addresses, static routes) with loopback/link-local protection and persistence backend detection. |
+| **0.9.0** | RFC 6238 TOTP two-factor authentication, zero-dependency SVG QR provisioning, replay protection, and 8 single-use recovery codes. |
+| **0.8.0** | OpenAPI 3.1.0 schema endpoint (`/api/v1/openapi.json`), `schema_version: 2` sanitized exports, and validated configuration backup/restore UI. |
+| **0.7.x** | Restricted non-root browser PTY terminal (native Rust POSIX PTY + `@xterm/xterm`, idle timeouts, zero keystroke logging), Overview disk deduplication, and expanded E2E coverage. |
+| **0.6.0** | SMART disk health telemetry, `/etc/fstab` & guarded mount/unmount/TRIM administration, and third-party APT repository toggling with GPG diagnostics. |
+| **0.5.0** | Helper-backed Docker inspection & opt-in container lifecycle control, plus hardened non-root `linuxpilot-job-*` systemd scheduled tasks. |
+| **0.4.0** | Rollback-guarded UFW firewall and OpenSSH drop-in management, plus dedicated Overview and Monitoring views. |
+| **0.3.0** | APT package transactions in restart-surviving transient systemd units with simulation previews and metadata/ACL preservation on file save. |
+| **0.2.0** | Linux PAM account sign-in, explicit `sudo` elevation, and keyboard-first File Manager. |
+| **0.1.0** | Initial live telemetry collector, OS inventory, confined managed files, and root privileged helper. |
+
+---
+
+## Development & Verification
 
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
-npm test --prefix frontend
+python3 -m unittest discover -s tests -p "test_*.py"
+
+npm run lint --prefix frontend
+npm run test --prefix frontend
+npm run format:check --prefix frontend
 npm run build --prefix frontend
-cargo build --workspace --locked
-cd frontend
-npx playwright install chromium
-LINUXPILOT_E2E_SYSTEM=1 npm run test:e2e   # in a VM or on CI
+
+# Full browser E2E suite (disposable VM or CI — creates temporary accounts & runs root helper)
+LINUXPILOT_E2E_SYSTEM=1 npm run test:e2e --prefix frontend
 ```
 
-Unit and API tests use isolated databases and file roots and do not change the
-host. The browser workflow signs in with real accounts: it needs
-`LINUXPILOT_E2E_SYSTEM=1` and passwordless sudo, creates two test accounts and
-runs the helper as root, then removes them. Run it in a VM or on CI.
-See [testing](docs/testing.md) for remaining privileged coverage.
+Unit, API, contract parity, and Vitest suites run against isolated temporary SQLite databases and file roots without modifying the host. See [docs/development.md](docs/development.md) and [docs/testing.md](docs/testing.md).
+
+---
 
 ## Documentation
 
-[API](docs/api.md) · [File manager](docs/file-manager.md) · [Security](SECURITY.md) · [Dependency review](docs/dependency-review.md) · [Troubleshooting](docs/troubleshooting.md)
-· [Contributing](CONTRIBUTING.md) · [License](LICENSE)
+| Document | Description |
+| :--- | :--- |
+| [Website](https://oliveryouness.se/linuxpilot/) | Product overview, architecture walkthrough, and installation guide |
+| [Installation](docs/installation.md) | Package installation, remote SSH/VPN/TLS setup, and systemd units |
+| [Configuration](docs/configuration.md) | `/etc/linuxpilot/linuxpilot.toml` and `/etc/linuxpilot/helper.toml` reference |
+| [Architecture](docs/architecture.md) | Process split, IPC framing, collectors, and data flows |
+| [Security Model](docs/security-model.md) | Threat model, privilege boundaries, rollback timers, and audit chain guarantees |
+| [API & OpenAPI](docs/api.md) | Complete `/api/v1` REST, operation, and WebSocket reference |
+| [File Manager](docs/file-manager.md) | Home & managed scopes, keyboard shortcuts, conflict checks, and ACL editing |
+| [Upgrades & Backups](docs/releasing.md) | Version-by-version upgrade notes and offline backup/restore procedures |
+| [Testing](docs/testing.md) & [Troubleshooting](docs/troubleshooting.md) | Verification suites, VM test harness, and diagnostics |
+| [Implementation Status](IMPLEMENTATION_STATUS.md) | Verified scope, known limitations, and next milestones |
+| [Security Policy](SECURITY.md) & [Contributing](CONTRIBUTING.md) | Vulnerability reporting and contribution standards |
 
-## Acknowledgements
+---
 
-The file manager's interaction design (Miller columns, keyboard navigation,
-fuzzy filtering and the preview pane) follows [Strata](https://github.com/lgse/strata)
-by LGSE Ltd., an MIT-licensed file manager for Linux desktops. LinuxPilot shares
-no code with it.
+## Acknowledgements & License
 
-## Roadmap
+The file manager's interaction design (Miller columns, keyboard navigation, fuzzy filtering, and preview pane) is inspired by [Strata](https://github.com/lgse/strata) by LGSE Ltd. (MIT). LinuxPilot shares no code with it.
 
-Finish privileged integration fixtures and distribution packaging validation,
-then account/authorized-key lifecycle, ACL/ownership operations and durable jobs.
-Add APT previews and recovery, connectivity rollback for network/firewall/SSH,
-restricted scheduling, explicit Docker capabilities, and finally a restricted PTY
-terminal. The exact remaining work lives in `IMPLEMENTATION_STATUS.md`.
-
-Licensed under MIT. No releases or external support channels are implied by this
-source repository.
+Licensed under the [MIT License](LICENSE). Built and maintained by [Oliver Youness](https://oliveryouness.se/linuxpilot/).
