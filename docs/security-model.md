@@ -129,8 +129,14 @@ rollback so an administrator cannot permanently lock themselves out:
 - Confirming removes the snapshot before stopping the timer (preventing a race
   with an expiring timer) and verifies the 16-hex-digit rollback ID so a stale
   timer can never revert a newer confirmed change.
-- `firewall_management = false` and `ssh_management = false` in
-  `/etc/linuxpilot/helper.toml` disable either capability independently.
+- `firewall_management = false`, `ssh_management = false`, and
+  `network_management = false` in `/etc/linuxpilot/helper.toml` disable each
+  capability independently.
+- Runtime `iproute2` network mutations (`network.manage`) refuse modifying `lo`
+  (loopback), link-local `fe80::` addresses, and kernel-managed routes, validate
+  strict IP/CIDR/MTU bounds in Rust before invoking `/usr/sbin/ip`, and arm a
+  transient `linuxpilot-rollback-network.timer` snapshot restoring administrative
+  link state, MTU, addresses, and non-kernel routes automatically if unconfirmed.
 - The helper unit includes `CAP_NET_ADMIN` and `CAP_NET_RAW` for UFW netfilter
   inspection and rule changes over `AF_NETLINK` (`iptables-nft`, default on
   Debian 12/13 and Ubuntu 22.04/24.04). Servers switched to `iptables-legacy`

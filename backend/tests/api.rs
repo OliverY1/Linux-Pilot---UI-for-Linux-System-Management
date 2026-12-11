@@ -1729,3 +1729,136 @@ async fn totp_two_factor_lifecycle_and_replay_protection() {
     assert!(audit_str.contains("auth.2fa.recovery_regen"));
     assert!(!audit_str.contains(&secret));
 }
+#[tokio::test]
+async fn network_status_and_rollback_guarded_operations_enforce_policy_and_validation() {
+    let f = Fixture::new().await;
+    let viewer = f.session(Limited).await;
+    let admin = f.session(Administrative).await;
+
+    // Limited users can read live network inventory (helper fallback works cleanly).
+    let (status, net) = f.call("GET", "/network", Some(&viewer), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(net["helper_available"], false);
+    assert_eq!(net["management"], false);
+    assert!(net["interfaces"].is_array());
+    assert!(net["routes"].is_array());
+    assert!(net["dns"]["nameservers"].is_array());
+
+    // Capabilities no longer mark network_changes as disabled.
+    let (cap_st, caps) = f
+        .call("GET", "/capabilities", Some(&admin), Value::Null)
+        .await;
+    assert_eq!(cap_st, StatusCode::OK);
+    assert!(caps["disabled"]["network_changes"].is_null());
+    assert!(
+        caps["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "network.manage")
+    );
+
+    // Limited access cannot mutate network configuration or confirm/revert rollbacks.
+    assert_eq!(
+        f.call(
+            "POST",
+            "/operations",
+            Some(&viewer),
+            json!({
+                "operation": {
+                    "operation": "network",
+                    "change": { "action": "set_mtu", "interface": "eth0", "mtu": 1500 },
+                    "rollback_seconds": 60
+                },
+                "confirmed": true
+            })
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        f.call(
+            "POST",
+            "/operations",
+            Some(&viewer),
+            json!({
+                "operation": {
+                    "operation": "confirm_rollback",
+                    "domain": "network",
+                    "id": "0123456789abcdef"
+                },
+                "confirmed": true
+            })
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Invalid / protected network changes are rejected with 400 before touching helper.
+    for bad in [
+        json!({
+            "operation": {
+                "operation": "network",
+                "change": { "action": "set_link_state", "interface": "lo", "up": false },
+                "rollback_seconds": 60
+            },
+            "confirmed": true
+        }),
+        json!({
+            "operation": {
+                "operation": "network",
+                "change": { "action": "add_address", "interface": "eth0", "cidr": "fe80::1/64" },
+                "rollback_seconds": 60
+            },
+            "confirmed": true
+        }),
+        json!({
+            "operation": {
+                "operation": "network",
+                "change": {
+                    "action": "add_route",
+                    "destination": "10.0.0.0/8",
+                    "gateway": "2001:db8::1",
+                    "interface": "eth0"
+                },
+                "rollback_seconds": 60
+            },
+            "confirmed": true
+        }),
+        json!({
+            "operation": {
+                "operation": "network",
+                "change": { "action": "set_mtu", "interface": "eth0", "mtu": 1500 },
+                "rollback_seconds": 60
+            },
+            "confirmed": false
+        }),
+    ] {
+        assert_eq!(
+            f.call("POST", "/operations", Some(&admin), bad).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    // Valid network change with admin reaches the helper boundary (503 without helper).
+    assert_eq!(
+        f.call(
+            "POST",
+            "/operations",
+            Some(&admin),
+            json!({
+                "operation": {
+                    "operation": "network",
+                    "change": { "action": "set_mtu", "interface": "eth0", "mtu": 1420 },
+                    "rollback_seconds": 60
+                },
+                "confirmed": true
+            })
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}

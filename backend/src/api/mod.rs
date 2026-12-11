@@ -135,9 +135,13 @@ pub async fn user_ssh_keys(
     let result = privileged(&s, &a, Operation::ListSshKeys { username }).await?;
     Ok(Json(result.data.unwrap_or_else(|| json!({"keys": []}))))
 }
-pub async fn network(a: Auth) -> ApiResult<Json<Value>> {
+pub async fn network(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
     a.require("network.read")?;
-    Ok(Json(inventory::network().await?))
+    match helper::call(&s, HelperRequest::NetworkStatus).await {
+        Ok(resp) => Ok(Json(resp.data.unwrap_or_else(|| json!({})))),
+        Err(e) if e.1 == "helper_unavailable" => Ok(Json(inventory::network().await?)),
+        Err(e) => Err(e),
+    }
 }
 pub async fn storage(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
     a.require("storage.read")?;
@@ -532,7 +536,7 @@ pub async fn operate_async(
 }
 pub async fn capabilities(a: Auth) -> Json<Value> {
     Json(
-        json!({"permissions":a.permissions,"username":a.username,"administrator":a.administrator,"can_administer":a.can_administer,"privileged_operations":"Require administrative access: a helper-issued token for a member of the administrator group","disabled":{"network_changes":"Connection rollback adapter pending","disk_changes":"Device identity and recovery guards pending","sudo_policies":"Restricted policy validation pending"}}),
+        json!({"permissions":a.permissions,"username":a.username,"administrator":a.administrator,"can_administer":a.can_administer,"privileged_operations":"Require administrative access: a helper-issued token for a member of the administrator group","disabled":{"disk_changes":"Device identity and recovery guards pending","sudo_policies":"Restricted policy validation pending"}}),
     )
 }
 pub async fn settings(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {

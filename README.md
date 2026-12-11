@@ -5,10 +5,10 @@ LinuxPilot manages the machine it runs on. It needs no cloud service, Docker
 runtime, AI, or language model.
 
 **Development release:** monitoring, OS inspection, confined text-file & home-directory workflows,
-APT package and repository management, rollback-guarded UFW firewall and OpenSSH server
-configuration, opt-in Docker inspection/control, typed systemd scheduled
+APT package and repository management, rollback-guarded UFW firewall, OpenSSH server, and runtime
+network configuration, opt-in Docker inspection/control, typed systemd scheduled
 user jobs, SMART storage/mount administration, and a restricted non-root browser PTY terminal work today. People sign in with Linux accounts, as in cockpit.
-0.9.0 adds TOTP two-factor sign-in with QR provisioning and single-use recovery codes; 0.8.0 adds OpenAPI 3.1 schema generation and configuration backup/restore validation; 0.7.0 adds the restricted browser PTY terminal (native Rust POSIX PTY, OS identity mapping, idle timeouts, xterm.js UI); 0.6.0 adds SMART disk health telemetry, `/etc/fstab` & mount administration, and APT repository diagnostics/toggling; 0.5.0 adds helper-backed Docker inspection/control and typed non-root systemd
+0.10.0 adds rollback-guarded runtime network configuration (interfaces, MTU, IPv4/IPv6 addresses, and static routes with loopback protection and automatic dead-man's-switch rollback); 0.9.0 adds TOTP two-factor sign-in with QR provisioning and single-use recovery codes; 0.8.0 adds OpenAPI 3.1 schema generation and configuration backup/restore validation; 0.7.0 adds the restricted browser PTY terminal (native Rust POSIX PTY, OS identity mapping, idle timeouts, xterm.js UI); 0.6.0 adds SMART disk health telemetry, `/etc/fstab` & mount administration, and APT repository diagnostics/toggling; 0.5.0 adds helper-backed Docker inspection/control and typed non-root systemd
 scheduled tasks; 0.3.0 was verified in the browser (including real package
 installs and removals) on Debian 12 (arm64), and sign-in was also verified on
 Debian 13 (amd64).
@@ -41,6 +41,12 @@ and the [checkable plan](IMPLEMENTATION_PLAN.md) before installation.
   disable, trigger and delete hardened `linuxpilot-job-*` user timers running
   as non-root accounts with `NoNewPrivileges=yes` and `systemd-analyze calendar`
   validation.
+- Rollback-guarded runtime network management: inspect live `iproute2`
+  interfaces, MTU, IPv4/IPv6 addresses, routing tables, DNS, listening sockets,
+  and detected persistent backend (`netplan`, `NetworkManager`,
+  `systemd-networkd`, `ifupdown`); toggle interface link state, adjust MTU,
+  add/remove addresses, and add/delete static routes with loopback/link-local
+  protection and automatic timed rollback (`linuxpilot-rollback-network.timer`).
 - Rollback-guarded UFW firewall management: read live rules, default policies,
   IPv6 and logging state through the helper; add/delete typed rules, update
   defaults/logging, and enable/disable UFW. Every change starts a transient
@@ -68,7 +74,7 @@ and the [checkable plan](IMPLEMENTATION_PLAN.md) before installation.
   fixed set of typed account/group/service/process/file-permission operations,
   each checked against a live administrative session.
 
-Network interface/route changes, recursive ACLs and home
+Persistent network profile authoring, recursive ACLs and home
 directory moves remain unavailable. Each corresponding interface explains its
 actual capability limits.
 

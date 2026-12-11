@@ -108,7 +108,8 @@ export const groups: {
         path: "/network",
         label: "Network",
         icon: Network,
-        description: "Interfaces, addresses, routes and listening sockets.",
+        description:
+          "Interfaces, addresses, MTU, static routes, DNS and listening sockets with timed rollback.",
       },
       {
         path: "/firewall",

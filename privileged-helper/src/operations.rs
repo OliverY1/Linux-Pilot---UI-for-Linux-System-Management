@@ -687,6 +687,12 @@ pub fn validate(op: &Operation, policy: &Policy, actor: &str) -> anyhow::Result<
                 "SSH daemon management is turned off in the helper policy"
             );
         }
+        Operation::Network { .. } => {
+            anyhow::ensure!(
+                policy.network_management,
+                "Network management is turned off in the helper policy"
+            );
+        }
         Operation::ConfirmRollback { domain, .. } | Operation::RevertRollback { domain, .. } => {
             match domain {
                 linuxpilot_shared::RollbackDomain::Firewall => {
@@ -699,6 +705,12 @@ pub fn validate(op: &Operation, policy: &Policy, actor: &str) -> anyhow::Result<
                     anyhow::ensure!(
                         policy.ssh_management,
                         "SSH daemon management is turned off in the helper policy"
+                    );
+                }
+                linuxpilot_shared::RollbackDomain::Network => {
+                    anyhow::ensure!(
+                        policy.network_management,
+                        "Network management is turned off in the helper policy"
                     );
                 }
             }
@@ -900,6 +912,14 @@ pub async fn execute(
             rollback_seconds,
         } => {
             return crate::ssh::apply(settings, *rollback_seconds, policy)
+                .await
+                .map(Some);
+        }
+        Operation::Network {
+            change,
+            rollback_seconds,
+        } => {
+            return crate::network::apply(change, *rollback_seconds, policy)
                 .await
                 .map(Some);
         }

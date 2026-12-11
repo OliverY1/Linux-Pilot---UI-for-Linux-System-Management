@@ -46,6 +46,13 @@ pub enum RollbackPayload {
         service_unit: Option<String>,
         service_active: bool,
     },
+    Network {
+        interface: String,
+        was_up: bool,
+        mtu: u32,
+        addresses: Vec<String>,
+        routes: Vec<crate::network::SavedRoute>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -338,6 +345,13 @@ pub async fn execute_restore(payload: &RollbackPayload) -> anyhow::Result<()> {
             )
             .await
         }
+        RollbackPayload::Network {
+            interface,
+            was_up,
+            mtu,
+            addresses,
+            routes,
+        } => crate::network::restore(interface, *was_up, *mtu, addresses, routes).await,
     }
 }
 

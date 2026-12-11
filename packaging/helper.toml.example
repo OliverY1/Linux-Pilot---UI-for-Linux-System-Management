@@ -30,6 +30,11 @@ services = []
 # validated with sshd -t and guarded by timed automatic rollback). Set to false to turn it off.
 # ssh_management = true
 
+# Runtime iproute2 network configuration on the Network page (link state, MTU,
+# IPv4/IPv6 addresses, and static routes, guarded by timed automatic rollback).
+# Set to false to turn it off.
+# network_management = true
+
 # Docker container lifecycle control (start, stop, restart, pause, unpause,
 # non-forced remove) on the Docker page. Off by default because Docker control
 # is root-equivalent; set to true to opt in on hosts where administrators

@@ -81,7 +81,7 @@ Permissions with limited access: `system.read`, `processes.read`, `users.read`,
 | /services | services.read | Loaded service and timer units via D-Bus |
 | /services/{name} | services.read | Dependencies and unit file state |
 | /logs | logs.read | Up to 200 visible journal entries with cursors |
-| /network | network.read | iproute2 interfaces/routes, DNS, listeners |
+| /network | network.read | Helper-backed iproute2 interfaces (with loopback protection), IPv4/IPv6 routes, structured DNS, listeners, detected persistence backend, management flag, and any pending timed rollback (falls back to unprivileged read-only inspection if helper is offline) |
 | /firewall | security.read | Structured UFW status, defaults, logging, numbered rules (or staged rules when inactive), management flag, and any pending timed rollback |
 | /storage | storage.read | Block device tree (`lsblk`), SMART disk health (when `smartmontools` is installed), `/etc/fstab` entries, active mounts, swap devices, `/proc/mdstat` RAID state and `management` flag |
 | /packages?q= | packages.read | Installed dpkg packages, up to 500 matches |
@@ -208,21 +208,30 @@ helper, so a transaction that upgrades LinuxPilot keeps running while both
 restart, and the API follows it again when it is back. Only one transaction runs
 at a time.
 
-### Timed rollback for firewall and SSH changes
+### Timed rollback for firewall, SSH, and network changes
 
-`firewall` and `ssh_config` snapshot the previous configuration to
+`firewall`, `ssh_config`, and `network` snapshot the previous configuration to
 `/run/linuxpilot-rollback/<domain>.json` (root-only, mode `0600`), apply the
 validated change, and schedule a transient systemd timer
-(`linuxpilot-rollback-firewall.timer` or `linuxpilot-rollback-ssh.timer`,
-default 60 seconds, configurable 30–300 seconds). Only one unconfirmed change
-may be pending per domain at a time.
+(`linuxpilot-rollback-firewall.timer`, `linuxpilot-rollback-ssh.timer`, or
+`linuxpilot-rollback-network.timer`, default 60 seconds, configurable 30–300
+seconds). Only one unconfirmed change may be pending per domain at a time.
 
 - Call `confirm_rollback` with the returned `id` before the deadline to keep
   the change and cancel the timer.
 - Call `revert_rollback` to restore the previous state immediately.
 - If the timer expires without confirmation, systemd invokes
   `linuxpilot-helper --rollback <domain> <id>` in a root unit to restore the
-  exact snapshot and reload UFW or OpenSSH automatically.
+  exact snapshot automatically.
+
+For `network` (`network.manage`, controlled by `network_management = true` in
+`/etc/linuxpilot/helper.toml`), typed actions (`set_link_state`, `set_mtu`,
+`add_address`, `delete_address`, `add_route`, `delete_route`) apply immediately
+to the live kernel stack via `iproute2` without overwriting persistent netplan,
+NetworkManager, systemd-networkd, or ifupdown profiles across reboots. Loopback
+(`lo`), link-local `fe80::`, and kernel routes are protected, and the rollback
+snapshot restores the exact administrative link state, MTU, non-link-local IPv4/IPv6
+addresses, and non-kernel routes on the affected interface.
 
 For `ssh_config`, LinuxPilot writes only
 `/etc/ssh/sshd_config.d/00-linuxpilot.conf` (never editing

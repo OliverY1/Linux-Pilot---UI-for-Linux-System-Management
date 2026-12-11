@@ -44,18 +44,104 @@ pub async fn groups() -> ApiResult<Value> {
     let data = tokio::fs::read_to_string("/etc/group").await?;
     Ok(json!(data.lines().filter_map(|l|{let p:Vec<_>=l.split(':').collect();if p.len()!=4{return None;}Some(json!({"name":p[0],"gid":p[2].parse::<u32>().ok(),"members":p[3].split(',').filter(|v|!v.is_empty()).collect::<Vec<_>>()}))}).collect::<Vec<_>>()))
 }
+fn parse_dns_fallback(raw: &str) -> Value {
+    let mut nameservers = Vec::new();
+    let mut search = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        match parts.next() {
+            Some("nameserver") => {
+                if let Some(ns) = parts.next() {
+                    nameservers.push(ns.to_string());
+                }
+            }
+            Some("search" | "domain") => {
+                for domain in parts {
+                    search.push(domain.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    json!({
+        "nameservers": nameservers,
+        "search": search,
+        "raw": raw,
+    })
+}
 pub async fn network() -> ApiResult<Value> {
     let address = command("/usr/sbin/ip", &["-j", "address", "show"])
         .await
         .map_err(|_| ApiError::unsupported("iproute2 is required for network inspection"))?;
-    let routes = command("/usr/sbin/ip", &["-j", "route", "show", "table", "all"]).await?;
+    let raw_v4 = command("/usr/sbin/ip", &["-j", "route", "show"]).await?;
+    let raw_v6 = command("/usr/sbin/ip", &["-j", "-6", "route", "show"])
+        .await
+        .ok();
     let listeners = command("/usr/bin/ss", &["-H", "-lntu"]).await;
-    let dns = tokio::fs::read_to_string("/etc/resolv.conf")
+    let dns_raw = tokio::fs::read_to_string("/etc/resolv.conf")
         .await
         .unwrap_or_default();
-    Ok(
-        json!({"interfaces":serde_json::from_str::<Value>(&address).unwrap_or(json!([])),"routes":serde_json::from_str::<Value>(&routes).unwrap_or(json!([])),"dns":dns,"listeners":listeners.unwrap_or_else(|_|"Socket inventory unavailable".into()),"configuration":{"supported":false,"reason":"Network changes require a tested connection rollback adapter"}}),
-    )
+    let interfaces: Vec<Value> = serde_json::from_str::<Vec<Value>>(&address)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut iface| {
+            let ifname = iface["ifname"].as_str().unwrap_or("").to_string();
+            let protected = !linuxpilot_shared::valid_network_interface(&ifname);
+            let admin_up = iface["flags"]
+                .as_array()
+                .is_some_and(|f| f.iter().any(|v| v == "UP"));
+            if let Some(obj) = iface.as_object_mut() {
+                obj.insert("protected".into(), json!(protected));
+                obj.insert("admin_up".into(), json!(admin_up));
+                if let Some(addrs) = obj.get_mut("addr_info").and_then(Value::as_array_mut) {
+                    for a in addrs {
+                        if let Some(ao) = a.as_object_mut() {
+                            let local = ao.get("local").and_then(Value::as_str).unwrap_or("");
+                            let prefix = ao.get("prefixlen").and_then(Value::as_u64).unwrap_or(0);
+                            ao.insert("cidr".into(), json!(format!("{local}/{prefix}")));
+                            ao.insert("removable".into(), json!(false));
+                        }
+                    }
+                }
+            }
+            iface
+        })
+        .collect();
+    let mut routes: Vec<Value> = Vec::new();
+    for (raw, family) in [
+        (Some(raw_v4.as_str()), "inet"),
+        (raw_v6.as_deref(), "inet6"),
+    ] {
+        let Some(text) = raw else {
+            continue;
+        };
+        for mut r in serde_json::from_str::<Vec<Value>>(text).unwrap_or_default() {
+            if let Some(obj) = r.as_object_mut() {
+                obj.insert("family".into(), json!(family));
+                obj.insert("removable".into(), json!(false));
+            }
+            routes.push(r);
+        }
+    }
+    Ok(json!({
+        "installed": true,
+        "management": false,
+        "helper_available": false,
+        "persistence_backend": "unknown",
+        "reason": "The LinuxPilot helper service is not running. Start linuxpilot-helper.service to apply rollback-guarded network changes.",
+        "default_rollback_seconds": linuxpilot_shared::DEFAULT_ROLLBACK_SECONDS,
+        "min_rollback_seconds": linuxpilot_shared::MIN_ROLLBACK_SECONDS,
+        "max_rollback_seconds": linuxpilot_shared::MAX_ROLLBACK_SECONDS,
+        "pending_rollback": null,
+        "interfaces": interfaces,
+        "routes": routes,
+        "dns": parse_dns_fallback(&dns_raw),
+        "listeners": listeners.unwrap_or_else(|_| "Socket inventory unavailable".into()),
+    }))
 }
 fn parse_fstab_fallback(content: &str) -> Vec<Value> {
     content

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
-import { Download, Search, RefreshCw } from "lucide-react";
+import { Download, Search } from "lucide-react";
 import { api } from "../services/api";
 import type { JsonValue, LogEntry, Logs, Service } from "../types/api";
 import {
@@ -10,134 +10,10 @@ import {
   Loading,
   Failure,
   Badge,
-  bytes,
 } from "../components/common";
 import { Button } from "../components/ui/button";
-type RecordValue = Record<string, JsonValue>;
-function object(v: JsonValue | undefined): RecordValue {
-  return v && typeof v === "object" && !Array.isArray(v) ? v : {};
-}
-function array(v: JsonValue | undefined): RecordValue[] {
-  return Array.isArray(v) ? v.map(object) : [];
-}
 function display(v: JsonValue | undefined) {
   return typeof v === "object" ? JSON.stringify(v) : String(v ?? "—");
-}
-export function Inventory({ kind }: { kind: "network" | "storage" }) {
-  const q = useQuery({
-    queryKey: [kind],
-    queryFn: () => api<RecordValue>(`/${kind}`),
-    retry: false,
-  });
-  if (q.isPending) return <Loading />;
-  if (q.error)
-    return <Failure error={q.error} retry={() => void q.refetch()} />;
-  const d = q.data;
-  return (
-    <>
-      <div className="section-toolbar">
-        <span className="muted">Live operating system inventory</span>
-        <Button
-          variant="outline"
-          onClick={() => void q.refetch()}
-          disabled={q.isFetching}
-        >
-          <RefreshCw size={15} />
-          Refresh
-        </Button>
-      </div>
-      {d.mutation && <Notice>{display(object(d.mutation).reason)}</Notice>}
-      {kind === "network" && (
-        <>
-          <DataTable
-            rows={array(d.interfaces)}
-            label="interfaces"
-            columns={[
-              { key: "ifname", label: "Interface" },
-              {
-                key: "operstate",
-                label: "State",
-                render: (r) => (
-                  <Badge tone={r.operstate === "UP" ? "good" : "neutral"}>
-                    {display(r.operstate)}
-                  </Badge>
-                ),
-              },
-              { key: "address", label: "MAC address" },
-              {
-                key: "addr_info",
-                label: "Addresses",
-                render: (r) =>
-                  array(r.addr_info)
-                    .map((a) => `${display(a.local)}/${display(a.prefixlen)}`)
-                    .join(", "),
-              },
-            ]}
-          />
-          <section className="panel">
-            <div className="panel-heading">
-              <h3>DNS configuration</h3>
-            </div>
-            <pre>{display(d.dns)}</pre>
-          </section>
-          <section className="panel">
-            <div className="panel-heading">
-              <h3>Listening sockets</h3>
-            </div>
-            <pre>{display(d.listeners)}</pre>
-          </section>
-          <details className="panel raw-details">
-            <summary>Routing tables</summary>
-            <pre>{JSON.stringify(d.routes, null, 2)}</pre>
-          </details>
-          <Notice>
-            Network configuration is disabled until a tested connection rollback
-            adapter is available.
-          </Notice>
-        </>
-      )}
-      {kind === "storage" && (
-        <>
-          <DataTable
-            rows={array(object(d.devices).blockdevices)}
-            label="block devices"
-            columns={[
-              { key: "name", label: "Device" },
-              { key: "model", label: "Model" },
-              { key: "type", label: "Type" },
-              {
-                key: "size",
-                label: "Capacity",
-                value: (r) => Number(r.size),
-                render: (r) => bytes(Number(r.size)),
-              },
-              { key: "fstype", label: "Filesystem" },
-              {
-                key: "mountpoints",
-                label: "Mount points",
-                render: (r) => display(r.mountpoints),
-              },
-              { key: "ro", label: "Read only" },
-            ]}
-          />
-          <details className="panel raw-details">
-            <summary>Partitions and filesystem tree</summary>
-            <pre>{JSON.stringify(d.devices, null, 2)}</pre>
-          </details>
-          <section className="panel">
-            <div className="panel-heading">
-              <h3>Swap & RAID information</h3>
-            </div>
-            <pre>
-              {display(d.swap)}
-              {"\n"}
-              {display(d.raid)}
-            </pre>
-          </section>
-        </>
-      )}
-    </>
-  );
 }
 export function LogViewer() {
   const [searchParams] = useSearchParams();

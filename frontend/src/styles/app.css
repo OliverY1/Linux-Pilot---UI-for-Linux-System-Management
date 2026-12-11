@@ -2026,6 +2026,17 @@ select:user-invalid {
   color: var(--danger);
   margin-top: 6px;
 }
+.inline-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.inline-label select {
+  width: auto;
+  min-width: 72px;
+}
 .config-inline-form {
   display: flex;
   flex-direction: column;

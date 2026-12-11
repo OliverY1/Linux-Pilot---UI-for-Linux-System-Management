@@ -47,6 +47,15 @@ versioned migrations during startup. A migration failure prevents startup.
 Running services are restarted by package hooks; inspect journal errors after
 upgrade and review the helper policy's `services` list.
 
+### Upgrading from 0.9 to 0.10
+
+0.10 adds rollback-guarded runtime network administration on the Network page:
+
+- No SQLite migration is required (`0005` remains the latest schema).
+- Administrators get `network.manage` permission (`network_management = true` by default in `/etc/linuxpilot/helper.toml`).
+- `GET /api/v1/network` now queries `HelperRequest::NetworkStatus` (falling back to unprivileged read-only `iproute2` inspection if the helper is offline), reporting interfaces with loopback protection, IPv4/IPv6 routes, structured DNS, listeners, detected persistence backend (`netplan`, `networkmanager`, `systemd-networkd`, `ifupdown`), and pending rollback state.
+- Typed `network` operations (`set_link_state`, `set_mtu`, `add_address`, `delete_address`, `add_route`, `delete_route`) apply immediately via `iproute2` and arm `linuxpilot-rollback-network.timer` (30–300 s, default 60 s) so accidental connectivity loss automatically restores pre-change administrative link state, MTU, addresses, and static routes.
+
 ### Upgrading from 0.8 to 0.9
 
 0.9 adds optional per-account TOTP two-factor authentication (RFC 6238) and single-use recovery codes:

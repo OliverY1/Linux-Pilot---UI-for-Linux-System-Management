@@ -67,6 +67,7 @@ pub const ADMINISTRATIVE_PERMISSIONS: &[&str] = &[
     "packages.manage",
     "firewall.manage",
     "ssh.manage",
+    "network.manage",
     "users.create",
     "users.modify",
     "users.delete",

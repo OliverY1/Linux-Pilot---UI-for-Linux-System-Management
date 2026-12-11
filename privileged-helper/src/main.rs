@@ -1,6 +1,7 @@
 mod authorization;
 mod docker;
 mod firewall;
+mod network;
 mod nss;
 mod operations;
 mod packages;
@@ -254,6 +255,7 @@ async fn dispatch(policy: &Policy, state: &State, request: HelperRequest) -> Hel
             "package_management": policy.package_management,
             "firewall_management": policy.firewall_management,
             "ssh_management": policy.ssh_management,
+            "network_management": policy.network_management,
             "docker_management": policy.docker_management,
             "scheduler_management": policy.scheduler_management,
             "storage_management": policy.storage_management,
@@ -287,6 +289,10 @@ async fn dispatch(policy: &Policy, state: &State, request: HelperRequest) -> Hel
             Err(e) => denied(codes::OPERATION_REJECTED, e.to_string()),
         },
         HelperRequest::StorageStatus => match storage::status(policy).await {
+            Ok(data) => completed(Some(data)),
+            Err(e) => denied(codes::OPERATION_REJECTED, e.to_string()),
+        },
+        HelperRequest::NetworkStatus => match network::status(policy).await {
             Ok(data) => completed(Some(data)),
             Err(e) => denied(codes::OPERATION_REJECTED, e.to_string()),
         },

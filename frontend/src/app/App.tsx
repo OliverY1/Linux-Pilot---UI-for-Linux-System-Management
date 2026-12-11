@@ -35,11 +35,12 @@ import { Processes, Users, Groups, Services } from "../features/administration";
 import { Files } from "../features/files";
 import { Docker } from "../features/docker";
 import { Firewall } from "../features/firewall";
+import { Network } from "../features/network";
 import { Packages } from "../features/packages";
 import { Scheduler } from "../features/scheduler";
 import { Ssh } from "../features/ssh";
 import { Storage } from "../features/storage";
-import { Inventory, LogViewer } from "../features/inventory";
+import { LogViewer } from "../features/inventory";
 import { Settings, Security } from "../features/settings";
 import { Loading, Failure } from "../components/common";
 import { Button } from "../components/ui/button";
@@ -239,7 +240,7 @@ function Layout({ auth, refresh }: { auth: Auth; refresh: () => void }) {
               <Route path="/ssh" element={<Ssh />} />
               <Route path="/docker" element={<Docker />} />
               <Route path="/scheduler" element={<Scheduler />} />
-              <Route path="/network" element={<Inventory kind="network" />} />
+              <Route path="/network" element={<Network />} />
               <Route path="/storage" element={<Storage />} />
               <Route path="/terminal" element={<Terminal />} />
               <Route path="/security" element={<Security />} />

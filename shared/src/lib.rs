@@ -141,6 +141,13 @@ pub enum Operation {
         #[serde(default)]
         rollback_seconds: Option<u32>,
     },
+    /// A runtime `iproute2` network interface, address, MTU or route change
+    /// protected by a timed dead-man's-switch rollback.
+    Network {
+        change: NetworkChange,
+        #[serde(default)]
+        rollback_seconds: Option<u32>,
+    },
     /// Confirm a pending timed rollback so its changes become permanent.
     ConfirmRollback {
         domain: RollbackDomain,
@@ -371,18 +378,21 @@ pub enum ProcessSignal {
 pub enum RollbackDomain {
     Firewall,
     Ssh,
+    Network,
 }
 impl RollbackDomain {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Firewall => "firewall",
             Self::Ssh => "ssh",
+            Self::Network => "network",
         }
     }
     pub fn from_str_name(value: &str) -> Option<Self> {
         match value {
             "firewall" => Some(Self::Firewall),
             "ssh" => Some(Self::Ssh),
+            "network" => Some(Self::Network),
             _ => None,
         }
     }
@@ -390,18 +400,21 @@ impl RollbackDomain {
         match self {
             Self::Firewall => "linuxpilot-rollback-firewall",
             Self::Ssh => "linuxpilot-rollback-ssh",
+            Self::Network => "linuxpilot-rollback-network",
         }
     }
     pub fn timer_unit(self) -> &'static str {
         match self {
             Self::Firewall => "linuxpilot-rollback-firewall.timer",
             Self::Ssh => "linuxpilot-rollback-ssh.timer",
+            Self::Network => "linuxpilot-rollback-network.timer",
         }
     }
     pub fn service_unit(self) -> &'static str {
         match self {
             Self::Firewall => "linuxpilot-rollback-firewall.service",
             Self::Ssh => "linuxpilot-rollback-ssh.service",
+            Self::Network => "linuxpilot-rollback-network.service",
         }
     }
 }
@@ -594,6 +607,158 @@ pub fn valid_firewall_comment(comment: &str) -> bool {
         && comment
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b" ._-:/()".contains(&b))
+}
+/// Typed runtime network interface, address, MTU or static route change.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NetworkChange {
+    SetLinkState {
+        interface: String,
+        up: bool,
+    },
+    SetMtu {
+        interface: String,
+        mtu: u32,
+    },
+    AddAddress {
+        interface: String,
+        cidr: String,
+    },
+    DeleteAddress {
+        interface: String,
+        cidr: String,
+    },
+    AddRoute {
+        destination: String,
+        #[serde(default)]
+        gateway: Option<String>,
+        interface: String,
+        #[serde(default)]
+        metric: Option<u32>,
+    },
+    DeleteRoute {
+        destination: String,
+        #[serde(default)]
+        gateway: Option<String>,
+        interface: String,
+        #[serde(default)]
+        metric: Option<u32>,
+    },
+}
+/// Validate a modifiable Linux network interface name (1..=15 chars, never `lo`).
+pub fn valid_network_interface(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 15
+        && !matches!(name, "lo" | "all" | "default" | "." | "..")
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+/// Parse a strict `<ip>/<prefix>` CIDR block.
+pub fn parse_cidr(value: &str) -> Option<(std::net::IpAddr, u8)> {
+    if value.is_empty() || value.len() > 49 || value.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let (ip_str, prefix_str) = value.split_once('/')?;
+    if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let prefix = prefix_str.parse::<u8>().ok()?;
+    let ip = ip_str.parse::<std::net::IpAddr>().ok()?;
+    let max_prefix = match ip {
+        std::net::IpAddr::V4(_) => 32,
+        std::net::IpAddr::V6(_) => 128,
+    };
+    (prefix <= max_prefix).then_some((ip, prefix))
+}
+fn is_ipv6_link_local(addr: std::net::Ipv6Addr) -> bool {
+    (addr.segments()[0] & 0xffc0) == 0xfe80
+}
+/// Validate an IPv4/IPv6 CIDR assignable to a non-loopback network interface.
+pub fn valid_interface_cidr(value: &str) -> bool {
+    let Some((ip, prefix)) = parse_cidr(value) else {
+        return false;
+    };
+    if prefix == 0 || ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    if let std::net::IpAddr::V6(v6) = ip
+        && is_ipv6_link_local(v6)
+    {
+        return false;
+    }
+    true
+}
+/// Validate a route destination (`default` or strict IPv4/IPv6 CIDR).
+pub fn valid_route_destination(dst: &str) -> bool {
+    dst == "default" || parse_cidr(dst).is_some()
+}
+pub fn valid_network_change(change: &NetworkChange) -> Result<(), &'static str> {
+    match change {
+        NetworkChange::SetLinkState { interface, .. } => {
+            if !valid_network_interface(interface) {
+                return Err("Invalid or protected network interface name");
+            }
+        }
+        NetworkChange::SetMtu { interface, mtu } => {
+            if !valid_network_interface(interface) {
+                return Err("Invalid or protected network interface name");
+            }
+            if !(576..=9000).contains(mtu) {
+                return Err("MTU must be between 576 and 9000 bytes");
+            }
+        }
+        NetworkChange::AddAddress { interface, cidr }
+        | NetworkChange::DeleteAddress { interface, cidr } => {
+            if !valid_network_interface(interface) {
+                return Err("Invalid or protected network interface name");
+            }
+            if !valid_interface_cidr(cidr) {
+                return Err(
+                    "Address must be a non-loopback, non-link-local IPv4/IPv6 CIDR (e.g. 192.168.1.50/24)",
+                );
+            }
+        }
+        NetworkChange::AddRoute {
+            destination,
+            gateway,
+            interface,
+            metric,
+        }
+        | NetworkChange::DeleteRoute {
+            destination,
+            gateway,
+            interface,
+            metric,
+        } => {
+            if !valid_network_interface(interface) {
+                return Err("Invalid or protected network interface name");
+            }
+            if !valid_route_destination(destination) {
+                return Err("Destination must be 'default' or a valid IPv4/IPv6 CIDR");
+            }
+            if let Some(gw) = gateway {
+                let gw_ip = gw
+                    .parse::<std::net::IpAddr>()
+                    .map_err(|_| "Gateway must be a valid IPv4 or IPv6 address")?;
+                if gw_ip.is_unspecified() || gw_ip.is_multicast() || gw_ip.is_loopback() {
+                    return Err("Gateway must be a unicast non-loopback IP address");
+                }
+                if let Some((dst_ip, _)) = parse_cidr(destination)
+                    && dst_ip.is_ipv4() != gw_ip.is_ipv4()
+                {
+                    return Err("Route destination and gateway must use the same IP family");
+                }
+            }
+            if let Some(m) = metric
+                && *m == 0
+            {
+                return Err("Route metric must be at least 1");
+            }
+        }
+    }
+    Ok(())
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1197,6 +1362,15 @@ impl Operation {
                 }
                 settings.validate()?;
             }
+            Self::Network {
+                change,
+                rollback_seconds,
+            } => {
+                if !valid_rollback_seconds(*rollback_seconds) {
+                    return Err("Rollback timeout must be between 30 and 300 seconds");
+                }
+                valid_network_change(change)?;
+            }
             Self::ConfirmRollback { id, .. } | Self::RevertRollback { id, .. }
                 if !valid_rollback_id(id) =>
             {
@@ -1250,10 +1424,12 @@ impl Operation {
             Self::StorageMount { .. } => "storage.manage",
             Self::Firewall { .. } => "firewall.manage",
             Self::SshConfig { .. } => "ssh.manage",
+            Self::Network { .. } => "network.manage",
             Self::ConfirmRollback { domain, .. } | Self::RevertRollback { domain, .. } => {
                 match domain {
                     RollbackDomain::Firewall => "firewall.manage",
                     RollbackDomain::Ssh => "ssh.manage",
+                    RollbackDomain::Network => "network.manage",
                 }
             }
             Self::DockerContainer { .. } => "docker.manage",
@@ -1301,6 +1477,14 @@ impl Operation {
                 FirewallChange::DeleteRule { .. } => "firewall_delete_rule",
             },
             Self::SshConfig { .. } => "ssh_config",
+            Self::Network { change, .. } => match change {
+                NetworkChange::SetLinkState { .. } => "network_link_state",
+                NetworkChange::SetMtu { .. } => "network_mtu",
+                NetworkChange::AddAddress { .. } => "network_add_address",
+                NetworkChange::DeleteAddress { .. } => "network_delete_address",
+                NetworkChange::AddRoute { .. } => "network_add_route",
+                NetworkChange::DeleteRoute { .. } => "network_delete_route",
+            },
             Self::ConfirmRollback { .. } => "rollback_confirm",
             Self::RevertRollback { .. } => "rollback_revert",
             Self::DockerContainer { action, .. } => match action {
@@ -1398,6 +1582,24 @@ impl Operation {
                 FirewallChange::DeleteRule { number } => format!("delete:#{number}"),
             },
             Self::SshConfig { .. } => "sshd_config.d/00-linuxpilot.conf".into(),
+            Self::Network { change, .. } => match change {
+                NetworkChange::SetLinkState { interface, up } => {
+                    format!("{interface}:{}", if *up { "up" } else { "down" })
+                }
+                NetworkChange::SetMtu { interface, mtu } => format!("{interface}:mtu={mtu}"),
+                NetworkChange::AddAddress { interface, cidr } => format!("{interface}:+{cidr}"),
+                NetworkChange::DeleteAddress { interface, cidr } => format!("{interface}:-{cidr}"),
+                NetworkChange::AddRoute {
+                    destination,
+                    interface,
+                    ..
+                } => format!("route:+{destination}@{interface}"),
+                NetworkChange::DeleteRoute {
+                    destination,
+                    interface,
+                    ..
+                } => format!("route:-{destination}@{interface}"),
+            },
             Self::ConfirmRollback { domain, id } | Self::RevertRollback { domain, id } => {
                 format!("{}:{id}", domain.as_str())
             }
@@ -1457,6 +1659,8 @@ pub enum HelperRequest {
     SchedulerStatus,
     /// Read-only block devices, SMART disk health, fstab, mounts, swaps, and RAID state.
     StorageStatus,
+    /// Read-only live network interfaces, routes, DNS, listeners, persistent backend, and rollback state.
+    NetworkStatus,
     /// User-scoped home-directory filesystem action executed by a privilege-dropped
     /// worker running as the signed-in user identified by `token`.
     UserFs { token: String, action: UserFsAction },
@@ -1497,6 +1701,7 @@ impl std::fmt::Debug for HelperRequest {
             Self::DockerStatus => f.write_str("DockerStatus"),
             Self::SchedulerStatus => f.write_str("SchedulerStatus"),
             Self::StorageStatus => f.write_str("StorageStatus"),
+            Self::NetworkStatus => f.write_str("NetworkStatus"),
             Self::UserFs { action, .. } => f
                 .debug_struct("UserFs")
                 .field("action", &action.kind())
@@ -2335,6 +2540,180 @@ mod tests {
                 .is_err(),
                 "{bad}"
             );
+        }
+    }
+    #[test]
+    fn network_operations_validate_strictly_and_protect_loopback() {
+        let up = Operation::Network {
+            change: NetworkChange::SetLinkState {
+                interface: "eth0".into(),
+                up: true,
+            },
+            rollback_seconds: Some(60),
+        };
+        assert!(up.validate_input().is_ok());
+        assert_eq!(up.permission(), "network.manage");
+        assert_eq!(up.kind(), "network_link_state");
+        assert_eq!(up.target(), "eth0:up");
+
+        let confirm = Operation::ConfirmRollback {
+            domain: RollbackDomain::Network,
+            id: "0123456789abcdef".into(),
+        };
+        assert_eq!(confirm.permission(), "network.manage");
+        assert_eq!(RollbackDomain::Network.as_str(), "network");
+        assert_eq!(
+            RollbackDomain::from_str_name("network"),
+            Some(RollbackDomain::Network)
+        );
+        assert_eq!(
+            RollbackDomain::Network.timer_unit(),
+            "linuxpilot-rollback-network.timer"
+        );
+
+        let add_ip = Operation::Network {
+            change: NetworkChange::AddAddress {
+                interface: "enp0s3".into(),
+                cidr: "192.168.10.25/24".into(),
+            },
+            rollback_seconds: None,
+        };
+        assert!(add_ip.validate_input().is_ok());
+        assert_eq!(add_ip.target(), "enp0s3:+192.168.10.25/24");
+
+        let add_v6 = Operation::Network {
+            change: NetworkChange::AddAddress {
+                interface: "enp0s3".into(),
+                cidr: "2001:db8::10/64".into(),
+            },
+            rollback_seconds: Some(90),
+        };
+        assert!(add_v6.validate_input().is_ok());
+
+        let route = Operation::Network {
+            change: NetworkChange::AddRoute {
+                destination: "10.20.0.0/16".into(),
+                gateway: Some("192.168.10.1".into()),
+                interface: "enp0s3".into(),
+                metric: Some(100),
+            },
+            rollback_seconds: Some(45),
+        };
+        assert!(route.validate_input().is_ok());
+        assert_eq!(route.target(), "route:+10.20.0.0/16@enp0s3");
+
+        let default_route = Operation::Network {
+            change: NetworkChange::AddRoute {
+                destination: "default".into(),
+                gateway: Some("192.168.10.1".into()),
+                interface: "enp0s3".into(),
+                metric: None,
+            },
+            rollback_seconds: Some(60),
+        };
+        assert!(default_route.validate_input().is_ok());
+
+        // Loopback, invalid names, bad MTU, bad CIDRs, family mismatches, bad timeout
+        for bad in [
+            Operation::Network {
+                change: NetworkChange::SetLinkState {
+                    interface: "lo".into(),
+                    up: false,
+                },
+                rollback_seconds: Some(60),
+            },
+            Operation::Network {
+                change: NetworkChange::SetLinkState {
+                    interface: "eth0;id".into(),
+                    up: true,
+                },
+                rollback_seconds: Some(60),
+            },
+            Operation::Network {
+                change: NetworkChange::SetLinkState {
+                    interface: "toolonginterfacename".into(),
+                    up: true,
+                },
+                rollback_seconds: Some(60),
+            },
+            Operation::Network {
+                change: NetworkChange::SetMtu {
+                    interface: "eth0".into(),
+                    mtu: 100,
+                },
+                rollback_seconds: Some(60),
+            },
+            Operation::Network {
+                change: NetworkChange::SetMtu {
+                    interface: "eth0".into(),
+                    mtu: 9001,
+                },
+                rollback_seconds: Some(60),
+            },
+            Operation::Network {
+                change: NetworkChange::AddAddress {
+                    interface: "eth0".into(),
+                    cidr: "127.0.0.1/8".into(),
+                },
+                rollback_seconds: Some(60),
+            },
+            Operation::Network {
+                change: NetworkChange::AddAddress {
+                    interface: "eth0".into(),
+                    cidr: "fe80::1/64".into(),
+                },
+                rollback_seconds: Some(60),
+            },
+            Operation::Network {
+                change: NetworkChange::AddAddress {
+                    interface: "eth0".into(),
+                    cidr: "192.168.1.5".into(),
+                },
+                rollback_seconds: Some(60),
+            },
+            Operation::Network {
+                change: NetworkChange::AddAddress {
+                    interface: "eth0".into(),
+                    cidr: "192.168.1.5/33".into(),
+                },
+                rollback_seconds: Some(60),
+            },
+            Operation::Network {
+                change: NetworkChange::AddRoute {
+                    destination: "10.0.0.0/8".into(),
+                    gateway: Some("2001:db8::1".into()),
+                    interface: "eth0".into(),
+                    metric: None,
+                },
+                rollback_seconds: Some(60),
+            },
+            Operation::Network {
+                change: NetworkChange::AddRoute {
+                    destination: "10.0.0.0/8".into(),
+                    gateway: Some("127.0.0.1".into()),
+                    interface: "eth0".into(),
+                    metric: None,
+                },
+                rollback_seconds: Some(60),
+            },
+            Operation::Network {
+                change: NetworkChange::AddRoute {
+                    destination: "10.0.0.0/8".into(),
+                    gateway: None,
+                    interface: "eth0".into(),
+                    metric: Some(0),
+                },
+                rollback_seconds: Some(60),
+            },
+            Operation::Network {
+                change: NetworkChange::SetMtu {
+                    interface: "eth0".into(),
+                    mtu: 1500,
+                },
+                rollback_seconds: Some(10),
+            },
+        ] {
+            assert!(bad.validate_input().is_err(), "expected error for {bad:?}");
         }
     }
 }

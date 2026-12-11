@@ -1,7 +1,18 @@
 # Implementation status
 
-LinuxPilot 0.9.0 is an **incomplete, security-sensitive development release**.
+LinuxPilot 0.10.0 is an **incomplete, security-sensitive development release**.
 It does not yet satisfy the full product definition of done. Updated 2026-12-11.
+
+> **0.10.0 adds Rollback-Guarded Runtime Network Configuration**
+> implemented in Rust (`privileged-helper/src/network.rs`, zero new crates) on
+> top of the dead-man's-switch rollback engine (`RollbackDomain::Network`,
+> `linuxpilot-rollback-network.timer`). Administrators can bring non-loopback
+> interfaces up/down, adjust MTU (576–9000), add/remove IPv4/IPv6 CIDR
+> addresses, and add/delete static IPv4/IPv6 routes with strict Rust validation,
+> loopback/link-local/kernel-route protection, automatic pre-change snapshot
+> restoration on timeout or explicit revert, and persistent backend detection
+> (`netplan`, `NetworkManager`, `systemd-networkd`, `ifupdown`) on the dedicated
+> Network page (`frontend/src/features/network.tsx`).
 
 > **0.9.0 adds RFC 6238 TOTP Two-Factor Sign-In & Single-Use Recovery Codes**
 > implemented natively in Rust (`backend/src/auth/totp.rs`, zero new Rust crates)
@@ -304,7 +315,8 @@ and purge.
 - Recursive file/permission/ACL changes, validated sudo policies, and file
   revision history.
 - Job-progress WebSocket streaming (queued jobs use polling via `/jobs/{id}`).
-- Network interface/route configuration and connection rollback.
+- Persistent netplan/NetworkManager/ifupdown profile authoring (0.10.0 provides
+  rollback-guarded runtime `iproute2` interface/address/MTU/route management).
 - Package rollback (Debian archives rarely keep older versions), held packages,
   repository management and unattended-upgrades configuration.
 - SMART, mounts/fsck/LVM/RAID administration; Docker image pulls/compose/exec.

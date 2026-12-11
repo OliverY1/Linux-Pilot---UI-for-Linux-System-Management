@@ -68,6 +68,7 @@ pub fn document() -> Value {
         "storage_mount",
         "firewall",
         "ssh_config",
+        "network",
         "confirm_rollback",
         "revert_rollback",
         "docker_container",
@@ -162,7 +163,7 @@ pub fn document() -> Value {
     );
     paths.insert(
         "/network".into(),
-        json!({ "get": op("Network interfaces, routes, DNS configuration, and listening sockets", Some("network.read"), true) }),
+        json!({ "get": op("Network interfaces, routes, DNS, listeners, persistent backend, and pending rollback state", Some("network.read"), true) }),
     );
     paths.insert(
         "/firewall".into(),

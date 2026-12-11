@@ -46,6 +46,7 @@ mode 0600), read again for every request:
 | package_management | true | Whether administrators may refresh, upgrade, install and remove APT packages |
 | firewall_management | true | Whether administrators may change UFW firewall rules, defaults, logging and state |
 | ssh_management | true | Whether administrators may change managed OpenSSH overrides in `/etc/ssh/sshd_config.d/00-linuxpilot.conf` |
+| network_management | true | Whether administrators may apply rollback-guarded runtime `iproute2` interface, MTU, address, and route changes on the Network page |
 | docker_management | false | Opt-in Docker container lifecycle control (`start`, `stop`, `restart`, `pause`, `unpause`, non-forced `rm`). Off by default because Docker access is root-equivalent |
 | scheduler_management | true | Whether administrators may create, edit, enable, disable, trigger or delete LinuxPilot-managed systemd timers (`linuxpilot-job-*`) |
 | storage_management | true | Whether administrators may mount, unmount, remount read-only, or TRIM non-protected filesystems |

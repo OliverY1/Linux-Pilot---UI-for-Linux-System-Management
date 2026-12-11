@@ -258,6 +258,13 @@ test("Linux sign-in, limited and administrative access, and server administratio
       timeout: 20000,
     });
   }
+  // Network page exposes live iproute2 interfaces, loopback protection, and routes.
+  await nav.getByRole("link", { name: "Network", exact: true }).click();
+  await expect(page.getByText("Loopback protected")).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Routing table" }),
+  ).toBeVisible();
+  await expect(page.getByRole("button", { name: /Add route/ })).toBeVisible();
   // Restricted non-root browser PTY terminal connects, executes a command as
   // the signed-in Linux user (never root), and disconnects cleanly.
   let termOutput = "";

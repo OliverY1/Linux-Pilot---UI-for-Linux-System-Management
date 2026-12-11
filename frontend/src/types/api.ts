@@ -238,6 +238,11 @@ export type Operation =
       rollback_seconds?: number;
     }
   | {
+      operation: "network";
+      change: NetworkChange;
+      rollback_seconds?: number;
+    }
+  | {
       operation: "confirm_rollback";
       domain: RollbackDomain;
       id: string;
@@ -347,7 +352,7 @@ export interface SchedulerStatus {
   management: boolean;
   helper_available?: boolean;
 }
-export type RollbackDomain = "firewall" | "ssh";
+export type RollbackDomain = "firewall" | "ssh" | "network";
 export interface PendingRollback {
   id: string;
   domain: RollbackDomain;
@@ -355,6 +360,77 @@ export interface PendingRollback {
   created_at: number;
   deadline: number;
   timeout_seconds: number;
+}
+export type NetworkChange =
+  | { action: "set_link_state"; interface: string; up: boolean }
+  | { action: "set_mtu"; interface: string; mtu: number }
+  | { action: "add_address"; interface: string; cidr: string }
+  | { action: "delete_address"; interface: string; cidr: string }
+  | {
+      action: "add_route";
+      destination: string;
+      gateway?: string;
+      interface: string;
+      metric?: number;
+    }
+  | {
+      action: "delete_route";
+      destination: string;
+      gateway?: string;
+      interface: string;
+      metric?: number;
+    };
+export interface NetworkAddress {
+  family: string;
+  local: string;
+  prefixlen: number;
+  scope?: string;
+  dynamic?: boolean;
+  cidr: string;
+  removable: boolean;
+}
+export interface NetworkInterface {
+  ifname: string;
+  operstate: string;
+  admin_up?: boolean;
+  mtu?: number;
+  address?: string;
+  link_type?: string;
+  flags?: string[];
+  protected: boolean;
+  addr_info: NetworkAddress[];
+}
+export interface NetworkRoute {
+  family: string;
+  dst: string;
+  gateway?: string | null;
+  dev: string;
+  protocol?: string;
+  scope?: string;
+  metric?: number | null;
+  prefsrc?: string | null;
+  removable: boolean;
+}
+export interface NetworkDns {
+  nameservers: string[];
+  search: string[];
+  raw: string;
+}
+export interface NetworkStatus {
+  installed: boolean;
+  management: boolean;
+  helper_available?: boolean;
+  persistence_backend?: string;
+  runtime_only_note?: string;
+  reason?: string;
+  default_rollback_seconds?: number;
+  min_rollback_seconds?: number;
+  max_rollback_seconds?: number;
+  pending_rollback: PendingRollback | null;
+  interfaces: NetworkInterface[];
+  routes: NetworkRoute[];
+  dns: NetworkDns;
+  listeners: string;
 }
 export type FirewallRuleAction = "allow" | "deny" | "reject" | "limit";
 export type FirewallDirection = "in" | "out";
