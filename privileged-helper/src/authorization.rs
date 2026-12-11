@@ -9,9 +9,6 @@ pub const DEFAULT_SOCKET: &str = "/run/linuxpilot/helper.sock";
 fn default_admin_groups() -> Vec<String> {
     vec!["sudo".into()]
 }
-fn default_disallowed_users() -> Vec<String> {
-    vec!["root".into()]
-}
 fn default_socket() -> PathBuf {
     DEFAULT_SOCKET.into()
 }
@@ -37,13 +34,14 @@ pub struct Policy {
     /// The first group is the one the "server administrator" switch manages.
     #[serde(default = "default_admin_groups")]
     pub admin_groups: Vec<String>,
-    /// Accounts that may never sign in, in addition to system accounts
-    /// (UID below 1000). `root` is refused unless `allow_root_login = true`.
-    #[serde(default = "default_disallowed_users")]
+    /// Accounts that may never sign in, in addition to non-root system accounts
+    /// (UID below 1000). Add `"root"` here or set `allow_root_login = false` to
+    /// disable direct root sign-in.
+    #[serde(default)]
     pub disallowed_users: Vec<String>,
     /// Allow the `root` account (UID 0) to sign in via PAM and use administrative
-    /// operations without requiring a regular `sudo` user. Disabled by default.
-    #[serde(default)]
+    /// operations without requiring a regular `sudo` user. Enabled by default.
+    #[serde(default = "enabled")]
     pub allow_root_login: bool,
     /// Allow `root` to open an interactive browser PTY terminal when both
     /// `allow_root_login` and `terminal_enabled` are true. Disabled by default.
@@ -175,11 +173,11 @@ impl Policy {
         Ok(())
     }
     /// Accounts that can never sign in, whatever PAM says.
-    /// `root` is refused unless `allow_root_login = true` is explicitly set in
-    /// `/etc/linuxpilot/helper.toml`.
+    /// `root` is permitted by default unless `allow_root_login = false` or
+    /// `"root"` is listed in `disallowed_users`.
     pub fn login_disallowed(&self, username: &str) -> bool {
-        if username == "root" {
-            return !self.allow_root_login;
+        if username == "root" && !self.allow_root_login {
+            return true;
         }
         self.disallowed_users.iter().any(|u| u == username)
     }
@@ -194,8 +192,8 @@ pub fn test_policy(api_uid: u32, file_root: PathBuf) -> Policy {
         file_root,
         services: vec!["nginx.service".into()],
         admin_groups: default_admin_groups(),
-        disallowed_users: default_disallowed_users(),
-        allow_root_login: false,
+        disallowed_users: Vec::new(),
+        allow_root_login: true,
         allow_root_terminal: false,
         socket: default_socket(),
         package_management: true,
@@ -218,15 +216,21 @@ mod tests {
     fn defaults_follow_debian_and_validate_strictly() {
         let p: Policy = toml::from_str("api_uid = 991\nfile_root = '/srv/files'\n").unwrap();
         assert_eq!(p.admin_groups, ["sudo"]);
-        assert!(p.login_disallowed("root"));
-        assert!(!p.allow_root_login && !p.allow_root_terminal);
+        assert!(!p.login_disallowed("root"));
+        assert!(p.allow_root_login && !p.allow_root_terminal);
         assert!(!p.login_disallowed("alice"));
-        let root_ok: Policy =
-            toml::from_str("api_uid = 991\nfile_root = '/srv/files'\nallow_root_login = true\n")
+        let root_off: Policy =
+            toml::from_str("api_uid = 991\nfile_root = '/srv/files'\nallow_root_login = false\n")
                 .unwrap();
-        assert!(root_ok.allow_root_login && !root_ok.allow_root_terminal);
-        assert!(!root_ok.login_disallowed("root"));
-        root_ok.validate().unwrap();
+        assert!(!root_off.allow_root_login && !root_off.allow_root_terminal);
+        assert!(root_off.login_disallowed("root"));
+        root_off.validate().unwrap();
+        let root_disallowed: Policy = toml::from_str(
+            "api_uid = 991\nfile_root = '/srv/files'\ndisallowed_users = ['root']\n",
+        )
+        .unwrap();
+        assert!(root_disallowed.login_disallowed("root"));
+        root_disallowed.validate().unwrap();
         assert!(p.is_admin_group("sudo") && !p.is_admin_group("adm"));
         assert_eq!(p.socket, Path::new(DEFAULT_SOCKET));
         assert!(

@@ -128,7 +128,7 @@ export function AuthPage({
           </Button>
         </form>
         <p className="auth-foot">
-          Passwords are checked by PAM on this server. root cannot sign in.
+          Passwords are checked by PAM on this server.
         </p>
       </div>
     </div>

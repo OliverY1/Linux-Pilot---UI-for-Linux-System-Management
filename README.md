@@ -28,9 +28,9 @@ Manage Debian, Ubuntu, and Raspberry Pi OS servers from your browser—without c
 ## Why LinuxPilot
 
 - **Privilege-separated by design** — The web and WebSocket server (`linuxpilot`) runs as an unprivileged system user with an empty Linux capability set. Only the separate root helper (`linuxpilot-helper`) validates live administrative tokens over a `SO_PEERCRED`-checked Unix socket and executes fixed, typed allowlisted operations—never arbitrary shell strings.
-- **Real Linux identity + 2FA** — Sign in with existing Linux accounts via PAM, optionally protected by RFC 6238 TOTP authenticator codes and single-use recovery codes. Everyone starts with limited read-only access; members of `sudo` elevate explicitly with a password prompt.
-- **Dead-man's-switch rollback** — Connectivity-sensitive mutations (UFW firewall, OpenSSH overrides, runtime `iproute2` network changes, and persistent `netplan`/`systemd-networkd`/`ifupdown` drop-ins) snapshot pre-change state and arm a transient systemd rollback timer (30–300 s) that restores the previous state automatically if you lose access before confirming.
-- **Single-host, zero runtime bloat** — Compiled Rust binaries serve the static React bundle directly from disk. No cloud service, Docker daemon, Python runtime, or Node.js process is required in production.
+- **Real Linux identity + 2FA** — Sign in with existing Linux accounts via PAM (`root` sign-in works out of the box when a root password is set, configurable via `allow_root_login`, alongside regular users), optionally protected by RFC 6238 TOTP authenticator codes and single-use recovery codes. Regular accounts start with limited read-only access; `root` and members of `sudo` elevate explicitly with a password prompt.
+- **Dead-man's-switch rollback** — Connectivity-sensitive mutations (UFW firewall, OpenSSH overrides, runtime `iproute2` network changes, and persistent `netplan`/`systemd-networkd`/`ifupdown`/`NetworkManager` drop-ins) snapshot pre-change state and arm a transient systemd rollback timer (30–300 s) that restores the previous state automatically if you lose access before confirming.
+- **Single-host, zero runtime bloat** — Compiled Rust binaries serve the static React bundle directly from disk under `Type=notify` systemd units with graceful `SIGTERM` draining and WAL checkpointing. No cloud service, Docker daemon, Python runtime, or Node.js process is required in production.
 
 ---
 
@@ -38,13 +38,13 @@ Manage Debian, Ubuntu, and Raspberry Pi OS servers from your browser—without c
 
 | Domain | Included Features |
 | :--- | :--- |
-| **Access & Security** | PAM Linux sign-in, explicit `sudo` elevation, RFC 6238 TOTP 2FA with SVG QR provisioning & 8 single-use recovery codes, HttpOnly `SameSite=Strict` sessions, CSRF/Origin enforcement, SHA-256 hash-chained audit verification (`/audit/verify`), chronological NDJSON export (`/audit/export`), optional append-only JSONL & `/dev/log` syslog external audit sinks. |
-| **Monitoring & Logs** | Unified `sysinfo` collector over authenticated WebSockets (`/ws/metrics`), historical SQLite charts (CPU, per-core usage, RAM, swap, disk, network throughput, load, hardware sensors), process table & `pidfd`-pinned signaling, cursor-paginated `journalctl` viewer with live WebSocket streaming (`/ws/logs`), real-time job progress streaming (`/ws/jobs`). |
-| **Network, Firewall & SSH** | Rollback-guarded runtime `iproute2` interface state, MTU, IPv4/IPv6 CIDR addresses, and static routes (loopback/link-local/kernel-route protected, persistence backend detection); rollback-guarded persistent `netplan`, `systemd-networkd`, and `ifupdown` drop-in authoring (`99-linuxpilot-*`) with config/diff preview; rollback-guarded UFW rules, defaults & logging; rollback-guarded OpenSSH drop-in overrides (`/etc/ssh/sshd_config.d/00-linuxpilot.conf`) validated with `sshd -t` and Ubuntu 24.04+ `ssh.socket` detection. |
+| **Access & Security** | PAM Linux sign-in (including default `allow_root_login = true` with optional `allow_root_terminal = false` guard and explicit `sudo` elevation), RFC 6238 TOTP 2FA with SVG QR provisioning & 8 single-use recovery codes, volatile secret memory scrubbing, HttpOnly `SameSite=Strict` sessions, CSRF/Origin enforcement, opt-in `trusted_proxies` rate limiting, SHA-256 hash-chained audit verification (`/audit/verify`), chronological NDJSON export (`/audit/export`), optional append-only JSONL & `/dev/log` syslog external audit sinks. |
+| **Monitoring & Logs** | Unified `sysinfo` collector over authenticated WebSockets (`/ws/metrics`), historical SQLite charts (CPU, per-core usage, RAM, swap, disk, network throughput, load, hardware sensors), process table & `pidfd`-pinned signaling, cursor-paginated `journalctl` viewer with live WebSocket streaming (`/ws/logs`), real-time job progress streaming (`/ws/jobs`), unauthenticated `/healthz` readiness probe, and optional structured JSON logging (`log_format = "json"`). |
+| **Network, Firewall & SSH** | Rollback-guarded runtime `iproute2` interface state, MTU, IPv4/IPv6 CIDR addresses, and static routes (loopback/link-local/kernel-route protected, persistence backend detection); rollback-guarded persistent `netplan`, `systemd-networkd`, `ifupdown`, and `NetworkManager` drop-in authoring (`99-linuxpilot-*`) with config/diff preview; rollback-guarded UFW rules, defaults & logging; rollback-guarded OpenSSH drop-in overrides (`/etc/ssh/sshd_config.d/00-linuxpilot.conf`) validated with `sshd -t` and Ubuntu 24.04+ `ssh.socket` detection. |
 | **Packages, Storage & Docker** | APT refresh, upgrade, install, remove, purge, and `dpkg --configure -a` executed in restart-surviving transient systemd units with mandatory `apt-get -s` preview & protected-package guards; `apt-mark` package holds (`hold`/`unhold`) & validated `99linuxpilot-unattended-upgrades` configuration; third-party APT `.list`/`.sources` toggling & GPG diagnostics; hierarchical `lsblk` tree, SMART disk health (`smartctl`), `/etc/fstab` & mount/unmount/TRIM actions; helper-backed Docker inventory, bounded logs, and opt-in container control (`docker_management = false` by default). |
-| **Files, Terminal & Automation** | Keyboard-first [File Manager](docs/file-manager.md) (Columns/Icons/List views, fuzzy filter, preview pane, drag-and-drop, SHA-256 conflict-checked editor) supporting both your Linux home directory (privilege-dropped worker) and the confined managed root, with automatic `managed`-scope file revision history (`<= 1 MiB`, 10/path, 64 MiB cap) and single-file/bounded recursive mode, owner & POSIX ACL editors; restricted non-root browser PTY terminal (`@xterm/xterm`, native Rust POSIX PTY, idle timeouts, zero keystroke logging); hardened non-root `linuxpilot-job-*` systemd timers; OpenAPI 3.1.0 spec (`/api/v1/openapi.json`) & validated configuration backup/restore. |
+| **Files, Terminal, Backup & Contracts** | Keyboard-first [File Manager](docs/file-manager.md) (Columns/Icons/List views, fuzzy filter, preview pane, drag-and-drop, SHA-256 conflict-checked editor) supporting both your Linux home directory (privilege-dropped worker) and the confined managed root, with automatic `managed`-scope file revision history (`<= 1 MiB`, 10/path, 64 MiB cap) and single-file/bounded recursive mode, owner & POSIX ACL editors; restricted browser PTY terminal (`@xterm/xterm`, native Rust POSIX PTY, idle timeouts, zero keystroke logging); hardened non-root `linuxpilot-job-*` systemd timers; online `linuxpilot backup` (`VACUUM INTO`) & verified `linuxpilot restore` CLI; generated OpenAPI 3.1.0 (`docs/openapi.json`) & TypeScript contracts (`scripts/generate-contracts.py`). |
 
-> **Current limits:** Persistent NetworkManager connection authoring, OS home-directory moves, and validated sudo policies are intentionally not enabled yet. See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) for the exact scope and verification matrix.
+> **Current limits:** LVM/RAID creation, Docker Compose/exec, OS home-directory moves, and validated `sudoers` policy authoring are intentionally deferred to post-`1.0`. See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) for the exact scope and verification matrix.
 
 ---
 
@@ -100,7 +100,7 @@ cargo build --release --workspace --locked
 scripts/build-deb.sh
 
 # Install the generated package from target/packages/
-sudo scripts/install.sh target/packages/linuxpilot_0.14.0_amd64.deb
+sudo scripts/install.sh target/packages/linuxpilot_0.17.0_amd64.deb
 ```
 
 ### Access securely
@@ -111,7 +111,7 @@ sudo scripts/install.sh target/packages/linuxpilot_0.14.0_amd64.deb
 ssh -L 8080:127.0.0.1:8080 your-server
 ```
 
-Open `http://127.0.0.1:8080`, sign in with your Linux account, click **Limited access** in the top bar to unlock administrative actions (requires membership in `sudo`), and optionally enroll TOTP 2FA under **Settings**. Service control allowlists and feature toggles live in `/etc/linuxpilot/helper.toml` (see [docs/configuration.md](docs/configuration.md)).
+Open `http://127.0.0.1:8080`, sign in with `root` or your Linux account, click **Limited access** in the top bar to unlock administrative actions (requires `root` or membership in `sudo`), and optionally enroll TOTP 2FA under **Settings**. Service control allowlists and feature toggles live in `/etc/linuxpilot/helper.toml` (see [docs/configuration.md](docs/configuration.md)).
 
 ---
 
@@ -119,6 +119,9 @@ Open `http://127.0.0.1:8080`, sign in with your Linux account, click **Limited a
 
 | Version | Highlights |
 | :--- | :--- |
+| **0.17.0** | Consistent online `linuxpilot backup` (`VACUUM INTO`, mode-`0600` SHA-256 bundle) & verified `linuxpilot restore` CLI (`.linuxpilot.lock`, schema-downgrade refusal, automatic session revocation); deterministic `ubuntu:22.04` (`glibc 2.35`) `amd64`/`arm64` `.deb` builds, CycloneDX 1.5 SBOM, static APT repo builder, and signed release workflow (Sigstore + optional GPG). |
+| **0.16.0** | Persistent NetworkManager `.nmconnection` drop-in authoring (`0600`, deterministic UUIDv5, `nmcli` via `systemd-run`), automated OpenAPI 3.1.0 (`docs/openapi.json`) -> TypeScript contract generation (`scripts/generate-contracts.py --check`), and configurable `root` sign-in (`allow_root_login` enabled by default, separate `allow_root_terminal` opt-in). |
+| **0.15.0** | Production daemon hardening: graceful `SIGTERM`/`SIGINT` draining & SQLite WAL checkpoint, `sd_notify` `Type=notify` units, volatile secret memory scrubbing, opt-in `trusted_proxies` rate limiting, `/healthz` readiness probe, structured JSON logging, and `--version`/`--check-config`/`--check-policy`/`--print-openapi` CLI flags. |
 | **0.14.0** | Confined `managed`-scope file revision history & restore (`0007_file_revisions.sql`, `<= 1 MiB`, 10/path, 64 MiB cap), directory POSIX ACL inspection, and step-by-step `O_NOFOLLOW` bounded recursive `chmod`, `chown`, and batched `set_acl`. |
 | **0.13.0** | Rollback-guarded persistent network profile authoring (`netplan`, `systemd-networkd`, `ifupdown`) via `99-linuxpilot-*` drop-ins, live config/diff preview (`/network/profiles/preview`), and transient `systemd-run` apply/restore. |
 | **0.12.0** | Held Debian package management (`apt-mark hold`/`unhold`, `/packages/holds`) and `unattended-upgrades` drop-in configuration (`/etc/apt/apt.conf.d/99linuxpilot-unattended-upgrades`) verified via `apt-config dump`. |
@@ -144,6 +147,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 python3 -m unittest discover -s tests -p "test_*.py"
+python3 scripts/generate-contracts.py --check
 
 npm run lint --prefix frontend
 npm run test --prefix frontend

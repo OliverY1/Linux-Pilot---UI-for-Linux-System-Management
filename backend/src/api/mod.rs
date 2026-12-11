@@ -648,8 +648,8 @@ pub async fn security(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Valu
             0,
             json!({
                 "title": "Direct root sign-in is enabled",
-                "reason": "allow_root_login = true is set in /etc/linuxpilot/helper.toml. Protect root with TOTP two-factor authentication, keep LinuxPilot on a private tunnel or TLS reverse proxy, and prefer a regular sudo user for routine administration.",
-                "level": "warning"
+                "reason": "Direct root sign-in is enabled by default (allow_root_login = true in /etc/linuxpilot/helper.toml). Protect root with TOTP two-factor authentication, keep LinuxPilot on a private tunnel or TLS reverse proxy, or set allow_root_login = false to require a regular sudo account.",
+                "level": "guidance"
             }),
         );
     }

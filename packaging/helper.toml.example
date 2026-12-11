@@ -16,12 +16,11 @@ services = []
 
 # Accounts that may never sign in, in addition to non-root system accounts
 # (UID below 1000) which are always refused.
-# disallowed_users = ["root"]
+# disallowed_users = []
 
-# Direct root sign-in (UID 0). Disabled by default; set allow_root_login = true
-# only on hosts that do not use a regular sudo account (pair with TOTP 2FA and
-# keep access behind a private tunnel or TLS reverse proxy).
-# allow_root_login = false
+# Direct root sign-in (UID 0). Enabled by default so root-only servers can sign
+# in directly via PAM; set allow_root_login = false to require regular sudo users.
+# allow_root_login = true
 
 # Independent opt-in for root interactive browser terminal sessions (/ws/terminal).
 # Requires both allow_root_login = true and terminal_enabled = true.

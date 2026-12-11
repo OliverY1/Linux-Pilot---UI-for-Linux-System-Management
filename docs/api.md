@@ -29,8 +29,10 @@ method/upgrade errors may still use framework responses.
 
 LinuxPilot has no accounts of its own. People sign in with their Linux account,
 and the privileged helper checks the password through PAM (`/etc/pam.d/linuxpilot`).
-Root, system accounts (UID below 1000) and accounts without a login shell are
-refused with the same `authentication_failed` error as a wrong password.
+Non-root system accounts (UID 1–999) and accounts without a login shell are
+refused with the same `authentication_failed` error as a wrong password. Direct
+`root` sign-in is enabled by default (`allow_root_login = true` in
+`/etc/linuxpilot/helper.toml`, with `allow_root_terminal = false` by default).
 
 A session starts with **limited access**: read-only views of the system. A member
 of an administrator group (`sudo` by default, see `admin_groups` in the helper

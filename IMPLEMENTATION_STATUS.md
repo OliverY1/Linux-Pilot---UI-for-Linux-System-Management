@@ -13,16 +13,16 @@ It does not yet satisfy the full product definition of done. Updated 2026-12-11.
 > packaging (`scripts/build-apt-repo.sh`), and `.github/workflows/release.yml`
 > (SHA256SUMS, GitHub Artifact Attestations / Sigstore, and optional GPG signing).
 
-> **0.16.0 adds Persistent NetworkManager Profiles, Generated OpenAPI/TypeScript Contracts & Opt-In Root Sign-In**
+> **0.16.0 adds Persistent NetworkManager Profiles, Generated OpenAPI/TypeScript Contracts & Direct Root Sign-In**
 > across `shared/src/lib.rs`, `privileged-helper/src/{network_profiles,authorization,nss,terminal,main}.rs`,
 > `backend/src/modules/openapi.rs`, `scripts/generate-contracts.py`, `docs/openapi.json`,
 > and `frontend/src/types/generated.ts`: adds rollback-guarded NetworkManager
 > `99-linuxpilot-<iface>.nmconnection` (`0600`, deterministic UUIDv5, `nmcli` via
 > `systemd-run`), generates and CI-verifies `docs/openapi.json` and
-> `frontend/src/types/generated.ts` from Rust schemas, and adds opt-in
-> `allow_root_login = false` and independent `allow_root_terminal = false`
-> helper policy flags (default off, Security-page warning when enabled, `managed`
-> file scope default for root).
+> `frontend/src/types/generated.ts` from Rust schemas, and enables direct `root`
+> PAM sign-in by default (`allow_root_login = true`, with separate opt-in
+> `allow_root_terminal = false`, `managed` file scope default for root, and
+> non-root system accounts UID 1–999 always refused).
 
 > **0.15.0 adds Production Runtime Hardening, Graceful `SIGTERM` Lifecycle, `sd_notify`, Volatile Secret Zeroization & Reverse-Proxy Readiness**
 > across `shared/src/{secret,notify}.rs`, `backend/src/{config,main,app}.rs`,

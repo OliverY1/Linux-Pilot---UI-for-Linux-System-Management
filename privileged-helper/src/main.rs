@@ -667,7 +667,8 @@ mod tests {
     #[tokio::test]
     async fn sign_in_is_refused_for_ineligible_accounts_without_running_pam() {
         let uid = unsafe { libc::geteuid() };
-        let policy = authorization::test_policy(uid, "/tmp".into());
+        let mut policy = authorization::test_policy(uid, "/tmp".into());
+        policy.allow_root_login = false;
         let state = State::default();
         for username in ["root", "daemon", "no-such-account-xyz"] {
             let r = round_trip(
@@ -779,7 +780,7 @@ mod tests {
         let data = status.data.unwrap();
         assert_eq!(data["terminal_enabled"], true);
         assert_eq!(data["terminal_idle_seconds"], 900);
-        assert_eq!(data["allow_root_login"], false);
+        assert_eq!(data["allow_root_login"], true);
         assert_eq!(data["allow_root_terminal"], false);
     }
 

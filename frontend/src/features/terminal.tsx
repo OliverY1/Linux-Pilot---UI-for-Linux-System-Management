@@ -210,8 +210,9 @@ export function Terminal() {
     return (
       <Notice>
         Turn on administrative access in the top bar to open a terminal session.
-        The terminal runs strictly as your own signed-in Linux account (never as{" "}
-        <code>root</code>) and enforces an idle timeout.
+        The terminal runs as your signed-in Linux account (root terminal
+        requires <code>allow_root_terminal = true</code> in{" "}
+        <code>/etc/linuxpilot/helper.toml</code>) and enforces an idle timeout.
       </Notice>
     );
   }

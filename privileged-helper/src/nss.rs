@@ -181,21 +181,20 @@ mod tests {
     #[test]
     fn root_system_and_nologin_accounts_never_sign_in() {
         let policy = crate::authorization::test_policy(991, "/srv".into());
-        assert!(login_identity(&policy, "root").unwrap().is_none());
+        // Default policy allows root sign-in via PAM with administrative rights.
+        let root_id = login_identity(&policy, "root").unwrap().unwrap();
+        assert_eq!(root_id.username, "root");
+        assert_eq!(root_id.uid, 0);
+        assert!(root_id.can_administer);
+        // Non-root system accounts remain strictly refused.
         assert!(login_identity(&policy, "daemon").unwrap().is_none());
         assert!(login_identity(&policy, "nobody").unwrap().is_none());
         assert!(login_identity(&policy, "Bad;Name").unwrap().is_none());
         assert!(!login_shell_allowed("/usr/sbin/nologin"));
         assert!(!login_shell_allowed(""));
 
-        let mut root_policy = crate::authorization::test_policy(991, "/srv".into());
-        root_policy.allow_root_login = true;
-        let root_id = login_identity(&root_policy, "root").unwrap().unwrap();
-        assert_eq!(root_id.username, "root");
-        assert_eq!(root_id.uid, 0);
-        assert!(root_id.can_administer);
-        // Non-root system accounts remain strictly refused even when allow_root_login = true.
-        assert!(login_identity(&root_policy, "daemon").unwrap().is_none());
-        assert!(login_identity(&root_policy, "nobody").unwrap().is_none());
+        let mut no_root_policy = crate::authorization::test_policy(991, "/srv".into());
+        no_root_policy.allow_root_login = false;
+        assert!(login_identity(&no_root_policy, "root").unwrap().is_none());
     }
 }

@@ -13,10 +13,11 @@ Settings. There are no default credentials and no application accounts.
 People sign in with Linux accounts, as with cockpit. The API never reads
 `/etc/shadow` and never checks a password itself: it passes the name and password
 to the privileged helper, which first checks that the account may use LinuxPilot
-(a local or NSS account with UID 1000–65533, a login shell listed in `/etc/shells`
-that is not `nologin` or `false`, not in `disallowed_users`, and not `root`
-unless `allow_root_login = true` is explicitly configured in `/etc/linuxpilot/helper.toml`
-for root-only hosts; non-root system accounts UID 1–999 are always refused) and
+(a local or NSS account with UID 1000–65533, or `root` (UID 0) unless
+`allow_root_login = false` or `"root"` is added to `disallowed_users` in
+`/etc/linuxpilot/helper.toml`, with a login shell listed in `/etc/shells`
+that is not `nologin` or `false` and not in `disallowed_users`; non-root system
+accounts UID 1–999 are always refused) and
 then runs the `linuxpilot` PAM service (`auth` and
 `account`) in a short-lived child process, like cockpit-session. The child has a
 20-second deadline and answers exactly one hidden prompt with the password.

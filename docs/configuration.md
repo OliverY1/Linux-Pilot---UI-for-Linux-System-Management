@@ -51,8 +51,8 @@ mode 0600), read again for every request:
 | file_root | (required) | Area for privileged mode, owner and ACL changes |
 | services | [] | Exact systemd units administrators may control |
 | admin_groups | ["sudo"] | Groups whose members may turn on administrative access; the first one is used by the Users page |
-| disallowed_users | ["root"] | Accounts that may never sign in, in addition to non-root system accounts (UID below 1000) which are always refused |
-| allow_root_login | false | Opt-in direct `root` (UID 0) sign-in via PAM with administrative access for root-only hosts (overrides `disallowed_users` for `root` only; non-root system accounts remain refused). Security page displays a warning when enabled |
+| disallowed_users | [] | Accounts that may never sign in, in addition to non-root system accounts (UID below 1000) which are always refused |
+| allow_root_login | true | Direct `root` (UID 0) sign-in via PAM with administrative access (enabled by default; set to `false` or add `"root"` to `disallowed_users` to require a regular `sudo` user). Non-root system accounts (UID 1–999) are always refused |
 | allow_root_terminal | false | Independent opt-in permitting `root` to open `/ws/terminal` browser PTY sessions when both `allow_root_login` and `terminal_enabled` are `true` |
 | socket | /run/linuxpilot/helper.sock | Must match the API's `helper_socket` |
 | package_management | true | Whether administrators may refresh, upgrade, install and remove APT packages, manage `apt-mark` package holds, toggle third-party APT sources, and configure `/etc/apt/apt.conf.d/99linuxpilot-unattended-upgrades` |

@@ -107,7 +107,7 @@ upgrade and review the helper policy's `services` list.
 - No SQLite migration is required (`0007` remains the latest schema).
 - Persistent network profiles now support **NetworkManager** (`/etc/NetworkManager/system-connections/99-linuxpilot-<iface>.nmconnection`, mode `0600`, deterministic RFC 4122 UUIDv5, `autoconnect-priority=99`, applied/rolled back via `systemd-run` + `nmcli`), giving full persistent networking across `netplan`, `systemd-networkd`, `ifupdown`, and `NetworkManager` (including Raspberry Pi OS Bookworm+).
 - `backend/src/modules/openapi.rs` now publishes complete component schemas (`oneOf` typed `Operation` union and core DTOs) exported to `docs/openapi.json` and compiled to `frontend/src/types/generated.ts` by `scripts/generate-contracts.py` (drift-checked in CI and `tests/test_contracts.py`).
-- Adds opt-in `allow_root_login = false` and independent `allow_root_terminal = false` flags in `/etc/linuxpilot/helper.toml` (both disabled by default). Enabling `allow_root_login = true` permits PAM sign-in as `root` with administrative access on root-only hosts while keeping `home`-scope File Manager restricted, root browser terminal off unless `allow_root_terminal = true`, and displaying a Security-page warning.
+- Adds `allow_root_login = true` (enabled by default; set `allow_root_login = false` or add `"root"` to `disallowed_users` to require regular `sudo` accounts) and independent `allow_root_terminal = false` in `/etc/linuxpilot/helper.toml`. `root` sign-in authenticates through PAM with administrative access while keeping `home`-scope File Manager restricted and root browser terminal opt-in.
 
 ### Upgrading from 0.14.0 to 0.15.0
 
