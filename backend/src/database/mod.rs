@@ -447,6 +447,15 @@ pub async fn verify_audit_chain(pool: &SqlitePool) -> Result<AuditVerification, 
 include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
 #[derive(Debug)]
 struct EmbeddedMigrations;
+
+/// Highest embedded SQLx migration version supported by this binary.
+pub fn max_migration_version() -> i64 {
+    embedded_migrations()
+        .iter()
+        .map(|m| m.version)
+        .max()
+        .unwrap_or(0)
+}
 type MigrationFuture<'s> = std::pin::Pin<
     Box<
         dyn std::future::Future<

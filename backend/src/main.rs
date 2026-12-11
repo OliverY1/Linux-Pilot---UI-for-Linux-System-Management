@@ -140,6 +140,129 @@ async fn main() -> anyhow::Result<()> {
             );
             return Ok(());
         }
+        Some("backup") => {
+            unsafe {
+                libc::umask(0o077);
+            }
+            let mut config_file: Option<std::path::PathBuf> = None;
+            let mut output: Option<std::path::PathBuf> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--config" => {
+                        let p = args
+                            .get(i + 1)
+                            .ok_or_else(|| anyhow::anyhow!("--config needs a file"))?;
+                        config_file = Some(p.into());
+                        i += 2;
+                    }
+                    "--output" => {
+                        let p = args
+                            .get(i + 1)
+                            .ok_or_else(|| anyhow::anyhow!("--output needs a file path"))?;
+                        output = Some(p.into());
+                        i += 2;
+                    }
+                    other => anyhow::bail!(
+                        "Unknown argument '{other}'. Usage: linuxpilot backup [--config FILE] --output PATH"
+                    ),
+                }
+            }
+            let output = output.ok_or_else(|| {
+                anyhow::anyhow!("Usage: linuxpilot backup [--config FILE] --output PATH")
+            })?;
+            let cfg = match &config_file {
+                Some(p) => Config::load_file(p)?,
+                None => Config::default(),
+            };
+            let report =
+                linuxpilot::backup::create_backup(&cfg, config_file.as_deref(), &output).await?;
+            println!(
+                "Backup created: {} (version={}, schema={}, db_bytes={}, audit_chain_valid={})",
+                report.output.display(),
+                report.manifest.linuxpilot_version,
+                report.manifest.schema_version,
+                report.manifest.db_size,
+                report.manifest.audit_chain_valid
+            );
+            eprintln!(
+                "Note: This backup contains session digests, TOTP secrets, and audit history. Keep it encrypted and restricted to administrators (mode 0600)."
+            );
+            return Ok(());
+        }
+        Some("restore") => {
+            unsafe {
+                libc::umask(0o077);
+            }
+            let mut config_file: Option<std::path::PathBuf> = None;
+            let mut input: Option<std::path::PathBuf> = None;
+            let mut verify_only = false;
+            let mut apply = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--config" => {
+                        let p = args
+                            .get(i + 1)
+                            .ok_or_else(|| anyhow::anyhow!("--config needs a file"))?;
+                        config_file = Some(p.into());
+                        i += 2;
+                    }
+                    "--input" => {
+                        let p = args
+                            .get(i + 1)
+                            .ok_or_else(|| anyhow::anyhow!("--input needs a backup file path"))?;
+                        input = Some(p.into());
+                        i += 2;
+                    }
+                    "--verify-only" => {
+                        verify_only = true;
+                        i += 1;
+                    }
+                    "--apply" => {
+                        apply = true;
+                        i += 1;
+                    }
+                    other => anyhow::bail!(
+                        "Unknown argument '{other}'. Usage: linuxpilot restore [--config FILE] --input PATH (--verify-only | --apply)"
+                    ),
+                }
+            }
+            anyhow::ensure!(
+                verify_only ^ apply,
+                "Specify exactly one of --verify-only or --apply"
+            );
+            let input = input.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Usage: linuxpilot restore [--config FILE] --input PATH (--verify-only | --apply)"
+                )
+            })?;
+            let cfg = match &config_file {
+                Some(p) => Config::load_file(p)?,
+                None => Config::default(),
+            };
+            let report = linuxpilot::backup::restore_backup(&cfg, &input, apply).await?;
+            if report.applied {
+                println!(
+                    "Backup restored to {} (version={}, schema={}, sessions_revoked={}, audit_entries={})",
+                    cfg.data_dir.join("linuxpilot.db").display(),
+                    report.manifest.linuxpilot_version,
+                    report.manifest.schema_version,
+                    report.sessions_revoked,
+                    report.audit.total_entries
+                );
+            } else {
+                println!(
+                    "Backup verified OK (version={}, schema={}, db_bytes={}, audit_valid={}, audit_entries={})",
+                    report.manifest.linuxpilot_version,
+                    report.manifest.schema_version,
+                    report.manifest.db_size,
+                    report.audit.valid,
+                    report.audit.total_entries
+                );
+            }
+            return Ok(());
+        }
         _ => {}
     }
 
@@ -153,6 +276,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let config = Config::load()?;
     init_logging(config.log_format);
+    let _data_lock = linuxpilot::backup::DataDirLock::try_acquire(&config.data_dir)?;
     let bind = config.bind;
     let state = AppState::initialize(config).await?;
     let db_for_shutdown = state.db.clone();

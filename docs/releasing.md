@@ -22,21 +22,66 @@ CI defines verification and native Ubuntu amd64/arm64 package jobs. It does not
 install the package or exercise privileged operations on the runner. The absence
 of those VM tests is an explicit release blocker.
 
-## Consistent backup
+## Consistent backup and verified restore (0.17.0)
 
-For this development release, take an offline backup. Stop the API first. Under
-an OS administrator account copy the entire application state directory,
-configuration and root-owned helper policy to protected storage, preserving
-ownership/modes. Include SQLite WAL/SHM files if present; never copy only the
-main file from a running WAL database. Keep file-root data if it is outside the
-state tree. Password hashes/session material make the backup sensitive.
+Use the built-in CLI to create a single, mode-`0600`, SHA-256-checksummed `.lpbackup`
+bundle via SQLite `VACUUM INTO` (safe while `linuxpilot.service` is running):
 
-Restore with both services stopped, matching executable/schema versions and the
-same protected ownership. Review the helper policy and numeric API uid before
-starting the helper. Revoke all restored sessions offline before reopening access
-(e.g. execute `DELETE FROM sessions` through an administrator-reviewed SQLite
-procedure). Start the API, inspect its journal and verify access through the
-private listener. Automated backup/restore tooling is not implemented.
+```bash
+sudo -u linuxpilot /usr/bin/linuxpilot backup \
+  --config /etc/linuxpilot/linuxpilot.toml \
+  --output /var/backups/linuxpilot-$(date -u +%Y%m%dT%H%M%SZ).lpbackup
+```
+
+Verify a backup bundle at any time without modifying live state:
+
+```bash
+sudo -u linuxpilot /usr/bin/linuxpilot restore \
+  --config /etc/linuxpilot/linuxpilot.toml \
+  --input /var/backups/linuxpilot-....lpbackup \
+  --verify-only
+```
+
+To restore, stop `linuxpilot.service` first (`linuxpilot restore --apply` holds
+and checks the exclusive `.linuxpilot.lock` and refuses to overwrite a live
+daemon's database), apply the bundle (which verifies SHA-256 checksums, blocks
+schema downgrades, verifies the SHA-256 audit hash chain, and automatically
+executes `DELETE FROM sessions` so restored sessions cannot be replayed), and
+restart:
+
+```bash
+sudo systemctl stop linuxpilot.service
+sudo -u linuxpilot /usr/bin/linuxpilot restore \
+  --config /etc/linuxpilot/linuxpilot.toml \
+  --input /var/backups/linuxpilot-....lpbackup \
+  --apply
+sudo systemctl start linuxpilot.service
+```
+
+Also back up `/etc/linuxpilot/helper.toml` (root-owned `0600`) and `/srv/linuxpilot/files`
+separately. Because `.lpbackup` bundles contain session digests, TOTP secrets,
+and audit history, encrypt them at rest and restrict access to administrators.
+
+## Signed release pipeline and verification (0.17.0)
+
+- `.github/workflows/ci.yml` and `.github/workflows/release.yml` build deterministic
+  `amd64` and `arm64` `.deb` packages inside `ubuntu:22.04` containers (`libc6 >= 2.35`
+  floor, compatible with Ubuntu 22.04 LTS, Debian 12, Raspberry Pi OS Bookworm,
+  Ubuntu 24.04 LTS, and Debian 13), enforcing `SOURCE_DATE_EPOCH` and verifying
+  the `libc6` floor and `lintian` output.
+- Tagged releases (`v*.*.*`) publish `.deb` packages, `SHA256SUMS`, a CycloneDX 1.5
+  SBOM (`scripts/generate-sbom.py`), GitHub Artifact Attestations (Sigstore), and
+  — when `GPG_PRIVATE_KEY` is configured — detached GPG signatures (`SHA256SUMS.asc`,
+  `linuxpilot-release-key.asc`) and a signed static APT repository archive
+  (`scripts/build-apt-repo.sh`).
+- Verify downloaded release artifacts before installing:
+
+```bash
+sha256sum -c SHA256SUMS
+gh attestation verify linuxpilot_*_amd64.deb --owner OliverY1
+# When GPG signatures are published:
+gpg --verify SHA256SUMS.asc SHA256SUMS
+```
 
 ## Upgrades
 
@@ -46,6 +91,14 @@ conffile and generated helper policy is preserved. The API applies embedded
 versioned migrations during startup. A migration failure prevents startup.
 Running services are restarted by package hooks; inspect journal errors after
 upgrade and review the helper policy's `services` list.
+
+### Upgrading from 0.16.0 to 0.17.0
+
+0.17.0 adds consistent online backup/restore CLI tooling and signed multi-distro release engineering:
+
+- No SQLite migration or configuration schema changes are required (`0007` remains the latest schema).
+- Adds `linuxpilot backup --config ... --output ...` (consistent online SQLite `VACUUM INTO` + SHA-256 manifest, mode `0600`) and `linuxpilot restore --config ... --input ... (--verify-only | --apply)` (SHA-256/schema/audit-chain verification, `.linuxpilot.lock` live-daemon protection, and automatic `DELETE FROM sessions`).
+- Updates `.github/workflows/ci.yml` and adds `.github/workflows/release.yml`, `scripts/generate-sbom.py`, and `scripts/build-apt-repo.sh` for deterministic `ubuntu:22.04` (`libc6 >= 2.35`) `amd64`/`arm64` `.deb` builds, CycloneDX 1.5 SBOMs, Sigstore build provenance attestations, and optional GPG + APT repository signing.
 
 ### Upgrading from 0.15.0 to 0.16.0
 

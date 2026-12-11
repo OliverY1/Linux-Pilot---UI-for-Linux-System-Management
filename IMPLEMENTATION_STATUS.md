@@ -1,7 +1,17 @@
 # Implementation status
 
-LinuxPilot 0.16.0 is an **incomplete, security-sensitive development release**.
+LinuxPilot 0.17.0 is an **incomplete, security-sensitive development release**.
 It does not yet satisfy the full product definition of done. Updated 2026-12-11.
+
+> **0.17.0 adds Consistent Backup/Restore CLI & Signed Multi-Distro Release Engineering**
+> via `backend/src/backup.rs` (`linuxpilot backup` online `VACUUM INTO` checksummed
+> `0600` bundles + `linuxpilot restore --verify-only|--apply` with `.linuxpilot.lock`
+> guard, schema-downgrade refusal, audit-chain check, and automatic `DELETE FROM sessions`),
+> deterministic `SOURCE_DATE_EPOCH` `.deb` builds in `ubuntu:22.04` containers
+> (`libc6 >= 2.35` floor for Debian 12/13, Ubuntu 22.04/24.04, and Raspberry Pi OS),
+> CycloneDX 1.5 SBOM generation (`scripts/generate-sbom.py`), static APT repository
+> packaging (`scripts/build-apt-repo.sh`), and `.github/workflows/release.yml`
+> (SHA256SUMS, GitHub Artifact Attestations / Sigstore, and optional GPG signing).
 
 > **0.16.0 adds Persistent NetworkManager Profiles, Generated OpenAPI/TypeScript Contracts & Opt-In Root Sign-In**
 > across `shared/src/lib.rs`, `privileged-helper/src/{network_profiles,authorization,nss,terminal,main}.rs`,
@@ -420,8 +430,7 @@ and purge.
   (0.11.0 adds SHA-256 hash-chained SQLite audit verification, JSONL file sink, and `/dev/log` syslog sink).
 - Package rollback (Debian archives rarely keep older versions).
 - LVM/RAID creation or modification; Docker image pulls/compose/exec.
-- Automated backup/restore scheduling; signed releases/automatic updater.
-- Fresh Debian/Ubuntu and ARM64/Raspberry Pi OS installation/integration matrix.
+- Fresh Debian/Ubuntu and ARM64/Raspberry Pi OS disposable VM integration matrix.
 
 ## Tests and checks performed (0.1.1)
 

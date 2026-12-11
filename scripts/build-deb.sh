@@ -43,4 +43,13 @@ Description: Native single-host Linux server administration
  member of the sudo group, and manage users, files, services and logs. See IMPLEMENTATION_STATUS.md for feature limits.
 CONTROL
 mkdir -p target/packages
-dpkg-deb --root-owner-group --build "$pilot_stage" "target/packages/linuxpilot_${pilot_version}_${pilot_arch}.deb"
+if [[ -z "${SOURCE_DATE_EPOCH:-}" ]] && command -v git >/dev/null && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    SOURCE_DATE_EPOCH=$(git log -1 --format=%ct 2>/dev/null || date +%s)
+fi
+if [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then
+    export SOURCE_DATE_EPOCH
+    find "$pilot_stage" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+fi
+pilot_out="target/packages/linuxpilot_${pilot_version}_${pilot_arch}.deb"
+dpkg-deb --root-owner-group --build "$pilot_stage" "$pilot_out"
+sha256sum "$pilot_out"

@@ -21,7 +21,7 @@ Manage Debian, Ubuntu, and Raspberry Pi OS servers from your browser—without c
 ![LinuxPilot Overview with administrative access, live WebSocket telemetry, and server health summary](docs/screenshots/overview.png)
 
 > [!NOTE]
-> **Active development release (`0.16.0`):** LinuxPilot is a security-sensitive server administration tool and has not yet undergone an independent security audit or full disposable-VM distribution test matrix. Keep access private over an SSH tunnel, VPN, or TLS reverse proxy, and review [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) before installing.
+> **Active development release (`0.17.0`):** LinuxPilot is a security-sensitive server administration tool and has not yet undergone an independent security audit or full disposable-VM distribution test matrix. Keep access private over an SSH tunnel, VPN, or TLS reverse proxy, and review [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) before installing.
 
 ---
 
