@@ -90,7 +90,11 @@ fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
     ipad.extend_from_slice(message);
     let inner = sha1(&ipad);
     opad.extend_from_slice(&inner);
-    sha1(&opad)
+    let mac = sha1(&opad);
+    linuxpilot_shared::secret::zeroize_bytes(&mut block_key);
+    linuxpilot_shared::secret::zeroize_bytes(&mut ipad);
+    linuxpilot_shared::secret::zeroize_bytes(&mut opad);
+    mac
 }
 
 /// Canonical unpadded RFC 4648 Base32 encoding.
@@ -142,7 +146,9 @@ pub fn base32_decode(input: &str) -> Option<Vec<u8>> {
 pub fn generate_secret() -> String {
     let mut raw = [0u8; 20];
     rand::rngs::OsRng.fill_bytes(&mut raw);
-    base32_encode(&raw)
+    let encoded = base32_encode(&raw);
+    linuxpilot_shared::secret::zeroize_bytes(&mut raw);
+    encoded
 }
 
 /// Compute the 6-digit RFC 6238 TOTP value for a specific 30-second time step.
@@ -158,11 +164,13 @@ pub fn totp_for_step(secret: &[u8], step: u64) -> String {
 
 /// Compute the 6-digit RFC 6238 TOTP code at `unix_secs`.
 pub fn totp_at(secret_b32: &str, unix_secs: u64) -> Option<String> {
-    let secret = base32_decode(secret_b32)?;
+    let mut secret = base32_decode(secret_b32)?;
     if secret.is_empty() {
         return None;
     }
-    Some(totp_for_step(&secret, unix_secs / TOTP_PERIOD_SECONDS))
+    let code = totp_for_step(&secret, unix_secs / TOTP_PERIOD_SECONDS);
+    linuxpilot_shared::secret::zeroize_bytes(&mut secret);
+    Some(code)
 }
 
 /// Verify a 6-digit TOTP code allowing ±1 time step (30s) clock skew and
@@ -180,7 +188,7 @@ pub fn verify_totp(
     if clean.len() != 6 || !clean.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let secret = base32_decode(secret_b32)?;
+    let mut secret = base32_decode(secret_b32)?;
     if secret.is_empty() {
         return None;
     }
@@ -197,6 +205,7 @@ pub fn verify_totp(
             matched = Some(candidate_step);
         }
     }
+    linuxpilot_shared::secret::zeroize_bytes(&mut secret);
     match (matched, last_used_step) {
         (Some(step), Some(last)) if step <= last => None,
         (Some(step), _) => Some(step),

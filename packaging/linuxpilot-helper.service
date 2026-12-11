@@ -3,7 +3,8 @@ Description=LinuxPilot privileged helper (sign-in and administrative operations)
 After=local-fs.target
 
 [Service]
-Type=simple
+Type=notify
+TimeoutStopSec=20
 User=root
 Group=linuxpilot
 ExecStart=/usr/libexec/linuxpilot/linuxpilot-helper /etc/linuxpilot/helper.toml

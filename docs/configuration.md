@@ -17,6 +17,12 @@ Installed defaults are in `packaging/linuxpilot.toml`.
 | retention_days | 7 | Metrics retention, 1–30 days |
 | audit_sink_path | unset | Optional absolute regular-file path (never a symlink) to mirror hash-chained audit events as append-only JSON Lines; under `ProtectSystem=strict`, `/var/lib/linuxpilot/audit.jsonl` works without unit changes (other directories require a `ReadWritePaths` systemd drop-in) |
 | audit_syslog | false | When `true`, mirror chained audit events to `/dev/log` (`AUTHPRIV\|INFO`, non-blocking best-effort) |
+| trusted_proxies | [] | Optional list of up to 32 reverse-proxy IP addresses or CIDR ranges (wildcards like `0.0.0.0/0` and `::/0` are refused) permitted to supply `X-Forwarded-For` for per-client rate limiting. When empty (default), all proxy forwarding headers are ignored |
+| log_format | text | Server log format: `text` (human-readable) or `json` (structured JSON Lines for SIEM/journald ingestion) |
+
+CLI inspection flags:
+- `linuxpilot --version`, `linuxpilot --check-config [--config FILE]`, `linuxpilot --print-openapi`
+- `linuxpilot-helper --version`, `linuxpilot-helper --check-policy [FILE]`
 
 Sampling and retention saved in Settings persist in SQLite and override TOML on
 subsequent starts. Audit retention is currently fixed at 90 days. Cleanup runs

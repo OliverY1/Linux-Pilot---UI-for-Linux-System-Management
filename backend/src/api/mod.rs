@@ -881,6 +881,12 @@ pub async fn capabilities(a: Auth) -> Json<Value> {
         json!({"permissions":a.permissions,"username":a.username,"administrator":a.administrator,"can_administer":a.can_administer,"privileged_operations":"Require administrative access: a helper-issued token for a member of the administrator group","disabled":{"disk_changes":"Device identity and recovery guards pending","sudo_policies":"Restricted policy validation pending"}}),
     )
 }
+pub async fn healthz() -> Json<Value> {
+    Json(json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
 pub async fn settings(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
     a.require("system.read")?;
     Ok(Json(json!({
@@ -891,6 +897,8 @@ pub async fn settings(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Valu
         "public_origin": s.config.public_origin,
         "file_root": s.config.file_root,
         "secure_cookies": s.config.secure_cookies,
+        "trusted_proxies": s.config.trusted_proxies,
+        "log_format": s.config.log_format.as_str(),
         "audit_sink": s.audit_sink.status(),
     })))
 }
@@ -1313,6 +1321,8 @@ pub async fn export_settings(
             "file_root": s.config.file_root,
             "sample_seconds": sample_seconds,
             "retention_days": retention_days,
+            "trusted_proxies": s.config.trusted_proxies,
+            "log_format": s.config.log_format.as_str(),
             "audit_sink": s.audit_sink.status(),
         },
         "helper_policy": helper_policy,

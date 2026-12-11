@@ -113,7 +113,8 @@ unsafe fn free_responses(responses: *mut PamResponse, count: usize) {
             // SAFETY: allocated by strdup below.
             unsafe {
                 let len = libc::strlen(r.resp);
-                std::ptr::write_bytes(r.resp, 0, len);
+                let slice = std::slice::from_raw_parts_mut(r.resp.cast::<u8>(), len);
+                linuxpilot_shared::secret::zeroize_bytes(slice);
                 libc::free(r.resp.cast());
             }
         }
@@ -234,7 +235,7 @@ fn run_pam(username: &str, password: &str) -> Outcome {
         )
     };
     let mut secret = conversation.password.into_bytes();
-    secret.fill(0);
+    linuxpilot_shared::secret::zeroize_bytes(&mut secret);
     outcome
 }
 
@@ -260,7 +261,7 @@ pub fn worker(args: &[String]) -> Option<i32> {
         Some((user, pass)) => run_pam(user, pass),
         None => Outcome::Error,
     };
-    input.fill(0);
+    linuxpilot_shared::secret::zeroize_bytes(&mut input);
     Some(outcome as i32)
 }
 
@@ -282,7 +283,7 @@ pub async fn authenticate(username: &str, password: &str) -> anyhow::Result<Outc
         .ok_or_else(|| anyhow::anyhow!("PAM worker stdin unavailable"))?;
     let mut payload = format!("{username}\n{password}\n").into_bytes();
     let written = stdin.write_all(&payload).await;
-    payload.fill(0);
+    linuxpilot_shared::secret::zeroize_bytes(&mut payload);
     written?;
     drop(stdin);
     let status = tokio::time::timeout(DEADLINE, child.wait())

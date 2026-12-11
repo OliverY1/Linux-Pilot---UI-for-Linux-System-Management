@@ -13,6 +13,12 @@ adapter/tool. Internal database/OS details are logged server-side, not returned.
 Malformed JSON and queries are normalized into the error envelope. Framework
 method/upgrade errors may still use framework responses.
 
+## Health probe
+
+| Method/path | Auth | Result |
+| --- | --- | --- |
+| GET /healthz | None | Root-level unauthenticated readiness probe (`{"status":"ok","version":"..."}`, `Cache-Control: no-store`); never exposes host or helper secrets |
+
 ## Authentication
 
 LinuxPilot has no accounts of its own. People sign in with their Linux account,

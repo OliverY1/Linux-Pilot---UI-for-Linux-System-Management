@@ -4,7 +4,8 @@ After=network.target linuxpilot-helper.service
 Wants=linuxpilot-helper.service
 
 [Service]
-Type=simple
+Type=notify
+TimeoutStopSec=20
 User=linuxpilot
 Group=linuxpilot
 ExecStart=/usr/bin/linuxpilot --config /etc/linuxpilot/linuxpilot.toml

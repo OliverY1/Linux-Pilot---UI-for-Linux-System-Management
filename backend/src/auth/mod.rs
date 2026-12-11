@@ -79,6 +79,11 @@ pub struct AdminSession {
     pub token: String,
     pub validated: Instant,
 }
+impl Drop for AdminSession {
+    fn drop(&mut self) {
+        linuxpilot_shared::secret::zeroize_string(&mut self.token);
+    }
+}
 
 pub fn random_token() -> String {
     let mut b = [0u8; 32];
@@ -151,7 +156,7 @@ pub fn forget_admin(s: &AppState, session_hash: &str) -> Option<String> {
         .lock()
         .unwrap()
         .remove(session_hash)
-        .map(|a| a.token)
+        .map(|a| a.token.clone())
 }
 /// Remove all sessions, in-memory admin tokens, and TOTP enrollment/recovery
 /// records for a deleted Linux account so a future account with the same name

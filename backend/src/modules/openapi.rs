@@ -82,6 +82,13 @@ pub fn document() -> Value {
 
     let mut paths = Map::new();
     paths.insert(
+        "/healthz".into(),
+        json!({
+            "servers": [{ "url": "/", "description": "Root-level unauthenticated readiness probe" }],
+            "get": op("Unauthenticated readiness probe returning status and LinuxPilot version", None, false)
+        }),
+    );
+    paths.insert(
         "/auth/status".into(),
         json!({ "get": op("Authentication mode and helper socket availability", None, false) }),
     );

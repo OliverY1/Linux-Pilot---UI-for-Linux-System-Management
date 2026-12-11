@@ -77,7 +77,7 @@ pub async fn call(s: &AppState, request: HelperRequest) -> ApiResult<HelperRespo
             serde_json::to_vec(&request).map_err(|_| ApiError::bad("Invalid request"))?;
         data.push(b'\n');
         let written = socket.write_all(&data).await;
-        data.fill(0);
+        linuxpilot_shared::secret::zeroize_bytes(&mut data);
         written?;
         let mut line = String::new();
         BufReader::new(socket)

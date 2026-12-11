@@ -204,10 +204,12 @@ async fn dispatch(policy: &Policy, state: &State, request: HelperRequest) -> Hel
     match request {
         HelperRequest::Authenticate {
             username,
-            password,
+            mut password,
             elevate,
         } => {
-            let identity = match authenticate(policy, state, &username, &password).await {
+            let auth = authenticate(policy, state, &username, &password).await;
+            linuxpilot_shared::secret::zeroize_string(&mut password);
+            let identity = match auth {
                 Ok(identity) => identity,
                 Err(response) => {
                     tracing::warn!(user = ?username, code = %response.code, "sign-in denied");
@@ -225,8 +227,13 @@ async fn dispatch(policy: &Policy, state: &State, request: HelperRequest) -> Hel
             tracing::info!(user = %identity.username, administrative = token.is_some(), "signed in");
             auth_response(identity, token)
         }
-        HelperRequest::Elevate { username, password } => {
-            let identity = match authenticate(policy, state, &username, &password).await {
+        HelperRequest::Elevate {
+            username,
+            mut password,
+        } => {
+            let auth = authenticate(policy, state, &username, &password).await;
+            linuxpilot_shared::secret::zeroize_string(&mut password);
+            let identity = match auth {
                 Ok(identity) => identity,
                 Err(response) => {
                     tracing::warn!(user = ?username, code = %response.code, "administrative access denied");
@@ -377,13 +384,13 @@ pub async fn handle_connection(
     if !matches!(read, Ok(Ok(n)) if n > 0 && n <= 2 * 1024 * 1024) || !line.ends_with('\n') {
         return Ok(());
     }
-    let request: HelperRequest = match serde_json::from_str(&line) {
+    let parsed = serde_json::from_str::<HelperRequest>(&line);
+    // Volatile-overwrite the raw request immediately: it may contain a password.
+    linuxpilot_shared::secret::zeroize_string(&mut line);
+    let request = match parsed {
         Ok(v) => v,
         Err(_) => return Ok(()),
     };
-    // Overwrite the raw request: it may contain a password.
-    // SAFETY: zero bytes keep the String valid UTF-8.
-    unsafe { line.as_bytes_mut().fill(0) };
     if let HelperRequest::TerminalOpen { token, cols, rows } = request {
         terminal::serve(stream, policy, state, &token, cols, rows).await;
         return Ok(());
@@ -449,6 +456,30 @@ async fn bind_socket(policy: &Policy) -> anyhow::Result<tokio::net::UnixListener
 }
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if matches!(args.get(1).map(String::as_str), Some("--version" | "-V")) {
+        println!("linuxpilot-helper {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("--check-policy") {
+        let policy_path = args
+            .get(2)
+            .cloned()
+            .unwrap_or_else(|| "/etc/linuxpilot/helper.toml".into());
+        let policy = Policy::load(Path::new(&policy_path))?;
+        if policy.legacy_grants.is_some() {
+            eprintln!(
+                "Warning: `grants` in {policy_path} are obsolete and ignored: administrative access now follows membership of {:?}",
+                policy.admin_groups
+            );
+        }
+        println!(
+            "Policy OK: {} (api_uid={}, socket={})",
+            policy_path,
+            policy.api_uid,
+            policy.socket.display()
+        );
+        return Ok(());
+    }
     if let Some(code) = pam::worker(&args) {
         std::process::exit(code);
     }
@@ -462,6 +493,14 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()?
         .block_on(async_main(args))
+}
+async fn shutdown_signal() {
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("SIGTERM signal handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = sigterm.recv() => {}
+    }
 }
 async fn async_main(args: Vec<String>) -> anyhow::Result<()> {
     if let Some(result) = rollback::worker(&args).await {
@@ -488,10 +527,23 @@ async fn async_main(args: Vec<String>) -> anyhow::Result<()> {
     let listener = bind_socket(&policy).await?;
     let socket = policy.socket.clone();
     tracing::info!(socket = %socket.display(), "LinuxPilot helper listening");
+    let _ = linuxpilot_shared::notify::sd_notify("READY=1");
     let state = Arc::new(State::default());
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
-        let (stream, _) = listener.accept().await?;
+        let stream = tokio::select! {
+            _ = &mut shutdown => {
+                let _ = linuxpilot_shared::notify::sd_notify("STOPPING=1");
+                tracing::info!("LinuxPilot helper shutting down; waiting for active operations");
+                break;
+            }
+            accepted = listener.accept() => {
+                let (stream, _) = accepted?;
+                stream
+            }
+        };
         let Ok(permit) = slots.clone().try_acquire_owned() else {
             tracing::warn!("connection limit reached; dropping connection");
             continue;
@@ -513,6 +565,12 @@ async fn async_main(args: Vec<String>) -> anyhow::Result<()> {
             let _ = handle_connection(stream, &policy, &state).await;
         });
     }
+    // Let any in-flight serialized root mutation finish before exiting.
+    let _ = tokio::time::timeout(Duration::from_secs(15), state.mutations.lock()).await;
+    state.sessions.lock().unwrap().revoke_all();
+    drop(listener);
+    let _ = std::fs::remove_file(&socket);
+    Ok(())
 }
 #[cfg(test)]
 mod tests {

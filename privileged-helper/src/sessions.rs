@@ -28,7 +28,9 @@ pub fn random_token() -> anyhow::Result<String> {
         }
         filled += n as usize;
     }
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    linuxpilot_shared::secret::zeroize_bytes(&mut bytes);
+    Ok(token)
 }
 
 #[derive(Debug, Clone)]
@@ -39,7 +41,7 @@ pub struct AdminGrant {
 }
 #[derive(Default)]
 pub struct AdminSessions {
-    grants: HashMap<String, AdminGrant>,
+    grants: HashMap<linuxpilot_shared::secret::SecretString, AdminGrant>,
 }
 impl AdminSessions {
     fn purge(&mut self) {
@@ -59,7 +61,7 @@ impl AdminSessions {
         }
         let token = random_token()?;
         self.grants.insert(
-            token.clone(),
+            linuxpilot_shared::secret::SecretString::new(token.clone()),
             AdminGrant {
                 username: username.into(),
                 uid,
@@ -70,14 +72,20 @@ impl AdminSessions {
     }
     pub fn get(&mut self, token: &str) -> Option<AdminGrant> {
         self.purge();
-        self.grants.get(token).cloned()
+        let key = linuxpilot_shared::secret::SecretString::from(token);
+        self.grants.get(&key).cloned()
     }
     pub fn revoke(&mut self, token: &str) {
-        self.grants.remove(token);
+        let key = linuxpilot_shared::secret::SecretString::from(token);
+        self.grants.remove(&key);
     }
     /// Called when an account loses administrator rights or no longer resolves.
     pub fn revoke_user(&mut self, username: &str) {
         self.grants.retain(|_, g| g.username != username);
+    }
+    /// Revoke and zeroize every in-memory administrator session on shutdown.
+    pub fn revoke_all(&mut self) {
+        self.grants.clear();
     }
     #[cfg(test)]
     pub fn len(&self) -> usize {

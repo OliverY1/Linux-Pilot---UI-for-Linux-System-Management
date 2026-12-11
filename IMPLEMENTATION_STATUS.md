@@ -1,7 +1,17 @@
 # Implementation status
 
-LinuxPilot 0.14.0 is an **incomplete, security-sensitive development release**.
+LinuxPilot 0.15.0 is an **incomplete, security-sensitive development release**.
 It does not yet satisfy the full product definition of done. Updated 2026-12-11.
+
+> **0.15.0 adds Production Runtime Hardening, Graceful `SIGTERM` Lifecycle, `sd_notify`, Volatile Secret Zeroization & Reverse-Proxy Readiness**
+> across `shared/src/{secret,notify}.rs`, `backend/src/{config,main,app}.rs`,
+> `privileged-helper/src/{main,pam,sessions,operations}.rs`, and systemd units
+> (`Type=notify`, `TimeoutStopSec=20`): graceful `SIGTERM`/`SIGINT` draining with
+> SQLite `PRAGMA wal_checkpoint(TRUNCATE)` and in-flight helper mutation
+> completion, volatile memory scrubbing for passwords/TOTP secrets/admin tokens,
+> opt-in `trusted_proxies` right-to-left `X-Forwarded-For` rate limiting
+> (rejecting wildcards), `log_format = "json"`, unauthenticated `GET /healthz`,
+> and `--version`/`--check-config`/`--check-policy`/`--print-openapi` CLI flags.
 
 > **0.14.0 adds Confined File Revision History & Bounded Recursive Permission/ACL Operations**
 > via SQLite migration `0007_file_revisions.sql` (automatic pre-change
@@ -452,7 +462,9 @@ and purge.
   files do not record revisions so large operations are never blocked. Managed
   roots must exclude secrets and executables.
 - Journal/process visibility is OS-limited. Some hardware data are unavailable.
-- Rate limiting uses direct peer IP; reverse proxy users share its bucket.
+- Rate limiting uses direct peer IP by default; behind a reverse proxy,
+  configure `trusted_proxies` in `/etc/linuxpilot/linuxpilot.toml` to enable
+  per-client `X-Forwarded-For` bucketing without trusting arbitrary callers.
 - Audit lives in the mutable application DB and expires after 90 days. It is not
   tamper-proof. Backups contain session material and need protection.
 - Installed managed files use `/srv/linuxpilot/files`, under a root-owned parent.

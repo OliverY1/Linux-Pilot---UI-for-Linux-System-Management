@@ -256,6 +256,7 @@ pub fn router(s: AppState) -> Router {
     let web = ServeDir::new(&s.config.web_dir)
         .not_found_service(ServeFile::new(s.config.web_dir.join("index.html")));
     Router::new()
+        .route("/healthz", get(crate::api::healthz))
         .nest("/api/v1", api)
         .fallback_service(web)
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
@@ -265,11 +266,15 @@ pub fn router(s: AppState) -> Router {
 async fn guard(State(s): State<AppState>, req: Request, next: Next) -> Response {
     let path = req.uri().path().to_owned();
     if path.starts_with("/api/") {
-        let ip = req
+        let peer_ip = req
             .extensions()
             .get::<ConnectInfo<SocketAddr>>()
-            .map(|c| c.0.ip().to_string())
-            .unwrap_or_else(|| "local".into());
+            .map(|c| c.0.ip());
+        let xff = req
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok());
+        let ip = s.config.resolve_client_ip(peer_ip, xff);
         let login = path == "/api/v1/auth/login";
         // All endpoints taking a Linux password share the strict brute-force budget.
         let password_attempt = login
@@ -359,7 +364,7 @@ async fn guard(State(s): State<AppState>, req: Request, next: Next) -> Response 
         "permissions-policy",
         "camera=(), microphone=(), geolocation=()".parse().unwrap(),
     );
-    if path.starts_with("/api/") {
+    if path.starts_with("/api/") || path == "/healthz" {
         h.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     }
     if s.config.secure_cookies {

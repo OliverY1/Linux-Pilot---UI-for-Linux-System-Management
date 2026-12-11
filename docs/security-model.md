@@ -239,8 +239,15 @@ Metrics have one shared collector, not one per browser. WebSocket handshakes
 require authentication and exact Origin, with 32 live metric streams and 16 live
 journal log streams maximum. Sessions/permissions are rechecked every five seconds. Frames, queues and sends
 are bounded. Backpressure may discard older metrics; current polling remains
-available. Password attempts are limited to 8 requests/minute/direct peer, other API
-requests to 600. The key map is bounded; proxy client-IP headers are not trusted.
+available. Password attempts are limited to 8 requests/minute/client IP, TOTP
+confirmations to 10/minute, and other API requests to 600. The key map is
+bounded; proxy forwarding headers (`X-Forwarded-For`) are completely ignored
+unless `trusted_proxies` is explicitly configured in `linuxpilot.toml` (wildcards
+such as `0.0.0.0/0` and `::/0` are rejected at startup, and trusted peers are
+walked right-to-left so spoofed left-side entries cannot rotate buckets).
+Both `linuxpilot` and `linuxpilot-helper` handle `SIGTERM`/`SIGINT` gracefully
+(`sd_notify` `READY=1`/`STOPPING=1`, draining in-flight helper mutations up to
+15 seconds and checkpointing SQLite WAL before exit).
 OS queries have concurrency, output and duration bounds. Helper messages and
 request lifetimes are bounded and mutations are serialized.
 
@@ -271,9 +278,12 @@ This design is not a security certification. Someone who takes over the API
 process sees passwords as people type them and can use the administrative tokens
 of sessions that are open at that moment, until they expire or are revoked; they
 cannot run root operations without such a token. A compromised helper has its OS
-capabilities. PAM and NSS modules are trusted. Secrets are not guaranteed
-zeroized. PAM one-time codes (non-TOTP), signed updates, penetration testing
-and privileged disposable integration verification remain outstanding.
+capabilities. PAM and NSS modules are trusted. Password buffers, TOTP secret
+material, and in-memory administrator tokens are scrubbed with volatile writes
+(`linuxpilot_shared::secret`) before release, though libc/PAM internal copies
+and OS swap remain outside application control. PAM one-time codes (non-TOTP),
+signed updates, penetration testing and privileged disposable integration
+verification remain outstanding.
 
 ## Two-factor authentication (TOTP)
 

@@ -130,6 +130,8 @@ export interface Settings {
   public_origin: string;
   file_root: string;
   secure_cookies: boolean;
+  trusted_proxies?: string[];
+  log_format?: "text" | "json";
   audit_sink?: AuditSinkStatus;
 }
 export interface Audit {

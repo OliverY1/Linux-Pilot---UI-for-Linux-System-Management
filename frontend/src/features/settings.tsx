@@ -317,7 +317,13 @@ export function Settings() {
               .map(([k, v]) => (
                 <div key={k}>
                   <dt>{k.replaceAll("_", " ")}</dt>
-                  <dd>{String(v)}</dd>
+                  <dd>
+                    {Array.isArray(v)
+                      ? v.length > 0
+                        ? v.join(", ")
+                        : "None (direct peer IP)"
+                      : String(v)}
+                  </dd>
                 </div>
               ))}
             {q.data.audit_sink && (

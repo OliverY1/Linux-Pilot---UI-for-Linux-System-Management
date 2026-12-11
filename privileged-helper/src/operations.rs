@@ -832,7 +832,7 @@ async fn run_tool(path: &str, args: &[String], stdin: Option<String>) -> anyhow:
             .ok_or_else(|| anyhow::anyhow!("stdin unavailable"))?;
         let mut bytes = input.into_bytes();
         let written = pipe.write_all(&bytes).await;
-        bytes.fill(0);
+        linuxpilot_shared::secret::zeroize_bytes(&mut bytes);
         written?;
         drop(pipe);
     }
@@ -1105,7 +1105,14 @@ pub async fn execute(
     }
     let (path, args) = command_spec(&op).ok_or_else(|| anyhow::anyhow!("Unsupported operation"))?;
     let stdin = match op {
-        Operation::SetPassword { username, password } => Some(format!("{username}:{password}\n")),
+        Operation::SetPassword {
+            username,
+            mut password,
+        } => {
+            let line = format!("{username}:{password}\n");
+            linuxpilot_shared::secret::zeroize_string(&mut password);
+            Some(line)
+        }
         _ => None,
     };
     run_tool(path, &args, stdin).await?;

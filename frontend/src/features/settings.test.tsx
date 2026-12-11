@@ -45,6 +45,8 @@ describe("settings", () => {
           public_origin: "http://127.0.0.1:8080",
           file_root: "/srv/linuxpilot/files",
           secure_cookies: false,
+          trusted_proxies: [],
+          log_format: "text",
           audit_sink: {
             file_configured: false,
             file_path: null,
@@ -83,6 +85,7 @@ describe("settings", () => {
     });
     expect(openapiLink).toHaveAttribute("href", "/api/v1/openapi.json");
     expect(screen.getByText("SQLite hash chain only")).toBeInTheDocument();
+    expect(screen.getByText("None (direct peer IP)")).toBeInTheDocument();
     expect(screen.queryByText("[object Object]")).not.toBeInTheDocument();
     expect(
       screen.getByText(
@@ -102,6 +105,8 @@ describe("settings", () => {
           public_origin: "http://127.0.0.1:8080",
           file_root: "/srv/linuxpilot/files",
           secure_cookies: false,
+          trusted_proxies: [],
+          log_format: "text",
           audit_sink: {
             file_configured: false,
             file_path: null,
@@ -207,6 +212,8 @@ describe("settings", () => {
           public_origin: "http://127.0.0.1:8080",
           file_root: "/srv/linuxpilot/files",
           secure_cookies: false,
+          trusted_proxies: [],
+          log_format: "text",
           audit_sink: {
             file_configured: false,
             file_path: null,

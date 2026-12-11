@@ -13,3 +13,8 @@ retention_days = 7
 # audit_sink_path = "/var/lib/linuxpilot/audit.jsonl"
 # Set to true to mirror chained audit events to /dev/log (AUTHPRIV|INFO).
 # audit_syslog = false
+# Optional list of reverse-proxy IP addresses or CIDRs trusted to supply
+# X-Forwarded-For for per-client rate limiting (wildcards like 0.0.0.0/0 are refused).
+# trusted_proxies = ["127.0.0.1", "::1"]
+# Log output format: "text" (default) or "json" (structured JSON Lines).
+# log_format = "text"

@@ -1,3 +1,6 @@
+pub mod notify;
+pub mod secret;
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 

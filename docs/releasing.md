@@ -47,6 +47,15 @@ versioned migrations during startup. A migration failure prevents startup.
 Running services are restarted by package hooks; inspect journal errors after
 upgrade and review the helper policy's `services` list.
 
+### Upgrading from 0.14.0 to 0.15.0
+
+0.15.0 hardens daemon lifecycle, memory hygiene, and reverse-proxy readiness:
+
+- No SQLite migration or `/etc/linuxpilot/helper.toml` schema changes are required (`0007` remains the latest schema).
+- `linuxpilot.service` and `linuxpilot-helper.service` now use `Type=notify` (`sd_notify` `READY=1`/`STOPPING=1`) and `TimeoutStopSec=20`. Both daemons handle `SIGTERM`/`SIGINT` cleanly: the API drains active HTTP connections and checkpoints SQLite WAL (`PRAGMA wal_checkpoint(TRUNCATE)`), and the helper waits for any in-flight serialized privileged mutation (up to 15 seconds), revokes/zeroizes in-memory admin sessions, and removes its socket cleanly.
+- Adds optional `trusted_proxies = []` (IP/CIDR allowlist, rejecting wildcards) and `log_format = "text" | "json"` in `/etc/linuxpilot/linuxpilot.toml`, unauthenticated `GET /healthz`, and CLI inspection flags (`linuxpilot --version|--check-config|--print-openapi`, `linuxpilot-helper --version|--check-policy`).
+- Scrubs password buffers, TOTP secret bytes, and in-memory administrator tokens using volatile writes (`linuxpilot_shared::secret`).
+
 ### Upgrading from 0.13.0 to 0.14.0
 
 0.14.0 adds confined `managed`-scope file revision history and bounded recursive `chmod`/`chown`/`set_acl`:

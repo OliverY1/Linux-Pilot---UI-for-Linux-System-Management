@@ -2933,10 +2933,11 @@ async fn openapi_spec_includes_new_routes_operations_and_version() {
         .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(doc["info"]["version"], "0.14.0");
+    assert_eq!(doc["info"]["version"], "0.15.0");
 
     let paths = doc["paths"].as_object().unwrap();
     for required in [
+        "/healthz",
         "/packages/holds",
         "/packages/unattended-upgrades",
         "/network/profiles",
@@ -2961,4 +2962,110 @@ async fn openapi_spec_includes_new_routes_operations_and_version() {
             "missing operation {op_name}"
         );
     }
+}
+
+#[tokio::test]
+async fn healthz_and_trusted_proxy_rate_limiting_work_safely() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().join("data"),
+        file_root: dir.path().join("files"),
+        helper_socket: dir.path().join("missing-helper.sock"),
+        trusted_proxies: vec!["127.0.0.1".into()],
+        log_format: linuxpilot::config::LogFormat::Json,
+        ..Config::default()
+    };
+    let state = AppState::initialize(cfg).await.unwrap();
+    let app = router(state.clone());
+
+    // Unauthenticated /healthz probe returns 200 OK with no-store and version.
+    let health_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    assert_eq!(
+        health_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let health_body: Value =
+        serde_json::from_slice(&health_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(health_body["status"], "ok");
+    assert_eq!(health_body["version"], env!("CARGO_PKG_VERSION"));
+
+    // Through a trusted proxy (127.0.0.1), distinct clients in X-Forwarded-For
+    // get independent 8/min auth buckets.
+    let login_from = |peer: &str, xff: Option<&str>| {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/login")
+            .header("content-type", "application/json")
+            .header("origin", "http://127.0.0.1:8080");
+        if let Some(h) = xff {
+            req = req.header("x-forwarded-for", h);
+        }
+        let mut built = req
+            .body(Body::from(
+                json!({"username": "alice", "password": "wrong"}).to_string(),
+            ))
+            .unwrap();
+        built
+            .extensions_mut()
+            .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        built
+    };
+
+    for _ in 0..8 {
+        let resp = app
+            .clone()
+            .oneshot(login_from("127.0.0.1:41000", Some("203.0.113.10")))
+            .await
+            .unwrap();
+        assert_ne!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+    let throttled = app
+        .clone()
+        .oneshot(login_from("127.0.0.1:41001", Some("203.0.113.10")))
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Another client behind the same trusted proxy is NOT blocked.
+    let other_client = app
+        .clone()
+        .oneshot(login_from("127.0.0.1:41002", Some("203.0.113.11")))
+        .await
+        .unwrap();
+    assert_ne!(other_client.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // An untrusted direct peer cannot evade rate limiting by rotating X-Forwarded-For.
+    for i in 0..8 {
+        let spoofed = format!("198.51.100.{i}");
+        let resp = app
+            .clone()
+            .oneshot(login_from("192.0.2.50:51000", Some(&spoofed)))
+            .await
+            .unwrap();
+        assert_ne!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+    let blocked_spoofer = app
+        .clone()
+        .oneshot(login_from("192.0.2.50:51001", Some("198.51.100.99")))
+        .await
+        .unwrap();
+    assert_eq!(blocked_spoofer.status(), StatusCode::TOO_MANY_REQUESTS);
 }
