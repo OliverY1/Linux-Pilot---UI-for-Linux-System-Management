@@ -101,6 +101,26 @@ pub fn document() -> Value {
         json!({ "post": op("End current session and revoke administrative token", None, true) }),
     );
     paths.insert(
+        "/auth/2fa".into(),
+        json!({ "get": op("Two-factor authentication (TOTP) enrollment status and remaining recovery codes", None, true) }),
+    );
+    paths.insert(
+        "/auth/2fa/setup".into(),
+        json!({ "post": op("Generate a pending TOTP secret and otpauth provisioning URI", None, true) }),
+    );
+    paths.insert(
+        "/auth/2fa/confirm".into(),
+        json!({ "post": op("Verify initial TOTP code to enable 2FA and issue 8 recovery codes", None, true) }),
+    );
+    paths.insert(
+        "/auth/2fa/disable".into(),
+        json!({ "post": op("Disable TOTP 2FA after verifying Linux password and TOTP/recovery code", None, true) }),
+    );
+    paths.insert(
+        "/auth/2fa/recovery-codes".into(),
+        json!({ "post": op("Regenerate 8 single-use recovery codes using a live TOTP code", None, true) }),
+    );
+    paths.insert(
         "/system".into(),
         json!({ "get": op("Latest host metrics snapshot plus LinuxPilot version", Some("system.read"), true) }),
     );

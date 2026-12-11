@@ -1,13 +1,23 @@
-import { useId, useState, type ChangeEvent, type FormEvent } from "react";
+import {
+  useId,
+  useMemo,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+} from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   CheckCircle2,
+  Copy,
   Download,
   FileCode2,
+  KeyRound,
   RotateCcw,
   Save,
+  ShieldOff,
 } from "lucide-react";
 import { api, mutate } from "../services/api";
+import { encodeQr, qrSvgPath } from "../lib/qr";
 import type {
   Settings as AppSettings,
   Audit,
@@ -16,6 +26,10 @@ import type {
   OperationJob,
   JsonValue,
   Capabilities,
+  TotpConfirmResult,
+  TotpRecoveryResult,
+  TotpSetup,
+  TotpStatus,
 } from "../types/api";
 import { useAllowed, useSession } from "../app/context";
 import { useActions, Modal } from "../components/dialog";
@@ -46,10 +60,28 @@ export function Settings() {
       null,
     ),
     [backupError, setBackupError] = useState(""),
-    [confirmRestore, setConfirmRestore] = useState(false);
+    [confirmRestore, setConfirmRestore] = useState(false),
+    [totpSetup, setTotpSetup] = useState<TotpSetup | null>(null),
+    [totpCode, setTotpCode] = useState(""),
+    [totpError, setTotpError] = useState(""),
+    [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null),
+    [regenOpen, setRegenOpen] = useState(false),
+    [regenCode, setRegenCode] = useState(""),
+    [disableOpen, setDisableOpen] = useState(false),
+    [disablePassword, setDisablePassword] = useState(""),
+    [disableCode, setDisableCode] = useState("");
   const backupHelpId = useId();
   const canManage = useAllowed("settings.manage"),
     canExport = canManage && useAllowed("audit.read");
+  const totp = useQuery({
+    queryKey: ["auth-2fa"],
+    queryFn: () => api<TotpStatus>("/auth/2fa"),
+    retry: false,
+  });
+  const qrMatrix = useMemo(
+    () => (totpSetup ? encodeQr(totpSetup.otpauth_uri) : null),
+    [totpSetup],
+  );
   const sessions = useQuery({
     queryKey: ["sessions"],
     queryFn: () =>
@@ -143,6 +175,85 @@ export function Settings() {
       setConfirmRestore(false);
     } finally {
       setBusy(false);
+    }
+  }
+  async function startTotpSetup() {
+    setBusy(true);
+    setTotpError("");
+    setTotpCode("");
+    try {
+      const res = await mutate<TotpSetup>("/auth/2fa/setup", {});
+      setTotpSetup(res);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function confirmTotpSetup(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setTotpError("");
+    try {
+      const res = await mutate<TotpConfirmResult>("/auth/2fa/confirm", {
+        code: totpCode.trim(),
+      });
+      setTotpSetup(null);
+      setTotpCode("");
+      setRecoveryCodes(res.recovery_codes);
+      notify("Two-factor authentication enabled.");
+      await totp.refetch();
+    } catch (e) {
+      setTotpError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function regenerateRecovery(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setTotpError("");
+    try {
+      const res = await mutate<TotpRecoveryResult>("/auth/2fa/recovery-codes", {
+        code: regenCode.trim(),
+      });
+      setRegenOpen(false);
+      setRegenCode("");
+      setRecoveryCodes(res.recovery_codes);
+      notify("Recovery codes regenerated.");
+      await totp.refetch();
+    } catch (e) {
+      setTotpError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function disableTotp(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setTotpError("");
+    try {
+      await mutate("/auth/2fa/disable", {
+        password: disablePassword,
+        code: disableCode.trim(),
+      });
+      setDisableOpen(false);
+      setDisablePassword("");
+      setDisableCode("");
+      notify("Two-factor authentication disabled.");
+      await totp.refetch();
+    } catch (e) {
+      setTotpError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function copyText(text: string, message: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      notify(message);
+    } catch {
+      setTotpError("Clipboard copy failed; select and copy the text manually.");
     }
   }
   return (
@@ -361,6 +472,75 @@ export function Settings() {
         </div>
       </section>
       <section className="panel settings-panel">
+        <h3>Two-factor authentication (TOTP)</h3>
+        {totp.isPending ? (
+          <Loading />
+        ) : totp.error ? (
+          <Failure error={totp.error} retry={() => void totp.refetch()} />
+        ) : (
+          <>
+            <p>
+              Status:{" "}
+              <Badge tone={totp.data.enabled ? "good" : "neutral"}>
+                {totp.data.enabled ? "Enabled" : "Not enabled"}
+              </Badge>{" "}
+              {totp.data.enabled && (
+                <span className="muted">
+                  ({totp.data.recovery_codes_remaining} unused recovery codes)
+                </span>
+              )}
+            </p>
+            <p className="muted">
+              Protect sign-ins for <strong>{auth.username}</strong> with a
+              6-digit RFC 6238 authenticator app code and single-use recovery
+              codes.
+            </p>
+            <div className="row-actions">
+              {!totp.data.enabled ? (
+                <Button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void startTotpSetup()}
+                >
+                  <KeyRound size={15} />
+                  Set up two-factor authentication
+                </Button>
+              ) : (
+                <>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => {
+                      setTotpError("");
+                      setRegenCode("");
+                      setRegenOpen(true);
+                    }}
+                  >
+                    <RotateCcw size={15} />
+                    Regenerate recovery codes
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    disabled={busy}
+                    onClick={() => {
+                      setTotpError("");
+                      setDisablePassword("");
+                      setDisableCode("");
+                      setDisableOpen(true);
+                    }}
+                  >
+                    <ShieldOff size={15} />
+                    Disable 2FA
+                  </Button>
+                </>
+              )}
+            </div>
+          </>
+        )}
+      </section>
+      <section className="panel settings-panel">
         <h3>Capability status</h3>
         <p className="muted">{caps.data?.privileged_operations}</p>
         {caps.error ? (
@@ -395,6 +575,167 @@ export function Settings() {
         <Button disabled={busy} onClick={() => void restoreBackup()}>
           Confirm restore
         </Button>
+      </Modal>
+      <Modal
+        open={totpSetup !== null}
+        onOpenChange={(v) => {
+          if (!v) setTotpSetup(null);
+        }}
+        title="Set up two-factor authentication"
+        description="Scan the QR code in your authenticator app or enter the Base32 secret manually, then enter a 6-digit code to activate."
+      >
+        {totpSetup && qrMatrix && (
+          <form className="stack" onSubmit={(e) => void confirmTotpSetup(e)}>
+            {totpError && <Notice kind="error">{totpError}</Notice>}
+            <div className="qr-box">
+              <svg
+                viewBox={`-4 -4 ${qrMatrix.length + 8} ${qrMatrix.length + 8}`}
+                role="img"
+                aria-label="Authenticator QR code"
+              >
+                <rect
+                  x={-4}
+                  y={-4}
+                  width={qrMatrix.length + 8}
+                  height={qrMatrix.length + 8}
+                  fill="#ffffff"
+                />
+                <path d={qrSvgPath(qrMatrix)} fill="#111111" />
+              </svg>
+            </div>
+            <div className="row-actions">
+              <code>{totpSetup.secret}</code>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() =>
+                  void copyText(totpSetup.secret, "Secret key copied.")
+                }
+              >
+                <Copy size={14} />
+                Copy secret
+              </Button>
+            </div>
+            <label>
+              6-digit verification code
+              <input
+                type="text"
+                required
+                maxLength={10}
+                autoComplete="one-time-code"
+                inputMode="numeric"
+                pattern="[0-9]{6}"
+                value={totpCode}
+                onChange={(e) => setTotpCode(e.target.value)}
+                placeholder="123456"
+              />
+            </label>
+            <Button type="submit" disabled={busy}>
+              Verify and enable 2FA
+            </Button>
+          </form>
+        )}
+      </Modal>
+      <Modal
+        open={recoveryCodes !== null}
+        onOpenChange={(v) => {
+          if (!v) setRecoveryCodes(null);
+        }}
+        title="Save your recovery codes"
+        description="Each code works once if you lose access to your authenticator app. Store them in a safe place; they are not shown again."
+      >
+        {recoveryCodes && (
+          <div className="stack">
+            <ul className="recovery-grid">
+              {recoveryCodes.map((c) => (
+                <li key={c}>{c}</li>
+              ))}
+            </ul>
+            <div className="row-actions">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() =>
+                  void copyText(
+                    recoveryCodes.join("\n"),
+                    "Recovery codes copied.",
+                  )
+                }
+              >
+                <Copy size={14} />
+                Copy all codes
+              </Button>
+              <Button type="button" onClick={() => setRecoveryCodes(null)}>
+                Done
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+      <Modal
+        open={regenOpen}
+        onOpenChange={setRegenOpen}
+        title="Regenerate recovery codes"
+        description="Existing unused recovery codes will be invalidated immediately."
+      >
+        <form className="stack" onSubmit={(e) => void regenerateRecovery(e)}>
+          {totpError && <Notice kind="error">{totpError}</Notice>}
+          <label>
+            Current 6-digit authenticator code
+            <input
+              type="text"
+              required
+              maxLength={10}
+              autoComplete="one-time-code"
+              inputMode="numeric"
+              pattern="[0-9]{6}"
+              value={regenCode}
+              onChange={(e) => setRegenCode(e.target.value)}
+            />
+          </label>
+          <Button type="submit" disabled={busy}>
+            Generate new recovery codes
+          </Button>
+        </form>
+      </Modal>
+      <Modal
+        open={disableOpen}
+        onOpenChange={setDisableOpen}
+        title="Disable two-factor authentication"
+        description="Confirm with your Linux password and a current authenticator or recovery code."
+      >
+        <form className="stack" onSubmit={(e) => void disableTotp(e)}>
+          {totpError && <Notice kind="error">{totpError}</Notice>}
+          <label>
+            Linux password for {auth.username}
+            <input
+              type="password"
+              required
+              maxLength={256}
+              autoComplete="current-password"
+              value={disablePassword}
+              onChange={(e) => setDisablePassword(e.target.value)}
+            />
+          </label>
+          <label>
+            Authenticator or recovery code
+            <input
+              type="text"
+              required
+              maxLength={16}
+              autoComplete="one-time-code"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              value={disableCode}
+              onChange={(e) => setDisableCode(e.target.value)}
+            />
+          </label>
+          <Button type="submit" variant="destructive" disabled={busy}>
+            Confirm disable 2FA
+          </Button>
+        </form>
       </Modal>
       <Modal
         open={revoke}

@@ -58,6 +58,14 @@ describe("settings", () => {
         } as never;
       }
       if (path === "/sessions") return [] as never;
+      if (path === "/auth/2fa") {
+        return {
+          enabled: false,
+          pending: false,
+          recovery_codes_remaining: 0,
+          verified_at: null,
+        } as never;
+      }
       return {} as never;
     });
 
@@ -98,6 +106,14 @@ describe("settings", () => {
         } as never;
       }
       if (path === "/sessions") return [] as never;
+      if (path === "/auth/2fa") {
+        return {
+          enabled: false,
+          pending: false,
+          recovery_codes_remaining: 0,
+          verified_at: null,
+        } as never;
+      }
       return {} as never;
     });
 
@@ -162,5 +178,94 @@ describe("settings", () => {
     expect(
       await screen.findByText("Configuration preferences restored."),
     ).toBeInTheDocument();
+  });
+
+  it("enrolls TOTP 2FA with QR code SVG and displays single-use recovery codes", async () => {
+    vi.spyOn(apiClient, "api").mockImplementation(async (path) => {
+      if (path === "/settings") {
+        return {
+          sample_seconds: 3,
+          retention_days: 7,
+          version: "0.9.0",
+          bind: "127.0.0.1:8080",
+          public_origin: "http://127.0.0.1:8080",
+          file_root: "/srv/linuxpilot/files",
+          secure_cookies: false,
+        } as never;
+      }
+      if (path === "/capabilities") {
+        return {
+          permissions: ["system.read"],
+          username: "alice",
+          administrator: false,
+          can_administer: true,
+          privileged_operations: "Require administrative access",
+          disabled: {},
+        } as never;
+      }
+      if (path === "/sessions") return [] as never;
+      if (path === "/auth/2fa") {
+        return {
+          enabled: false,
+          pending: false,
+          recovery_codes_remaining: 0,
+          verified_at: null,
+        } as never;
+      }
+      return {} as never;
+    });
+
+    vi.spyOn(apiClient, "mutate").mockImplementation(async (path) => {
+      if (path === "/auth/2fa/setup") {
+        return {
+          secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+          otpauth_uri:
+            "otpauth://totp/LinuxPilot:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=LinuxPilot&algorithm=SHA1&digits=6&period=30",
+        } as never;
+      }
+      if (path === "/auth/2fa/confirm") {
+        return {
+          enabled: true,
+          recovery_codes: [
+            "ABCD-EFGH",
+            "IJKL-MNOP",
+            "QRST-UVWX",
+            "2345-6789",
+            "AAAA-BBBB",
+            "CCCC-DDDD",
+            "EEEE-FFFF",
+            "GGGG-HHHH",
+          ],
+        } as never;
+      }
+      return {} as never;
+    });
+
+    setup(["system.read"]);
+
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: /Set up two-factor authentication/,
+      }),
+    );
+
+    expect(
+      await screen.findByRole("img", { name: "Authenticator QR code" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"),
+    ).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("6-digit verification code"), {
+      target: { value: "287082" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Verify and enable 2FA" }),
+    );
+
+    expect(
+      await screen.findByText("Save your recovery codes"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("ABCD-EFGH")).toBeInTheDocument();
   });
 });

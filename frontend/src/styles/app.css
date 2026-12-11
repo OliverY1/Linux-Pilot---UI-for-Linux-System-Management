@@ -2107,6 +2107,31 @@ select:user-invalid {
   overflow: hidden;
   border: 1px solid var(--line);
 }
+.qr-box {
+  display: inline-flex;
+  padding: 12px;
+  background: #ffffff;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  width: fit-content;
+}
+.qr-box svg {
+  display: block;
+  width: 180px;
+  height: 180px;
+}
+.recovery-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  list-style: none;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-2);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
 @media (max-width: 900px) {
   .overview-grid {
     grid-template-columns: minmax(0, 1fr);

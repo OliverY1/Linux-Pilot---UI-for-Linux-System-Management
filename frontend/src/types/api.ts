@@ -596,3 +596,20 @@ export interface BackupRestoreResult {
     retention_days: number;
   };
 }
+export interface TotpStatus {
+  enabled: boolean;
+  pending: boolean;
+  recovery_codes_remaining: number;
+  verified_at: number | null;
+}
+export interface TotpSetup {
+  secret: string;
+  otpauth_uri: string;
+}
+export interface TotpConfirmResult {
+  enabled: boolean;
+  recovery_codes: string[];
+}
+export interface TotpRecoveryResult {
+  recovery_codes: string[];
+}

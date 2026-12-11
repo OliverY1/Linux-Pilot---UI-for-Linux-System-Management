@@ -30,18 +30,23 @@ administrative access within that time. Root operations are refused without it.
 | Method/path | Body | Result |
 | --- | --- | --- |
 | GET /auth/status | None | `authentication: "linux"`, `helper_available` |
-| POST /auth/login | username, password, administrative? | Session cookie; `csrf`, `administrator` |
+| POST /auth/login | username, password, administrative?, totp_code? | Session cookie; `csrf`, `administrator` (returns `totp_required` / `invalid_totp` when 2FA is active) |
 | GET /auth/me | None | username, uid, can_administer, administrator, permissions, csrf |
 | POST /auth/administrative | password | `administrator: true`; turns on administrative access |
 | DELETE /auth/administrative | None | `administrator: false`; returns to limited access |
 | POST /auth/logout | None | Ends the session and its administrative access |
+| GET /auth/2fa | None | Two-factor TOTP status (`enabled`, `pending`, `recovery_codes_remaining`, `verified_at`) |
+| POST /auth/2fa/setup | `{}` | Generates a pending TOTP secret and `otpauth_uri` |
+| POST /auth/2fa/confirm | code | Verifies initial 6-digit TOTP code, enables 2FA, returns 8 recovery codes |
+| POST /auth/2fa/disable | password, code | Verifies Linux password + TOTP/recovery code and disables 2FA (shares 8/min rate limit) |
+| POST /auth/2fa/recovery-codes | code | Verifies current TOTP code and replaces all 8 single-use recovery codes |
 
 Include `Content-Type: application/json` and the exact configured `Origin`.
 The session cookie is HttpOnly and SameSite=Strict. Use the `csrf` value as
 `X-CSRF-Token` on every later mutation, including logout. Passwords and tokens
 must never appear in URLs or logs.
 
-Sign-in errors: `authentication_failed` (401), `password_expired` (403; change the
+Sign-in errors: `authentication_failed` (401), `totp_required` (401; 2FA is enabled for this Linux account and `totp_code` was omitted), `invalid_totp` (401; invalid or replayed authenticator/recovery code), `password_expired` (403; change the
 password over SSH or at the console), `account_unavailable` (403; the password was
 right but PAM's account checks refused, for example an expired or locked account),
 `authentication_unsupported` (403; PAM asked for more than one secret, such as a

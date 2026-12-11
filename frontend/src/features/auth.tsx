@@ -1,6 +1,6 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Radar } from "lucide-react";
-import { mutate } from "../services/api";
+import { ApiError, mutate } from "../services/api";
 import { Button } from "../components/ui/button";
 import { Notice } from "../components/common";
 import { prefersAdministrative, rememberAdministrative } from "../app/access";
@@ -12,11 +12,19 @@ export function AuthPage({
   onSuccess: () => void;
 }) {
   const [error, setError] = useState(""),
-    [busy, setBusy] = useState(false);
+    [busy, setBusy] = useState(false),
+    [needsTotp, setNeedsTotp] = useState(false);
+  const totpInputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (needsTotp) {
+      totpInputRef.current?.focus();
+    }
+  }, [needsTotp]);
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const form = new FormData(e.currentTarget);
     const administrative = form.get("administrative") === "on";
+    const totpRaw = String(form.get("totp_code") ?? "").trim();
     setBusy(true);
     setError("");
     try {
@@ -24,10 +32,17 @@ export function AuthPage({
         username: String(form.get("username") ?? "").trim(),
         password: form.get("password"),
         administrative,
+        ...(needsTotp && totpRaw ? { totp_code: totpRaw } : {}),
       });
       rememberAdministrative(administrative);
       onSuccess();
     } catch (e) {
+      if (
+        e instanceof ApiError &&
+        (e.code === "totp_required" || e.code === "invalid_totp")
+      ) {
+        setNeedsTotp(true);
+      }
       setError((e as Error).message);
     } finally {
       setBusy(false);
@@ -62,8 +77,9 @@ export function AuthPage({
               pattern="[a-z][a-z0-9_\-]{0,31}"
               autoComplete="username"
               autoCapitalize="none"
+              autoCorrect="off"
               spellCheck={false}
-              autoFocus
+              autoFocus={!needsTotp}
             />
           </label>
           <label>
@@ -77,6 +93,24 @@ export function AuthPage({
               autoComplete="current-password"
             />
           </label>
+          {needsTotp && (
+            <label>
+              Authenticator or recovery code
+              <input
+                ref={totpInputRef}
+                name="totp_code"
+                type="text"
+                required
+                maxLength={16}
+                autoComplete="one-time-code"
+                inputMode="text"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                placeholder="123456 or XXXX-XXXX"
+              />
+            </label>
+          )}
           <label className="checkbox">
             <input
               type="checkbox"
@@ -86,7 +120,11 @@ export function AuthPage({
             Use administrative access if this account is in the sudo group
           </label>
           <Button disabled={busy} type="submit">
-            {busy ? "Signing in…" : "Sign in"}
+            {busy
+              ? "Signing in…"
+              : needsTotp
+                ? "Verify and sign in"
+                : "Sign in"}
           </Button>
         </form>
         <p className="auth-foot">

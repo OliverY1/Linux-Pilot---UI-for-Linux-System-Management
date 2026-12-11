@@ -8,7 +8,7 @@ runtime, AI, or language model.
 APT package and repository management, rollback-guarded UFW firewall and OpenSSH server
 configuration, opt-in Docker inspection/control, typed systemd scheduled
 user jobs, SMART storage/mount administration, and a restricted non-root browser PTY terminal work today. People sign in with Linux accounts, as in cockpit.
-0.8.0 adds OpenAPI 3.1 schema generation and configuration backup/restore validation; 0.7.0 adds the restricted browser PTY terminal (native Rust POSIX PTY, OS identity mapping, idle timeouts, xterm.js UI); 0.6.0 adds SMART disk health telemetry, `/etc/fstab` & mount administration, and APT repository diagnostics/toggling; 0.5.0 adds helper-backed Docker inspection/control and typed non-root systemd
+0.9.0 adds TOTP two-factor sign-in with QR provisioning and single-use recovery codes; 0.8.0 adds OpenAPI 3.1 schema generation and configuration backup/restore validation; 0.7.0 adds the restricted browser PTY terminal (native Rust POSIX PTY, OS identity mapping, idle timeouts, xterm.js UI); 0.6.0 adds SMART disk health telemetry, `/etc/fstab` & mount administration, and APT repository diagnostics/toggling; 0.5.0 adds helper-backed Docker inspection/control and typed non-root systemd
 scheduled tasks; 0.3.0 was verified in the browser (including real package
 installs and removals) on Debian 12 (arm64), and sign-in was also verified on
 Debian 13 (amd64).
@@ -17,7 +17,7 @@ distribution integration tests. This is
 not a complete production release. See [implementation status](IMPLEMENTATION_STATUS.md)
 and the [checkable plan](IMPLEMENTATION_PLAN.md) before installation.
 
-![LinuxPilot 0.8.0 Overview with administrative access, captured by Playwright on a real Linux Mint 22.3 host](docs/screenshots/overview.png)
+![LinuxPilot 0.9.0 Overview with administrative access, captured by Playwright on a real Linux Mint 22.3 host](docs/screenshots/overview.png)
 
 ## Implemented capabilities
 
@@ -127,7 +127,7 @@ that configuration is not evidence of a completed ARM64 release.
 Review the package and status before installing:
 
 ```sh
-sudo scripts/install.sh target/packages/linuxpilot_0.8.0_amd64.deb
+sudo scripts/install.sh target/packages/linuxpilot_0.9.0_amd64.deb
 ```
 
 The API binds to loopback and runs as `linuxpilot`; the helper runs as root and

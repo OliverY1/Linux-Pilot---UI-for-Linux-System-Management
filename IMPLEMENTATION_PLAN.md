@@ -25,5 +25,5 @@ limitations are in IMPLEMENTATION_STATUS.md.
 - [ ] Rollback-based firewall, network and SSH configuration (0.4.0: rollback-guarded UFW firewall and OpenSSH drop-in configuration implemented; network interface/route rollback pending).
 - [x] Storage administration, complete Docker and typed scheduled jobs (0.5.0: Docker & systemd scheduled jobs; 0.6.0: SMART disk health, `/etc/fstab` & active mount inspection, and safe mount/unmount/remount-ro/TRIM actions).
 - [x] Restricted OS identity and PTY terminal lifecycle (0.7.0: native Rust POSIX PTY engine in `privileged-helper`, `/ws/terminal` WebSocket bridge with 5s session revalidation, configurable idle timeout, max 4 sessions, and lazy-loaded xterm.js UI).
-- [ ] Second-factor sign-in; backup/restore UI (`0.8.0`: sanitized export, diff validation, and confirmed monitoring preference restore implemented in Settings; second-factor sign-in pending).
+- [x] Second-factor sign-in, backup/restore UI (`0.8.0`: configuration export/validate/restore UI; `0.9.0`: RFC 6238 TOTP two-factor sign-in, QR setup, replay protection, and 8 single-use recovery codes).
 - [ ] Independent security review, signed releases and final production validation.

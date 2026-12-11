@@ -47,6 +47,14 @@ versioned migrations during startup. A migration failure prevents startup.
 Running services are restarted by package hooks; inspect journal errors after
 upgrade and review the helper policy's `services` list.
 
+### Upgrading from 0.8 to 0.9
+
+0.9 adds optional per-account TOTP two-factor authentication (RFC 6238) and single-use recovery codes:
+
+- Applies embedded SQLite migration `0005_totp_2fa.sql` (`user_totp` and `user_recovery_codes` tables) automatically on startup.
+- Existing accounts continue signing in normally until each user enrolls 2FA on the Settings page (`/auth/2fa`).
+- No `/etc/linuxpilot/helper.toml` changes are required. TOTP secrets and recovery-code hashes live in `/var/lib/linuxpilot/linuxpilot.db`; include the database in protected offline backups.
+
 ### Upgrading from 0.7 to 0.8
 
 0.8 adds an OpenAPI 3.1.0 specification endpoint and validated configuration backup/restore:

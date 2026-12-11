@@ -356,6 +356,13 @@ test("Linux sign-in, limited and administrative access, and server administratio
       .getByRole("status")
       .filter({ hasText: "Configuration preferences restored." }),
   ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: /Set up two-factor authentication/ }),
+  ).toBeVisible();
+  const totpStatus = await page.evaluate(async () =>
+    (await fetch("/api/v1/auth/2fa")).json(),
+  );
+  expect(totpStatus.enabled).toBe(false);
   await page
     .getByRole("spinbutton", { name: "Sampling interval (seconds)" })
     .fill("4");

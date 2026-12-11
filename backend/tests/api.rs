@@ -393,6 +393,7 @@ async fn protects_every_inventory_route() {
         "/capabilities",
         "/openapi.json",
         "/auth/me",
+        "/auth/2fa",
         "/ws/logs",
         "/ws/terminal",
     ] {
@@ -1626,4 +1627,105 @@ async fn openapi_and_settings_backup_restore_validation() {
             .iter()
             .any(|row| row["action"] == "settings.restore" && row["outcome"] == "success")
     );
+}
+#[tokio::test]
+async fn totp_two_factor_lifecycle_and_replay_protection() {
+    let f = Fixture::new().await;
+    let viewer = f.session(Limited).await;
+    let admin = f.session(Administrative).await;
+
+    // 2FA starts disabled for any signed-in user (available in limited mode too).
+    let (st, initial) = f.call("GET", "/auth/2fa", Some(&viewer), Value::Null).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(initial["enabled"], false);
+    assert_eq!(initial["pending"], false);
+    assert_eq!(initial["recovery_codes_remaining"], 0);
+
+    // Setup creates a pending secret and otpauth URI.
+    let (setup_st, setup) = f
+        .call("POST", "/auth/2fa/setup", Some(&viewer), json!({}))
+        .await;
+    assert_eq!(setup_st, StatusCode::OK);
+    let secret = setup["secret"].as_str().unwrap().to_string();
+    assert!(
+        setup["otpauth_uri"]
+            .as_str()
+            .unwrap()
+            .starts_with("otpauth://totp/LinuxPilot:")
+    );
+
+    // Invalid code refuses confirmation and keeps 2FA disabled.
+    assert_eq!(
+        f.call(
+            "POST",
+            "/auth/2fa/confirm",
+            Some(&viewer),
+            json!({ "code": "000000" })
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Confirm with valid live code enables 2FA and returns 8 hashed recovery codes.
+    let live_code = auth::totp::totp_at(&secret, now() as u64).unwrap();
+    let (conf_st, confirmed) = f
+        .call(
+            "POST",
+            "/auth/2fa/confirm",
+            Some(&viewer),
+            json!({ "code": live_code }),
+        )
+        .await;
+    assert_eq!(conf_st, StatusCode::OK);
+    assert_eq!(confirmed["enabled"], true);
+    let recovery_codes = confirmed["recovery_codes"].as_array().unwrap();
+    assert_eq!(recovery_codes.len(), 8);
+
+    // Replaying the exact same TOTP step to regenerate recovery codes is refused.
+    assert_eq!(
+        f.call(
+            "POST",
+            "/auth/2fa/recovery-codes",
+            Some(&viewer),
+            json!({ "code": live_code })
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Next 30s step succeeds and rotates all 8 recovery codes.
+    let next_code = auth::totp::totp_at(&secret, now() as u64 + 30).unwrap();
+    let (regen_st, regen) = f
+        .call(
+            "POST",
+            "/auth/2fa/recovery-codes",
+            Some(&viewer),
+            json!({ "code": next_code }),
+        )
+        .await;
+    assert_eq!(regen_st, StatusCode::OK);
+    assert_eq!(regen["recovery_codes"].as_array().unwrap().len(), 8);
+    assert_ne!(regen["recovery_codes"][0], recovery_codes[0]);
+
+    // Disabling 2FA verifies Linux password through the helper (503 without helper).
+    assert_eq!(
+        f.call(
+            "POST",
+            "/auth/2fa/disable",
+            Some(&viewer),
+            json!({ "password": "test-password", "code": next_code })
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // Audit records 2FA enrollment and recovery rotation without leaking secrets.
+    let (_, audit) = f.call("GET", "/audit", Some(&admin), Value::Null).await;
+    let audit_str = audit.to_string();
+    assert!(audit_str.contains("auth.2fa.enable"));
+    assert!(audit_str.contains("auth.2fa.recovery_regen"));
+    assert!(!audit_str.contains(&secret));
 }

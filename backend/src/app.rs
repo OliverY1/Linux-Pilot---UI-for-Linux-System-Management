@@ -111,6 +111,14 @@ pub fn router(s: AppState) -> Router {
             post(auth::enable_administrative).delete(auth::disable_administrative),
         )
         .route("/auth/logout", post(auth::logout))
+        .route("/auth/2fa", get(auth::totp_status))
+        .route("/auth/2fa/setup", post(auth::totp_setup))
+        .route("/auth/2fa/confirm", post(auth::totp_confirm))
+        .route("/auth/2fa/disable", post(auth::totp_disable))
+        .route(
+            "/auth/2fa/recovery-codes",
+            post(auth::totp_regenerate_recovery),
+        )
         .route("/system", get(crate::api::system))
         .route("/metrics", get(crate::api::metrics))
         .route("/metrics/history", get(crate::api::history))
@@ -205,9 +213,10 @@ async fn guard(State(s): State<AppState>, req: Request, next: Next) -> Response 
             .map(|c| c.0.ip().to_string())
             .unwrap_or_else(|| "local".into());
         let login = path == "/api/v1/auth/login";
-        // Both endpoints take a Linux password and share the strict budget.
-        let password_attempt =
-            login || (path == "/api/v1/auth/administrative" && req.method() == Method::POST);
+        // All endpoints taking a Linux password share the strict brute-force budget.
+        let password_attempt = login
+            || (path == "/api/v1/auth/administrative" && req.method() == Method::POST)
+            || (path == "/api/v1/auth/2fa/disable" && req.method() == Method::POST);
         let key = format!("{}:{ip}", if password_attempt { "auth" } else { "api" });
         let mut limits = s.limits.lock().await;
         if limits.len() >= 10000 {

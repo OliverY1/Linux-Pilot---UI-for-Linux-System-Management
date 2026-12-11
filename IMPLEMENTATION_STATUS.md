@@ -1,7 +1,14 @@
 # Implementation status
 
-LinuxPilot 0.8.0 is an **incomplete, security-sensitive development release**.
+LinuxPilot 0.9.0 is an **incomplete, security-sensitive development release**.
 It does not yet satisfy the full product definition of done. Updated 2026-12-11.
+
+> **0.9.0 adds RFC 6238 TOTP Two-Factor Sign-In & Single-Use Recovery Codes**
+> implemented natively in Rust (`backend/src/auth/totp.rs`, zero new Rust crates)
+> and SQLite migration `0005_totp_2fa.sql`, with deterministic SVG QR code
+> provisioning (`frontend/src/lib/qr.ts`, zero new npm packages), atomic
+> step-replay protection, automatic helper admin-token revocation on 2FA refusal,
+> and 8 single-use `XXXX-XXXX` recovery codes managed on the Settings page.
 
 > **0.8.0 adds OpenAPI 3.1 Specification & Configuration Backup / Restore Validation**
 > via `GET /api/v1/openapi.json`, upgraded `schema_version: 2` configuration exports,

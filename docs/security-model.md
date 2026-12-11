@@ -193,8 +193,23 @@ process sees passwords as people type them and can use the administrative tokens
 of sessions that are open at that moment, until they expire or are revoked; they
 cannot run root operations without such a token. A compromised helper has its OS
 capabilities. PAM and NSS modules are trusted. Secrets are not guaranteed
-zeroized. Second factors and one-time codes, signed updates, penetration testing
+zeroized. PAM one-time codes (non-TOTP), signed updates, penetration testing
 and privileged disposable integration verification remain outstanding.
+
+## Two-factor authentication (TOTP)
+
+- Optional per-account RFC 6238 TOTP (SHA-1, 6 digits, 30-second window with
+  ±1 step clock-skew allowance) and 8 single-use `XXXX-XXXX` recovery codes
+  (stored as SHA-256 digests in SQLite migration `0005_totp_2fa.sql`).
+- PAM password verification always runs **before** checking or revealing whether
+  2FA is enabled for an account. If PAM issued a helper administrator token and
+  the second factor is missing or invalid, the token is immediately revoked via
+  `HelperRequest::Revoke` before returning `401`.
+- Replay protection persists `last_used_step` atomically (`last_used_step < step`),
+  preventing reuse of a TOTP code within the same 30-second interval or
+  earlier steps. Recovery codes are consumed atomically (`used_at IS NULL`).
+- Disabling 2FA requires both the account's live Linux password (sharing the
+  strict 8 attempts/minute rate-limit bucket) and a valid TOTP or recovery code.
 
 ## Docker and typed scheduled jobs
 

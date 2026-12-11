@@ -5,6 +5,7 @@
 //! Debian) can turn on administrative access by entering the password again;
 //! the helper then issues an administrator token that this process keeps in
 //! memory only. Root operations need that token, and the helper checks it.
+pub mod totp;
 use crate::error::ApiJson;
 use crate::{
     app::AppState,
@@ -265,6 +266,85 @@ pub struct Credentials {
     /// Turn on administrative access immediately (Cockpit remembers this choice).
     #[serde(default)]
     pub administrative: bool,
+    /// Optional 6-digit TOTP authenticator code or `XXXX-XXXX` recovery code.
+    #[serde(default)]
+    pub totp_code: Option<String>,
+}
+async fn consume_recovery_code(
+    db: &sqlx::SqlitePool,
+    username: &str,
+    code: &str,
+) -> ApiResult<bool> {
+    let normalized = totp::normalize_recovery_code(code);
+    if normalized.len() != 8 {
+        return Ok(false);
+    }
+    let candidate_hash = digest(&normalized);
+    let rows = sqlx::query(
+        "SELECT id, code_hash FROM user_recovery_codes WHERE username=? AND used_at IS NULL",
+    )
+    .bind(username)
+    .fetch_all(db)
+    .await?;
+    for row in rows {
+        let id: i64 = row.get("id");
+        let stored_hash: String = row.get("code_hash");
+        if constant_eq(&stored_hash, &candidate_hash) {
+            let res = sqlx::query(
+                "UPDATE user_recovery_codes SET used_at=? WHERE id=? AND used_at IS NULL",
+            )
+            .bind(now())
+            .bind(id)
+            .execute(db)
+            .await?;
+            return Ok(res.rows_affected() == 1);
+        }
+    }
+    Ok(false)
+}
+async fn verify_second_factor(
+    db: &sqlx::SqlitePool,
+    username: &str,
+    secret_b32: &str,
+    last_used_step: Option<i64>,
+    code: &str,
+) -> ApiResult<bool> {
+    let ts = now().max(0) as u64;
+    if let Some(matched_step) = totp::verify_totp(secret_b32, code, ts, last_used_step) {
+        let res = sqlx::query(
+            "UPDATE user_totp SET last_used_step=? WHERE username=? AND (last_used_step IS NULL OR last_used_step < ?)",
+        )
+        .bind(matched_step)
+        .bind(username)
+        .bind(matched_step)
+        .execute(db)
+        .await?;
+        return Ok(res.rows_affected() == 1);
+    }
+    consume_recovery_code(db, username, code).await
+}
+async fn replace_recovery_codes(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    username: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query("DELETE FROM user_recovery_codes WHERE username=?")
+        .bind(username)
+        .execute(&mut **tx)
+        .await?;
+    let codes = totp::generate_recovery_codes();
+    let ts = now();
+    for code in &codes {
+        let hash = digest(&totp::normalize_recovery_code(code));
+        sqlx::query(
+            "INSERT INTO user_recovery_codes(username, code_hash, created_at) VALUES(?,?,?)",
+        )
+        .bind(username)
+        .bind(hash)
+        .bind(ts)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(codes)
 }
 pub async fn login(
     State(s): State<AppState>,
@@ -293,20 +373,63 @@ pub async fn login(
     };
     let result = authentication_result(response)?;
     if result.identity.username != username {
+        if let Some(tok) = result.admin_token {
+            let _ = helper::call(&s, HelperRequest::Revoke { token: tok }).await;
+        }
         return Err(authentication_failed());
     }
-    audit(
-        &s.db,
-        Some(&username),
-        "auth.login",
-        "",
-        if result.admin_token.is_some() {
-            "success_administrative"
-        } else {
-            "success"
-        },
-    )
-    .await?;
+
+    let totp_row =
+        sqlx::query("SELECT secret_b32, enabled, last_used_step FROM user_totp WHERE username=?")
+            .bind(&username)
+            .fetch_optional(&s.db)
+            .await?;
+    let used_2fa = if let Some(row) = totp_row.filter(|r| r.get::<i64, _>("enabled") != 0) {
+        let revoke_admin_token = |tok: Option<String>| {
+            let s = s.clone();
+            async move {
+                if let Some(token) = tok {
+                    let _ = helper::call(&s, HelperRequest::Revoke { token }).await;
+                }
+            }
+        };
+        let Some(raw_code) = c
+            .totp_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        else {
+            revoke_admin_token(result.admin_token).await;
+            audit(&s.db, Some(&username), "auth.login", "", "totp_required").await?;
+            return Err(ApiError(
+                StatusCode::UNAUTHORIZED,
+                "totp_required",
+                "Enter the 6-digit authenticator code or a recovery code".into(),
+            ));
+        };
+        let secret_b32: String = row.get("secret_b32");
+        let last_used_step: Option<i64> = row.get("last_used_step");
+        if !verify_second_factor(&s.db, &username, &secret_b32, last_used_step, raw_code).await? {
+            revoke_admin_token(result.admin_token).await;
+            audit(&s.db, Some(&username), "auth.login", "", "invalid_totp").await?;
+            return Err(ApiError(
+                StatusCode::UNAUTHORIZED,
+                "invalid_totp",
+                "Invalid verification or recovery code".into(),
+            ));
+        }
+        true
+    } else {
+        false
+    };
+
+    let outcome = match (result.admin_token.is_some(), used_2fa) {
+        (true, true) => "success_administrative_2fa",
+        (false, true) => "success_2fa",
+        (true, false) => "success_administrative",
+        (false, false) => "success",
+    };
+    audit(&s.db, Some(&username), "auth.login", "", outcome).await?;
     let token = random_token();
     let csrf = random_token();
     let hash = digest(&token);
@@ -443,4 +566,231 @@ pub async fn logout(State(s): State<AppState>, auth: Auth) -> ApiResult<Response
             .unwrap(),
     );
     Ok(r)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TotpCodeBody {
+    pub code: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TotpDisableBody {
+    pub password: String,
+    pub code: String,
+}
+pub async fn totp_status(
+    State(s): State<AppState>,
+    auth: Auth,
+) -> ApiResult<Json<serde_json::Value>> {
+    let row = sqlx::query("SELECT enabled, verified_at FROM user_totp WHERE username=?")
+        .bind(&auth.username)
+        .fetch_optional(&s.db)
+        .await?;
+    let enabled = row
+        .as_ref()
+        .is_some_and(|r| r.get::<i64, _>("enabled") != 0);
+    let pending = row
+        .as_ref()
+        .is_some_and(|r| r.get::<i64, _>("enabled") == 0);
+    let verified_at: Option<i64> = row.and_then(|r| r.get("verified_at"));
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM user_recovery_codes WHERE username=? AND used_at IS NULL",
+    )
+    .bind(&auth.username)
+    .fetch_one(&s.db)
+    .await?;
+    Ok(Json(json!({
+        "enabled": enabled,
+        "pending": pending,
+        "recovery_codes_remaining": remaining,
+        "verified_at": verified_at,
+    })))
+}
+pub async fn totp_setup(
+    State(s): State<AppState>,
+    auth: Auth,
+) -> ApiResult<Json<serde_json::Value>> {
+    let existing = sqlx::query_scalar::<_, i64>("SELECT enabled FROM user_totp WHERE username=?")
+        .bind(&auth.username)
+        .fetch_optional(&s.db)
+        .await?;
+    if existing == Some(1) {
+        return Err(ApiError::bad(
+            "Two-factor authentication is already enabled for this account",
+        ));
+    }
+    let secret = totp::generate_secret();
+    let uri = totp::otpauth_uri(&auth.username, &secret);
+    sqlx::query(
+        "INSERT INTO user_totp(username, secret_b32, enabled, created_at, verified_at, last_used_step)
+         VALUES(?,?,0,?,NULL,NULL)
+         ON CONFLICT(username) DO UPDATE SET secret_b32=excluded.secret_b32, enabled=0, created_at=excluded.created_at, verified_at=NULL, last_used_step=NULL",
+    )
+    .bind(&auth.username)
+    .bind(&secret)
+    .bind(now())
+    .execute(&s.db)
+    .await?;
+    Ok(Json(json!({
+        "secret": secret,
+        "otpauth_uri": uri,
+    })))
+}
+pub async fn totp_confirm(
+    State(s): State<AppState>,
+    auth: Auth,
+    ApiJson(body): ApiJson<TotpCodeBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let row = sqlx::query("SELECT secret_b32, enabled FROM user_totp WHERE username=?")
+        .bind(&auth.username)
+        .fetch_optional(&s.db)
+        .await?
+        .ok_or_else(|| ApiError::bad("Start two-factor setup before confirming a code"))?;
+    if row.get::<i64, _>("enabled") != 0 {
+        return Err(ApiError::bad(
+            "Two-factor authentication is already enabled for this account",
+        ));
+    }
+    let secret_b32: String = row.get("secret_b32");
+    let ts = now();
+    let Some(step) = totp::verify_totp(&secret_b32, &body.code, ts.max(0) as u64, None) else {
+        return Err(ApiError::bad(
+            "Invalid authenticator code; check your device clock and try again",
+        ));
+    };
+    let mut tx = s.db.begin().await?;
+    sqlx::query("UPDATE user_totp SET enabled=1, verified_at=?, last_used_step=? WHERE username=?")
+        .bind(ts)
+        .bind(step)
+        .bind(&auth.username)
+        .execute(&mut *tx)
+        .await?;
+    let recovery_codes = replace_recovery_codes(&mut tx, &auth.username).await?;
+    tx.commit().await?;
+    audit(
+        &s.db,
+        Some(&auth.username),
+        "auth.2fa.enable",
+        "",
+        "success",
+    )
+    .await?;
+    Ok(Json(json!({
+        "enabled": true,
+        "recovery_codes": recovery_codes,
+    })))
+}
+pub async fn totp_disable(
+    State(s): State<AppState>,
+    auth: Auth,
+    ApiJson(body): ApiJson<TotpDisableBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let row =
+        sqlx::query("SELECT secret_b32, enabled, last_used_step FROM user_totp WHERE username=?")
+            .bind(&auth.username)
+            .fetch_optional(&s.db)
+            .await?
+            .filter(|r| r.get::<i64, _>("enabled") != 0)
+            .ok_or_else(|| ApiError::bad("Two-factor authentication is not enabled"))?;
+    if !valid_login_password(&body.password) {
+        return Err(authentication_failed());
+    }
+    let response = helper::call(
+        &s,
+        HelperRequest::Authenticate {
+            username: auth.username.clone(),
+            password: body.password,
+            elevate: false,
+        },
+    )
+    .await;
+    if let Err(e) = response {
+        audit(&s.db, Some(&auth.username), "auth.2fa.disable", "", e.1).await?;
+        return Err(e);
+    }
+    let secret_b32: String = row.get("secret_b32");
+    let last_used_step: Option<i64> = row.get("last_used_step");
+    if !verify_second_factor(
+        &s.db,
+        &auth.username,
+        &secret_b32,
+        last_used_step,
+        &body.code,
+    )
+    .await?
+    {
+        audit(
+            &s.db,
+            Some(&auth.username),
+            "auth.2fa.disable",
+            "",
+            "invalid_totp",
+        )
+        .await?;
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "invalid_totp",
+            "Invalid verification or recovery code".into(),
+        ));
+    }
+    sqlx::query("DELETE FROM user_totp WHERE username=?")
+        .bind(&auth.username)
+        .execute(&s.db)
+        .await?;
+    audit(
+        &s.db,
+        Some(&auth.username),
+        "auth.2fa.disable",
+        "",
+        "success",
+    )
+    .await?;
+    Ok(Json(json!({ "enabled": false })))
+}
+pub async fn totp_regenerate_recovery(
+    State(s): State<AppState>,
+    auth: Auth,
+    ApiJson(body): ApiJson<TotpCodeBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let row =
+        sqlx::query("SELECT secret_b32, enabled, last_used_step FROM user_totp WHERE username=?")
+            .bind(&auth.username)
+            .fetch_optional(&s.db)
+            .await?
+            .filter(|r| r.get::<i64, _>("enabled") != 0)
+            .ok_or_else(|| ApiError::bad("Two-factor authentication is not enabled"))?;
+    let secret_b32: String = row.get("secret_b32");
+    let last_used_step: Option<i64> = row.get("last_used_step");
+    let Some(step) =
+        totp::verify_totp(&secret_b32, &body.code, now().max(0) as u64, last_used_step)
+    else {
+        return Err(ApiError::bad(
+            "Enter a valid current 6-digit authenticator code to regenerate recovery codes",
+        ));
+    };
+    let mut tx = s.db.begin().await?;
+    let updated = sqlx::query(
+        "UPDATE user_totp SET last_used_step=? WHERE username=? AND (last_used_step IS NULL OR last_used_step < ?)",
+    )
+    .bind(step)
+    .bind(&auth.username)
+    .bind(step)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(ApiError::bad(
+            "Code was already used; wait for the next 30-second code",
+        ));
+    }
+    let recovery_codes = replace_recovery_codes(&mut tx, &auth.username).await?;
+    tx.commit().await?;
+    audit(
+        &s.db,
+        Some(&auth.username),
+        "auth.2fa.recovery_regen",
+        "",
+        "success",
+    )
+    .await?;
+    Ok(Json(json!({ "recovery_codes": recovery_codes })))
 }
