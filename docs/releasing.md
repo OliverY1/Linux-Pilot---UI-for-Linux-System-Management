@@ -47,6 +47,30 @@ versioned migrations during startup. A migration failure prevents startup.
 Running services are restarted by package hooks; inspect journal errors after
 upgrade and review the helper policy's `services` list.
 
+### Upgrading from 0.13.0 to 0.14.0
+
+0.14.0 adds confined `managed`-scope file revision history and bounded recursive `chmod`/`chown`/`set_acl`:
+
+- Applies embedded SQLite migration `0007_file_revisions.sql` (`file_revisions` table and `idx_file_revisions_path_id` index) automatically on startup. Revision payloads (up to 1 MiB per file, 10 revisions per path, 64 MiB total cap) are stored in `/var/lib/linuxpilot/linuxpilot.db`; include the database in protected offline backups.
+- No `/etc/linuxpilot/helper.toml` or `/etc/linuxpilot/linuxpilot.toml` schema changes are required.
+- `GET /api/v1/files/acl` now inspects confined directories as well as regular single-link files in `managed` scope, and `chmod`/`chown`/`set_acl` accept `recursive: true` (bounded to 2,000 entries and depth 32 with step-by-step `O_NOFOLLOW` validation).
+
+### Upgrading from 0.12.0 to 0.13.0
+
+0.13.0 adds rollback-guarded persistent network profile authoring for `netplan`, `systemd-networkd`, and `ifupdown`:
+
+- No SQLite migration or `/etc/linuxpilot/helper.toml` schema changes are required (`0006` remains the latest schema).
+- Uses the existing `network_management` policy flag (`true` by default in `/etc/linuxpilot/helper.toml`) to govern persistent `99-linuxpilot-<iface>.*` drop-in authoring in addition to runtime `iproute2` mutations.
+- Adds `GET /api/v1/network/profiles`, `POST /api/v1/network/profiles/preview`, and the `network_profile` operation backed by transient `systemd-run --wait --pipe --quiet` validation/apply units and `linuxpilot-rollback-network-profile.timer`. Hosts using `NetworkManager` remain read-only for persistent profiles.
+
+### Upgrading from 0.11.1 to 0.12.0
+
+0.12.0 adds held package management (`apt-mark`) and `unattended-upgrades` configuration:
+
+- No SQLite migration or `/etc/linuxpilot/helper.toml` schema changes are required (`0006` remains the latest schema).
+- Uses the existing `package_management` policy flag (`true` by default in `/etc/linuxpilot/helper.toml`) to govern `set_package_hold` (`apt-mark hold`/`unhold`) and `configure_unattended_upgrades` (`/etc/apt/apt.conf.d/99linuxpilot-unattended-upgrades`, validated with `/usr/bin/apt-config dump --no-empty`).
+- Managing automatic updates requires the Debian/Ubuntu `unattended-upgrades` package (`/usr/bin/unattended-upgrade`); hosts without it display an explicit unavailable notice without affecting other package features.
+
 ### Upgrading from 0.11.0 to 0.11.1
 
 0.11.1 is a security and reliability maintenance release:

@@ -166,6 +166,18 @@ pub async fn package_updates(State(s): State<AppState>, a: Auth) -> ApiResult<Js
     status["management"] = json!(helper::package_management(&s).await);
     Ok(Json(status))
 }
+pub async fn package_holds(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
+    a.require("packages.read")?;
+    let mut data = inventory::package_holds().await?;
+    data["management"] = json!(helper::package_management(&s).await);
+    Ok(Json(data))
+}
+pub async fn unattended_upgrades(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
+    a.require("packages.read")?;
+    let mut data = inventory::unattended_upgrades().await?;
+    data["management"] = json!(helper::package_management(&s).await);
+    Ok(Json(data))
+}
 pub async fn package_sources(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
     a.require("packages.read")?;
     let mut data = inventory::package_sources().await?;
@@ -209,6 +221,228 @@ pub async fn network(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value
     match helper::call(&s, HelperRequest::NetworkStatus).await {
         Ok(resp) => Ok(Json(resp.data.unwrap_or_else(|| json!({})))),
         Err(e) if e.1 == "helper_unavailable" => Ok(Json(inventory::network().await?)),
+        Err(e) => Err(e),
+    }
+}
+fn detect_persistent_backend() -> linuxpilot_shared::PersistentNetworkBackend {
+    use linuxpilot_shared::PersistentNetworkBackend;
+    let has_netplan = std::fs::read_dir("/etc/netplan")
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            s.ends_with(".yaml") || s.ends_with(".yml")
+        });
+    if has_netplan {
+        return PersistentNetworkBackend::Netplan;
+    }
+    if std::path::Path::new("/run/NetworkManager/NetworkManager.pid").exists()
+        || std::path::Path::new("/run/NetworkManager/system-connections").exists()
+    {
+        return PersistentNetworkBackend::NetworkManager;
+    }
+    if std::path::Path::new("/run/systemd/netif/state").exists() {
+        return PersistentNetworkBackend::SystemdNetworkd;
+    }
+    if std::path::Path::new("/etc/network/interfaces").is_file() {
+        return PersistentNetworkBackend::Ifupdown;
+    }
+    PersistentNetworkBackend::Unknown
+}
+fn offline_network_profiles() -> Value {
+    use linuxpilot_shared::{
+        ManagedNetworkProfile, PersistentNetworkBackend, expected_dropin_path,
+        parse_managed_network_profile, valid_network_interface,
+    };
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let backend = detect_persistent_backend();
+    let (managed_dir, unsupported_reason) = match backend {
+        PersistentNetworkBackend::Netplan => (Some("/etc/netplan"), None),
+        PersistentNetworkBackend::SystemdNetworkd => (Some("/etc/systemd/network"), None),
+        PersistentNetworkBackend::Ifupdown => (Some("/etc/network/interfaces.d"), None),
+        PersistentNetworkBackend::NetworkManager => (
+            None,
+            Some(
+                "Persistent drop-in authoring currently supports netplan, systemd-networkd, and ifupdown; NetworkManager hosts are read-only for persistent profiles.",
+            ),
+        ),
+        PersistentNetworkBackend::Unknown => (
+            None,
+            Some(
+                "No supported persistent network backend (netplan, systemd-networkd, or ifupdown) was detected on this host.",
+            ),
+        ),
+    };
+    let mut profiles: Vec<ManagedNetworkProfile> = Vec::new();
+    if let Some(dir_path) = managed_dir
+        && let Ok(entries) = std::fs::read_dir(dir_path)
+    {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(rest) = name.strip_prefix("99-linuxpilot-") else {
+                continue;
+            };
+            let iface = match backend {
+                PersistentNetworkBackend::Netplan => rest.strip_suffix(".yaml"),
+                PersistentNetworkBackend::SystemdNetworkd => rest.strip_suffix(".network"),
+                PersistentNetworkBackend::Ifupdown if !rest.contains('.') => Some(rest),
+                _ => None,
+            };
+            let Some(iface) = iface.filter(|i| valid_network_interface(i)) else {
+                continue;
+            };
+            let full_path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&full_path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.is_symlink() {
+                continue;
+            }
+            let Ok(file) = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&full_path)
+            else {
+                continue;
+            };
+            let mut raw = Vec::new();
+            if file.take(64 * 1024 + 1).read_to_end(&mut raw).is_err() || raw.len() > 64 * 1024 {
+                continue;
+            }
+            let Ok(content) = String::from_utf8(raw) else {
+                continue;
+            };
+            let file_path = expected_dropin_path(backend, iface)
+                .unwrap_or_else(|| full_path.to_string_lossy().into_owned());
+            let spec = parse_managed_network_profile(backend, iface, &content);
+            profiles.push(ManagedNetworkProfile {
+                interface: iface.to_string(),
+                backend,
+                file_path,
+                content,
+                spec,
+            });
+        }
+        profiles.sort_by(|a, b| a.interface.cmp(&b.interface));
+    }
+    json!({
+        "backend": backend,
+        "writable_persistence": false,
+        "unsupported_reason": unsupported_reason,
+        "managed_dir": managed_dir,
+        "profiles": profiles,
+        "management": false,
+        "helper_available": false,
+        "pending_rollback": Value::Null,
+        "reason": "The LinuxPilot helper service is not running. Start linuxpilot-helper.service to inspect 0600 drop-ins and apply persistent network profiles.",
+    })
+}
+pub async fn network_profiles(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
+    a.require("network.read")?;
+    match helper::call(&s, HelperRequest::NetworkProfiles).await {
+        Ok(resp) => Ok(Json(resp.data.unwrap_or_else(|| json!({})))),
+        Err(e) if e.1 == "helper_unavailable" => Ok(Json(offline_network_profiles())),
+        Err(e) => Err(e),
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkProfilePreviewRequest {
+    pub profile: linuxpilot_shared::NetworkProfileSpec,
+    #[serde(default)]
+    pub delete: bool,
+    #[serde(default)]
+    pub backend: Option<linuxpilot_shared::PersistentNetworkBackend>,
+}
+pub async fn network_profile_preview(
+    State(s): State<AppState>,
+    a: Auth,
+    ApiJson(body): ApiJson<NetworkProfilePreviewRequest>,
+) -> ApiResult<Json<Value>> {
+    a.require("network.read")?;
+    body.profile.validate(body.delete).map_err(ApiError::bad)?;
+    if body.backend == Some(linuxpilot_shared::PersistentNetworkBackend::Ifupdown)
+        && body.profile.interface.contains('.')
+    {
+        return Err(ApiError::bad(
+            "ifupdown drop-ins under /etc/network/interfaces.d do not support '.' in interface names",
+        ));
+    }
+    match helper::call(
+        &s,
+        HelperRequest::NetworkProfilePreview {
+            profile: body.profile.clone(),
+            delete: body.delete,
+            backend: body.backend,
+        },
+    )
+    .await
+    {
+        Ok(resp) => Ok(Json(resp.data.unwrap_or_else(|| json!({})))),
+        Err(e) if e.1 == "helper_unavailable" => {
+            let backend = body.backend.unwrap_or_else(detect_persistent_backend);
+            if backend == linuxpilot_shared::PersistentNetworkBackend::Ifupdown
+                && body.profile.interface.contains('.')
+            {
+                return Err(ApiError::bad(
+                    "ifupdown drop-ins under /etc/network/interfaces.d do not support '.' in interface names",
+                ));
+            }
+            let file_path =
+                linuxpilot_shared::expected_dropin_path(backend, &body.profile.interface)
+                    .ok_or_else(|| {
+                        ApiError::bad(
+                            "Persistent profile authoring is not supported for this network backend or interface",
+                        )
+                    })?;
+            let rendered = if body.delete {
+                None
+            } else {
+                Some(
+                    linuxpilot_shared::render_network_profile(backend, &body.profile)
+                        .map_err(ApiError::bad)?,
+                )
+            };
+            let mut warnings = vec![
+                "The LinuxPilot helper service is offline; existing 0600 drop-ins were not inspected offline.".to_string(),
+            ];
+            if backend == linuxpilot_shared::PersistentNetworkBackend::Ifupdown
+                && let Ok(main_ifaces) = std::fs::read_to_string("/etc/network/interfaces")
+            {
+                let defines = main_ifaces.lines().any(|raw| {
+                    let line = raw.split('#').next().unwrap_or("").trim();
+                    let mut parts = line.split_whitespace();
+                    matches!((parts.next(), parts.next()), (Some("iface"), Some(name)) if name == body.profile.interface)
+                });
+                if defines {
+                    if body.delete {
+                        warnings.push(format!(
+                            "Interface '{}' is defined in /etc/network/interfaces; deleting the LinuxPilot drop-in will leave that definition intact.",
+                            body.profile.interface
+                        ));
+                    } else {
+                        warnings.push(format!(
+                            "Interface '{}' is already defined in /etc/network/interfaces; applying a LinuxPilot drop-in will be refused to avoid duplicate ifupdown stanzas.",
+                            body.profile.interface
+                        ));
+                    }
+                }
+            }
+            Ok(Json(json!({
+                "backend": backend,
+                "file_path": file_path,
+                "rendered": rendered,
+                "previous": Value::Null,
+                "changed": true,
+                "warnings": warnings,
+                "helper_available": false,
+            })))
+        }
         Err(e) => Err(e),
     }
 }

@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { Download, FolderOpen, Pencil } from "lucide-react";
+import { Download, FolderOpen, History, Pencil } from "lucide-react";
 import type { FileEntry, FileScope } from "../../types/api";
 import { api } from "../../services/api";
 import { Button } from "../../components/ui/button";
@@ -117,6 +117,7 @@ export function PreviewPanel({
   canWrite,
   onOpen,
   onEdit,
+  onHistory,
 }: {
   dir: string;
   scope: FileScope;
@@ -127,6 +128,7 @@ export function PreviewPanel({
   canWrite: boolean;
   onOpen: (entry: FileEntry) => void;
   onEdit: (entry: FileEntry) => void;
+  onHistory?: (entry: FileEntry) => void;
 }) {
   if (entries.length === 0)
     return (
@@ -252,6 +254,12 @@ export function PreviewPanel({
             <Download size={14} />
             Download
           </a>
+        )}
+        {scope === "managed" && onHistory && !entry.symlink && (
+          <Button variant="outline" size="sm" onClick={() => onHistory(entry)}>
+            <History size={14} />
+            {entry.directory ? "Folder revisions" : "History"}
+          </Button>
         )}
       </div>
     </aside>

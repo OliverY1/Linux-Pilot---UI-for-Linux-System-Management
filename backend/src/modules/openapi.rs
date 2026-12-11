@@ -64,11 +64,14 @@ pub fn document() -> Value {
         "chown",
         "set_acl",
         "packages",
+        "set_package_hold",
+        "configure_unattended_upgrades",
         "set_apt_source",
         "storage_mount",
         "firewall",
         "ssh_config",
         "network",
+        "network_profile",
         "confirm_rollback",
         "revert_rollback",
         "docker_container",
@@ -166,6 +169,14 @@ pub fn document() -> Value {
         json!({ "get": op("Network interfaces, routes, DNS, listeners, persistent backend, and pending rollback state", Some("network.read"), true) }),
     );
     paths.insert(
+        "/network/profiles".into(),
+        json!({ "get": op("LinuxPilot-managed persistent network profile drop-ins and pending rollback state", Some("network.read"), true) }),
+    );
+    paths.insert(
+        "/network/profiles/preview".into(),
+        json!({ "post": op("Render and preview a persistent network profile drop-in", Some("network.read"), true) }),
+    );
+    paths.insert(
         "/firewall".into(),
         json!({ "get": op("UFW firewall rules, defaults, and pending rollback state", Some("security.read"), true) }),
     );
@@ -180,6 +191,14 @@ pub fn document() -> Value {
     paths.insert(
         "/packages/updates".into(),
         json!({ "get": op("Simulated APT upgrades, security classification, and reboot state", Some("packages.read"), true) }),
+    );
+    paths.insert(
+        "/packages/holds".into(),
+        json!({ "get": op("Held Debian packages reported by apt-mark showhold", Some("packages.read"), true) }),
+    );
+    paths.insert(
+        "/packages/unattended-upgrades".into(),
+        json!({ "get": op("Automatic unattended-upgrades configuration and timer state", Some("packages.read"), true) }),
     );
     paths.insert(
         "/packages/sources".into(),
@@ -254,7 +273,19 @@ pub fn document() -> Value {
     );
     paths.insert(
         "/files/acl".into(),
-        json!({ "get": op("Inspect POSIX ACL entries on a managed file", Some("files.read"), true) }),
+        json!({ "get": op("Inspect POSIX ACL entries on a managed file or directory", Some("files.read"), true) }),
+    );
+    paths.insert(
+        "/files/revisions".into(),
+        json!({ "get": op("List confined managed-directory file revisions for a file or folder", Some("files.read"), true) }),
+    );
+    paths.insert(
+        "/files/revisions/{id}".into(),
+        json!({ "get": op("Inspect metadata and UTF-8 content for a stored file revision", Some("files.read"), true) }),
+    );
+    paths.insert(
+        "/files/revisions/{id}/restore".into(),
+        json!({ "post": op("Restore a stored file revision into the confined managed directory", Some("files.write"), true) }),
     );
     paths.insert(
         "/operations".into(),
@@ -391,7 +422,11 @@ pub fn document() -> Value {
                     "properties": {
                         "operation": {
                             "type": "string",
-                            "enum": operation_names
+                            "enum": operation_names.as_slice()
+                        },
+                        "recursive": {
+                            "type": "boolean",
+                            "description": "Applies confined chmod, chown, or set_acl operations recursively to contained files and subdirectories."
                         }
                     }
                 },
@@ -461,12 +496,32 @@ mod tests {
         for required in [
             "/auth/login",
             "/openapi.json",
+            "/packages/holds",
+            "/packages/unattended-upgrades",
+            "/network/profiles",
+            "/network/profiles/preview",
+            "/files/revisions",
+            "/files/revisions/{id}",
+            "/files/revisions/{id}/restore",
             "/settings/export",
             "/settings/validate",
             "/settings/restore",
             "/ws/terminal",
         ] {
             assert!(paths.contains_key(required), "missing path {required}");
+        }
+        let op_enum = doc["components"]["schemas"]["Operation"]["properties"]["operation"]["enum"]
+            .as_array()
+            .unwrap();
+        for op_name in [
+            "set_package_hold",
+            "configure_unattended_upgrades",
+            "network_profile",
+        ] {
+            assert!(
+                op_enum.iter().any(|v| v == op_name),
+                "missing operation {op_name}"
+            );
         }
     }
 }

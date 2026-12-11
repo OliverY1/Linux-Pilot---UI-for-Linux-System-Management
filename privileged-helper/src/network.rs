@@ -37,7 +37,7 @@ pub struct InterfaceSnapshot {
     pub addresses: Vec<String>,
 }
 
-fn find_bin(candidates: &[&'static str]) -> Option<&'static str> {
+pub(crate) fn find_bin(candidates: &[&'static str]) -> Option<&'static str> {
     candidates.iter().copied().find(|p| Path::new(p).is_file())
 }
 
@@ -148,6 +148,10 @@ pub fn detect_persistence_backend() -> &'static str {
         return "ifupdown";
     }
     "unknown"
+}
+
+pub fn detect_persistent_backend() -> linuxpilot_shared::PersistentNetworkBackend {
+    linuxpilot_shared::PersistentNetworkBackend::from_backend_str(detect_persistence_backend())
 }
 
 fn is_link_local_v6(ip: IpAddr) -> bool {

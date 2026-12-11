@@ -6,21 +6,28 @@ roots. The browser suite is different: it signs in with real Linux accounts, so 
 creates two test accounts and runs the helper as root (see below).
 
 - `cargo test --workspace`: sign-in through the helper protocol, limited and
-  administrative access, migrations from 0.1, CSRF/Origin, expiry/revocation,
-  sign-in rate limits, forged and stale administrative tokens, the PAM
-  conversation and child exit codes, NSS lookups, shared real collector,
-  audit redaction, durable `operation_jobs` recording, traversal/symlink/FIFO handling,
-  file conflict detection/copy/move/delete/upload/download, helper policy/argument
-  validation, and Unix socket IPC round-trips.
+  administrative access, migrations from 0.1 through 0007, CSRF/Origin,
+  expiry/revocation, sign-in rate limits, forged and stale administrative tokens,
+  the PAM conversation and child exit codes, NSS lookups, shared real collector,
+  audit hash-chain verification & redaction, durable `operation_jobs` recording,
+  traversal/symlink/FIFO handling, file conflict detection/copy/move/delete/upload/download,
+  `managed`-scope file revision capture/pruning/restore & directory `getfacl` parsing,
+  step-by-step `O_NOFOLLOW` recursive `chmod`/`chown`/`set_acl` bounds and batching,
+  `apt-mark` hold commands & `unattended-upgrades` drop-in rendering/parsing/`apt-config` validation,
+  persistent network profile rendering/parsing/preview/rollback (`netplan`, `systemd-networkd`, `ifupdown`),
+  helper policy/argument validation, and Unix socket IPC round-trips.
 - `python3 -m unittest discover -s tests -p 'test_*.py'`: contract checks between
-  the Rust operations, TypeScript types, the limited/administrative permission
-  split and the documented API routes.
+  the Rust operations, OpenAPI `operation_names`, TypeScript types, the limited/administrative
+  permission split, and the documented API routes.
 - `npm test --prefix frontend`: API error/security contract, navigation, table
   search/sort, form constraints, permission-aware rendering, and the file
   manager: paths, kinds, sorting, copy names, fuzzy ranking, keyboard movement,
-  copy/paste, delete confirmation, context menus and read-only mode; and the
-  Packages page: read-only mode, preview, confirming exactly the previewed
-  removals, refusing protected removals, live job output and dpkg repair.
+  copy/paste, delete confirmation, context menus, revision history/restore,
+  recursive mode/owner/ACL dialogs, and read-only mode; the Network page:
+  runtime changes, persistent profile preview/authoring/deletion, and read-only mode;
+  and the Packages page: read-only mode, preview, confirming exactly the previewed
+  removals, refusing protected removals, live job output, dpkg repair, package
+  holds, and unattended-upgrades configuration.
 - `LINUXPILOT_E2E_SYSTEM=1 npm run test:e2e --prefix frontend`: one real-server
   Chromium workflow covering refused sign-ins (wrong password, root), limited
   access for a regular account, administrative access for a `sudo` member, making
@@ -84,8 +91,10 @@ an installed deployment. The following are release blockers, not passing tests:
 4. Allow an explicit disposable service unit and use a disposable file root.
 5. Create only fixture users/groups, exercise lock/unlock/password/membership;
    verify privileged-group/account protections and command failure behavior.
-6. Control only a fixture service, signal only fixture processes, test mode changes
-   against owned files and symlink/hardlink replacement races.
+6. Control only a fixture service, signal only fixture processes, test single-file
+   and recursive mode/owner/ACL changes against owned files and symlink/hardlink
+   replacement races, and exercise `apt-mark` holds, `unattended-upgrades`, and
+   persistent network profile `systemd-run` apply/rollback in disposable snapshots.
 7. Remove the account from `sudo`, end sessions and restart the helper
    separately; confirm administrative access ends each time.
 8. Test fresh install, restart, upgrade, backup/restore, removal and purge on amd64

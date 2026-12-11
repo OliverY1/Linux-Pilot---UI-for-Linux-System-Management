@@ -18,11 +18,11 @@ limitations are in IMPLEMENTATION_STATUS.md.
 - [x] systemd definitions, installation/upgrade scripts, documentation and CI sources.
 - [ ] Disposable privileged mutation and fresh-package integration tests (opt-in harness added; VM execution pending).
 - [ ] Native ARM64/Raspberry Pi OS verification and supported-distribution matrix.
-- [ ] Complete Linux account/key/group lifecycle and ACL/ownership operations (modify/expiry/delete/SSH keys, group rename/delete, and per-file `chown`/`set_acl` added; home-dir move and recursive ACLs pending).
+- [ ] Complete Linux account/key/group lifecycle and ACL/ownership operations (modify/expiry/delete/SSH keys, group rename/delete, per-file `chown`/`set_acl`, and 0.14.0 bounded recursive `chmod`/`chown`/`set_acl` + `managed`-scope file revisions added; home-dir move pending).
 - [x] Durable operation job ledger, background worker recovery, live journal logs, cursor pagination, and APT simulation preview/classification.
-- [x] Privileged APT transactions (refresh, upgrade, install, remove, purge, dpkg repair) with re-planned removal checks, transient systemd units and job recovery (0.3.0; verified on Debian 12 arm64).
+- [x] Privileged APT transactions (refresh, upgrade, install, remove, purge, dpkg repair) with re-planned removal checks, transient systemd units, job recovery, held packages (`0.12.0`: `apt-mark`), and `unattended-upgrades` configuration (`0.12.0`: `99linuxpilot-unattended-upgrades`).
 - [x] OpenAPI schema generation (`0.8.0`: `GET /api/v1/openapi.json` OpenAPI 3.1.0 specification verified against router endpoints).
-- [ ] Rollback-based firewall, network and SSH configuration (0.4.0: rollback-guarded UFW firewall and OpenSSH drop-in configuration implemented; network interface/route rollback pending).
+- [ ] Rollback-based firewall, network and SSH configuration (0.4.0: UFW firewall and OpenSSH drop-in; 0.10.0: runtime `iproute2` network rollback; 0.13.0: persistent `netplan`/`systemd-networkd`/`ifupdown` drop-in authoring with preview & timed rollback; NetworkManager authoring pending).
 - [x] Storage administration, complete Docker and typed scheduled jobs (0.5.0: Docker & systemd scheduled jobs; 0.6.0: SMART disk health, `/etc/fstab` & active mount inspection, and safe mount/unmount/remount-ro/TRIM actions).
 - [x] Restricted OS identity and PTY terminal lifecycle (0.7.0: native Rust POSIX PTY engine in `privileged-helper`, `/ws/terminal` WebSocket bridge with 5s session revalidation, configurable idle timeout, max 4 sessions, and lazy-loaded xterm.js UI).
 - [x] Second-factor sign-in, backup/restore UI (`0.8.0`: configuration export/validate/restore UI; `0.9.0`: RFC 6238 TOTP two-factor sign-in, QR setup, replay protection, and 8 single-use recovery codes).

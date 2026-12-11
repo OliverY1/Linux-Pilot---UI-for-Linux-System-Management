@@ -2,10 +2,12 @@ mod authorization;
 mod docker;
 mod firewall;
 mod network;
+mod network_profiles;
 mod nss;
 mod operations;
 mod packages;
 mod pam;
+mod recursive_perms;
 mod rollback;
 mod scheduler;
 mod sessions;
@@ -296,6 +298,18 @@ async fn dispatch(policy: &Policy, state: &State, request: HelperRequest) -> Hel
             Ok(data) => completed(Some(data)),
             Err(e) => denied(codes::OPERATION_REJECTED, e.to_string()),
         },
+        HelperRequest::NetworkProfiles => match network_profiles::status(policy).await {
+            Ok(data) => completed(Some(data)),
+            Err(e) => denied(codes::OPERATION_REJECTED, e.to_string()),
+        },
+        HelperRequest::NetworkProfilePreview {
+            profile,
+            delete,
+            backend,
+        } => match network_profiles::preview(&profile, delete, backend).await {
+            Ok(data) => completed(Some(data)),
+            Err(e) => denied(codes::OPERATION_REJECTED, e.to_string()),
+        },
         HelperRequest::UserFs { token, action } => {
             let (username, uid) = match administrator(policy, state, &token) {
                 Ok(v) => v,
@@ -545,6 +559,7 @@ mod tests {
             operation: Operation::Chmod {
                 path: "item.txt".into(),
                 mode: 0o640,
+                recursive: false,
             },
         };
 
@@ -704,5 +719,47 @@ mod tests {
         let data = status.data.unwrap();
         assert_eq!(data["terminal_enabled"], true);
         assert_eq!(data["terminal_idle_seconds"], 900);
+    }
+
+    #[tokio::test]
+    async fn network_profile_requests_dispatch_cleanly() {
+        let uid = unsafe { libc::geteuid() };
+        let policy = authorization::test_policy(uid, "/tmp".into());
+        let state = State::default();
+
+        let status = round_trip(&policy, &state, &line(&HelperRequest::NetworkProfiles))
+            .await
+            .unwrap();
+        assert!(status.ok);
+        let data = status.data.unwrap();
+        assert_eq!(data["helper_available"], true);
+        assert!(data["profiles"].is_array());
+
+        let preview = round_trip(
+            &policy,
+            &state,
+            &line(&HelperRequest::NetworkProfilePreview {
+                profile: linuxpilot_shared::NetworkProfileSpec {
+                    interface: "eth0".into(),
+                    dhcp4: true,
+                    dhcp6: false,
+                    addresses: vec![],
+                    gateway4: None,
+                    gateway6: None,
+                    nameservers: vec![],
+                    search_domains: vec![],
+                    mtu: None,
+                },
+                delete: false,
+                backend: Some(linuxpilot_shared::PersistentNetworkBackend::Netplan),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(preview.ok);
+        let pdata = preview.data.unwrap();
+        assert_eq!(pdata["backend"], "netplan");
+        assert_eq!(pdata["file_path"], "/etc/netplan/99-linuxpilot-eth0.yaml");
+        assert_eq!(pdata["helper_available"], true);
     }
 }

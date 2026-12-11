@@ -107,6 +107,25 @@ installed package may do, so only install packages from sources you trust.
 There is no automatic rollback: Debian archives rarely keep older versions.
 `/var/log/apt/history.log` and the job's stored output record what changed.
 
+### Held packages and unattended-upgrades (0.12.0)
+
+- **`set_package_hold`** (`packages.manage`, gated by `package_management = true`):
+  validates `valid_package_name` and invokes `/usr/bin/apt-mark` with fixed
+  argument vectors (`hold` or `unhold`, followed by `--` and the validated
+  package name) under `env_clear()` and `LC_ALL=C`.
+- **`configure_unattended_upgrades`** (`packages.manage`, gated by
+  `package_management = true`): verifies `/usr/bin/unattended-upgrade` is
+  present, snapshots any existing `/etc/apt/apt.conf.d/99linuxpilot-unattended-upgrades`,
+  renders typed `apt.conf(5)` directives with explicit `#clear` origin
+  resets (`#clear Unattended-Upgrade::Allowed-Origins;` and
+  `#clear Unattended-Upgrade::Origins-Pattern;`) so `50unattended-upgrades`
+  defaults are replaced rather than appended to, writes the drop-in atomically
+  via `cap_std::fs::Dir` (`O_NOFOLLOW`, `0644` `root:root`, `sync_all`, atomic
+  rename — never touching `20auto-upgrades` or `50unattended-upgrades`), and
+  validates the effective APT tree using `/usr/bin/apt-config dump --no-empty`.
+  If `apt-config` validation fails, the helper restores the previous drop-in
+  state immediately.
+
 ## Firewall and SSH timed rollback
 
 Connectivity-sensitive UFW and OpenSSH daemon changes use a dead-man's-switch
@@ -137,6 +156,25 @@ rollback so an administrator cannot permanently lock themselves out:
   strict IP/CIDR/MTU bounds in Rust before invoking `/usr/sbin/ip`, and arm a
   transient `linuxpilot-rollback-network.timer` snapshot restoring administrative
   link state, MTU, addresses, and non-kernel routes automatically if unconfirmed.
+- Persistent network profile authoring (`network_profile`, `network.manage`,
+  gated by `network_management = true`) writes or deletes **only**
+  LinuxPilot-owned drop-ins (`99-linuxpilot-<iface>.*`) under `/etc/netplan`
+  (`0600`), `/etc/systemd/network` (`0644`), or `/etc/network/interfaces.d`
+  (`0644`) using `O_NOFOLLOW` atomic writes, never modifying existing vendor or
+  cloud-init files or `/etc/network/interfaces`. Interface names reject `lo`,
+  `all`, `default`, and `..` (and `ifupdown` rejects `.` in interface names
+  because `run-parts` ignores dotted filenames, as well as interfaces already
+  defined in `/etc/network/interfaces`). Because `linuxpilot-helper.service` runs
+  under `NoNewPrivileges=true` and `RestrictAddressFamilies=AF_UNIX AF_NETLINK`,
+  live validation (`netplan generate`) and apply/restore commands (`netplan apply`,
+  `networkctl reload`/`reconfigure`, `ifreload -a`/`ifdown`+`ifup`) execute in
+  short-lived transient root units via `/usr/bin/systemd-run --wait --pipe --quiet`
+  in both `apply()` and `restore()`. Failed validation or apply immediately
+  restores the previous drop-in without arming a timer; successful apply arms
+  `RollbackDomain::NetworkProfile` (`linuxpilot-rollback-network-profile.timer`),
+  whose `restore()` re-validates `valid_network_interface` and enforces exact
+  equality with `expected_dropin_path(backend, interface)`. NetworkManager and
+  unknown backends remain read-only.
 - The helper unit includes `CAP_NET_ADMIN` and `CAP_NET_RAW` for UFW netfilter
   inspection and rule changes over `AF_NETLINK` (`iptables-nft`, default on
   Debian 12/13 and Ubuntu 22.04/24.04). Servers switched to `iptables-legacy`
@@ -158,14 +196,42 @@ and `create_only`), and moves/copies refuse to overwrite existing destinations.
 Deletes remove only files, symlinks, or empty directories. Managed roots must never
 include application state or executables.
 
+In `managed` scope (never `home` scope, which returns `400 Bad Request`), edits,
+overwrite uploads, deletes, and revision restores automatically capture
+pre-change snapshots of regular single-link files up to `1 MiB` (`O_NOFOLLOW |
+O_NONBLOCK`) into SQLite (`file_revisions`, migration `0007_file_revisions.sql`).
+Files larger than `1 MiB`, directories, symlinks, and multi-hardlink files are
+skipped silently so valid deletions and overwrites are never blocked. The
+pre-change content is read before the disk mutation and persisted/pruned inside
+a single `BEGIN IMMEDIATE` transaction only after the disk mutation succeeds,
+capped at `10` revisions per normalized relative path and `64 MiB` total across
+all stored revisions. Revision restore refuses existing symlinks or directories
+and supports `expected_sha256` optimistic concurrency.
+
 Privileged `chmod`, `chown`, and `set_acl` are confined to a separately configured
 helper capability root, require a real leaf directory and root-owned non-writable
-ancestors, use an opened file descriptor (`O_NOFOLLOW`) and reject symlinks,
-non-regular files, multiple hard links, special mode bits, world-writable modes/ACLs,
-and root/system/privileged subjects. `setfacl` and `getfacl` execute against the
-pinned `/proc/self/fd/<fd>` descriptor. Recursive changes and sudo mutation remain
-disabled. Regular-user SSH `authorized_keys` operations reject symlinks, option
-prefixes (`command=`, `from=`, etc.), and non-standard home paths.
+ancestors, and reject symlinks, non-regular files, multiple hard links, special
+mode bits (`0o6000`), world-writable modes/ACLs (`0o002`), and
+root/system/privileged subjects. Single-file operations (`recursive: false`) open
+the target with `O_NOFOLLOW`, while `GET /api/v1/files/acl` inspects both
+regular single-link files and confined directories (`O_DIRECTORY | O_NOFOLLOW`)
+via `/proc/self/fd/<fd>`.
+
+When `recursive: true` (0.14.0), `privileged-helper/src/recursive_perms.rs`
+performs a step-by-step pre-flight walk starting from `policy.file_root` using
+`symlink_metadata` and `O_DIRECTORY | O_NOFOLLOW` on every intermediate and leaf
+directory segment (never passing multi-component paths to `O_NOFOLLOW`), bounded
+to at most `2,000` entries and depth `32`. If any encountered entry is a symlink,
+special file, hardlink (`nlink > 1`), or carries setuid/setgid bits, or exceeds
+the entry/depth caps, the operation aborts before mutating anything. During
+application, entries are re-opened step-by-step with `O_NOFOLLOW`: files receive
+the requested mode/ACL (without `0o002`), directories automatically derive `+x`
+for any role granted read (`(mode & 0o444) >> 2` for `chmod`; `execute: true`
+when `read == true` for directory ACLs), and `setfacl` batches up to `64` open
+descriptors per `/proc/self/fd/<fd>` invocation. Validated `sudo` policy
+mutation remains disabled. Regular-user SSH `authorized_keys` operations reject
+symlinks, option prefixes (`command=`, `from=`, etc.), and non-standard home
+paths.
 
 ## Real-time and resource bounds
 

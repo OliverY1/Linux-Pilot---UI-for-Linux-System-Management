@@ -1,7 +1,10 @@
 import { useCallback, useId, useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Eye,
+  FileCode2,
   Network as NetworkIcon,
+  Pencil,
   Plus,
   Power,
   RefreshCw,
@@ -12,8 +15,12 @@ import {
 } from "lucide-react";
 import { api, mutate } from "../services/api";
 import type {
+  ManagedNetworkProfile,
   NetworkChange,
   NetworkInterface,
+  NetworkProfilePreview,
+  NetworkProfilesResponse,
+  NetworkProfileSpec,
   NetworkRoute,
   NetworkStatus,
 } from "../types/api";
@@ -36,14 +43,43 @@ function backendLabel(backend?: string): string {
     case "netplan":
       return "netplan";
     case "networkmanager":
+    case "network_manager":
       return "NetworkManager";
     case "systemd-networkd":
+    case "systemd_networkd":
       return "systemd-networkd";
     case "ifupdown":
       return "ifupdown";
     default:
       return "Unidentified";
   }
+}
+
+function splitTokens(raw: string): string[] {
+  return raw
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function summarizeProfile(profile: ManagedNetworkProfile): string {
+  const spec = profile.spec;
+  if (!spec) return "Custom LinuxPilot drop-in";
+  const parts: string[] = [];
+  if (spec.dhcp4) parts.push("DHCPv4");
+  if (spec.dhcp6) parts.push("DHCPv6");
+  const addresses = spec.addresses ?? [];
+  if (addresses.length > 0) {
+    parts.push(addresses.join(", "));
+  }
+  if (spec.gateway4) parts.push(`gw4 ${spec.gateway4}`);
+  if (spec.gateway6) parts.push(`gw6 ${spec.gateway6}`);
+  const nameservers = spec.nameservers ?? [];
+  if (nameservers.length > 0) {
+    parts.push(`DNS ${nameservers.join(", ")}`);
+  }
+  if (spec.mtu) parts.push(`MTU ${spec.mtu}`);
+  return parts.length > 0 ? parts.join(" · ") : "Configured";
 }
 
 export function Network() {
@@ -54,6 +90,12 @@ export function Network() {
   const q = useQuery({
     queryKey: ["network"],
     queryFn: () => api<NetworkStatus>("/network"),
+    retry: false,
+  });
+
+  const profilesQuery = useQuery({
+    queryKey: ["network-profiles"],
+    queryFn: () => api<NetworkProfilesResponse>("/network/profiles"),
     retry: false,
   });
 
@@ -72,6 +114,29 @@ export function Network() {
   const [routeDev, setRouteDev] = useState("");
   const [routeMetric, setRouteMetric] = useState("");
   const [routeError, setRouteError] = useState("");
+
+  const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [profileIface, setProfileIface] = useState("");
+  const [profileDhcp4, setProfileDhcp4] = useState(false);
+  const [profileDhcp6, setProfileDhcp6] = useState(false);
+  const [profileAddresses, setProfileAddresses] = useState("");
+  const [profileGateway4, setProfileGateway4] = useState("");
+  const [profileGateway6, setProfileGateway6] = useState("");
+  const [profileNameservers, setProfileNameservers] = useState("");
+  const [profileSearchDomains, setProfileSearchDomains] = useState("");
+  const [profileMtu, setProfileMtu] = useState("");
+  const [profileRollbackSeconds, setProfileRollbackSeconds] = useState(60);
+  const [profileError, setProfileError] = useState("");
+  const [profilePreview, setProfilePreview] =
+    useState<NetworkProfilePreview | null>(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [profileBusy, setProfileBusy] = useState(false);
+
+  const [deleteTarget, setDeleteTarget] =
+    useState<ManagedNetworkProfile | null>(null);
+  const [deleteRollbackSeconds, setDeleteRollbackSeconds] = useState(60);
+  const [deleteError, setDeleteError] = useState("");
+  const [deleteBusy, setDeleteBusy] = useState(false);
 
   const [confirming, setConfirming] = useState<{
     change: NetworkChange;
@@ -92,11 +157,23 @@ export function Network() {
   const routeGwId = useId();
   const routeDevId = useId();
   const routeMetricId = useId();
+  const profIfaceId = useId();
+  const profDhcp4Id = useId();
+  const profDhcp6Id = useId();
+  const profAddrsId = useId();
+  const profGw4Id = useId();
+  const profGw6Id = useId();
+  const profDnsId = useId();
+  const profSearchId = useId();
+  const profMtuId = useId();
+  const profRollbackId = useId();
+  const deleteRollbackId = useId();
 
   const handleSettled = useCallback(
     (message: string) => {
       notify(message);
       void client.invalidateQueries({ queryKey: ["network"] });
+      void client.invalidateQueries({ queryKey: ["network-profiles"] });
     },
     [client, notify],
   );
@@ -110,6 +187,169 @@ export function Network() {
   const writable =
     canManage && status.installed === true && status.management && !pending;
   const editableIfaces = status.interfaces.filter((i) => !i.protected);
+
+  const profileData = profilesQuery.data;
+  const managedProfiles = profileData?.profiles ?? [];
+  const profileBackend = profileData?.backend;
+  const writablePersistence = profileData?.writable_persistence === true;
+  const profileManagement = profileData?.management === true;
+  const profilePending = profileData?.pending_rollback ?? null;
+  const canEditProfiles = canManage && writablePersistence && profileManagement;
+  const profileWritable = canEditProfiles && !profilePending;
+
+  const selectableProfileIfaces = Array.from(
+    new Set([
+      ...editableIfaces.map((i) => i.ifname),
+      ...managedProfiles.map((p) => p.interface),
+      ...(profileIface ? [profileIface] : []),
+    ]),
+  ).filter((name) => name && name !== "lo");
+
+  function openAuthorProfile(existing?: ManagedNetworkProfile) {
+    const defaultIface =
+      existing?.interface ?? editableIfaces[0]?.ifname ?? "eth0";
+    const spec = existing?.spec;
+    setProfileIface(defaultIface);
+    setProfileDhcp4(spec?.dhcp4 ?? false);
+    setProfileDhcp6(spec?.dhcp6 ?? false);
+    setProfileAddresses(spec?.addresses?.join("\n") ?? "");
+    setProfileGateway4(spec?.gateway4 ?? "");
+    setProfileGateway6(spec?.gateway6 ?? "");
+    setProfileNameservers(spec?.nameservers?.join(", ") ?? "");
+    setProfileSearchDomains(spec?.search_domains?.join(", ") ?? "");
+    setProfileMtu(spec?.mtu != null ? String(spec.mtu) : "");
+    setProfileRollbackSeconds(rollbackSeconds);
+    setProfileError("");
+    setProfilePreview(null);
+    setProfileModalOpen(true);
+  }
+
+  function buildProfileSpec(): NetworkProfileSpec | null {
+    const iface = profileIface.trim();
+    if (!iface || iface === "lo") {
+      setProfileError("Select a non-loopback network interface.");
+      return null;
+    }
+    const addresses = splitTokens(profileAddresses);
+    if (!profileDhcp4 && !profileDhcp6 && addresses.length === 0) {
+      setProfileError(
+        "Enable DHCPv4, DHCPv6, or provide at least one static CIDR address.",
+      );
+      return null;
+    }
+    let mtu: number | null = null;
+    const rawMtu = profileMtu.trim();
+    if (rawMtu) {
+      const parsed = Number(rawMtu);
+      if (!Number.isInteger(parsed) || parsed < 576 || parsed > 9000) {
+        setProfileError("MTU must be a whole number between 576 and 9000.");
+        return null;
+      }
+      mtu = parsed;
+    }
+    const gw4 = profileGateway4.trim();
+    const gw6 = profileGateway6.trim();
+    return {
+      interface: iface,
+      dhcp4: profileDhcp4,
+      dhcp6: profileDhcp6,
+      addresses,
+      gateway4: gw4 || null,
+      gateway6: gw6 || null,
+      nameservers: splitTokens(profileNameservers),
+      search_domains: splitTokens(profileSearchDomains),
+      mtu,
+    };
+  }
+
+  async function handlePreviewProfile() {
+    const spec = buildProfileSpec();
+    if (!spec) return;
+    setPreviewBusy(true);
+    setProfileError("");
+    try {
+      const preview = await mutate<NetworkProfilePreview>(
+        "/network/profiles/preview",
+        {
+          profile: spec,
+          delete: false,
+        },
+      );
+      setProfilePreview(preview);
+    } catch (e) {
+      setProfileError((e as Error).message);
+    } finally {
+      setPreviewBusy(false);
+    }
+  }
+
+  async function handleApplyProfile(e: FormEvent) {
+    e.preventDefault();
+    const spec = buildProfileSpec();
+    if (!spec) return;
+    setProfileBusy(true);
+    setProfileError("");
+    try {
+      await mutate("/operations", {
+        operation: {
+          operation: "network_profile",
+          profile: spec,
+          delete: false,
+          rollback_seconds: profileRollbackSeconds,
+        },
+        confirmed: true,
+      });
+      setProfileModalOpen(false);
+      setProfilePreview(null);
+      notify(
+        `Persistent profile applied for ${spec.interface}. Confirm within ${profileRollbackSeconds}s to keep it.`,
+      );
+      await client.invalidateQueries({ queryKey: ["network"] });
+      await client.invalidateQueries({ queryKey: ["network-profiles"] });
+    } catch (e) {
+      setProfileError((e as Error).message);
+    } finally {
+      setProfileBusy(false);
+    }
+  }
+
+  async function handleDeleteProfile() {
+    if (!deleteTarget) return;
+    setDeleteBusy(true);
+    setDeleteError("");
+    try {
+      await mutate("/operations", {
+        operation: {
+          operation: "network_profile",
+          profile: {
+            interface: deleteTarget.interface,
+            dhcp4: false,
+            dhcp6: false,
+            addresses: [],
+            gateway4: null,
+            gateway6: null,
+            nameservers: [],
+            search_domains: [],
+            mtu: null,
+          },
+          delete: true,
+          rollback_seconds: deleteRollbackSeconds,
+        },
+        confirmed: true,
+      });
+      const iface = deleteTarget.interface;
+      setDeleteTarget(null);
+      notify(
+        `Persistent profile deleted for ${iface}. Confirm within ${deleteRollbackSeconds}s to keep it.`,
+      );
+      await client.invalidateQueries({ queryKey: ["network"] });
+      await client.invalidateQueries({ queryKey: ["network-profiles"] });
+    } catch (e) {
+      setDeleteError((e as Error).message);
+    } finally {
+      setDeleteBusy(false);
+    }
+  }
 
   async function applyChange() {
     if (!confirming) return;
@@ -278,6 +518,13 @@ export function Network() {
           onSettled={handleSettled}
         />
       )}
+      {profilePending && profilePending.id !== pending?.id && (
+        <RollbackBanner
+          pending={profilePending}
+          canManage={canManage && (profileManagement || status.management)}
+          onSettled={handleSettled}
+        />
+      )}
 
       <div className="section-toolbar">
         <div className="row-actions">
@@ -322,8 +569,11 @@ export function Network() {
           <Button
             type="button"
             variant="outline"
-            onClick={() => void q.refetch()}
-            disabled={q.isFetching}
+            onClick={() => {
+              void q.refetch();
+              void profilesQuery.refetch();
+            }}
+            disabled={q.isFetching || profilesQuery.isFetching}
           >
             <RefreshCw size={15} />
             Refresh
@@ -350,6 +600,116 @@ export function Network() {
             (network_management = false).
           </Notice>
         )}
+
+      <section className="panel">
+        <div className="panel-heading">
+          <h3>
+            <FileCode2 size={16} aria-hidden="true" /> Persistent profiles
+          </h3>
+          <div className="row-actions">
+            {profileBackend && (
+              <Badge tone="neutral">
+                Backend: {backendLabel(profileBackend)}
+              </Badge>
+            )}
+            {profileData && (
+              <Badge tone={writablePersistence ? "good" : "warn"}>
+                {writablePersistence ? "Writable" : "Read-only"}
+              </Badge>
+            )}
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={!profileWritable || editableIfaces.length === 0}
+              onClick={() => openAuthorProfile()}
+            >
+              <Plus size={14} aria-hidden="true" />
+              Author persistent profile
+            </Button>
+          </div>
+        </div>
+        {profilesQuery.isPending ? (
+          <p className="muted" style={{ padding: "14px 16px" }}>
+            Inspecting persistent network profiles…
+          </p>
+        ) : profilesQuery.error ? (
+          <div style={{ padding: "12px 16px" }}>
+            <Notice kind="error">
+              {(profilesQuery.error as Error).message}
+            </Notice>
+          </div>
+        ) : (
+          <div className="stack" style={{ padding: "12px 16px" }}>
+            {profileData?.managed_dir && (
+              <p className="muted">
+                Managed drop-in directory:{" "}
+                <code>{profileData.managed_dir}</code>
+              </p>
+            )}
+            {profileData?.unsupported_reason && (
+              <Notice kind="warning">{profileData.unsupported_reason}</Notice>
+            )}
+            {profileData?.reason && (
+              <Notice kind="warning">{profileData.reason}</Notice>
+            )}
+            {managedProfiles.length === 0 ? (
+              <p className="muted">
+                No LinuxPilot-managed persistent profiles (
+                <code>99-linuxpilot-*</code>) configured.
+              </p>
+            ) : (
+              <div className="health-list" style={{ padding: 0 }}>
+                {managedProfiles.map((prof) => (
+                  <div key={prof.file_path} className="health-row">
+                    <div>
+                      <div className="row-actions">
+                        <strong>{prof.interface}</strong>
+                        <code>{prof.file_path}</code>
+                      </div>
+                      <span className="muted">{summarizeProfile(prof)}</span>
+                      <details className="raw-details">
+                        <summary>View drop-in config</summary>
+                        <pre>{prof.content}</pre>
+                      </details>
+                    </div>
+                    {canEditProfiles && (
+                      <div className="row-actions">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={!!profilePending}
+                          aria-label={`Edit persistent profile for ${prof.interface}`}
+                          onClick={() => openAuthorProfile(prof)}
+                        >
+                          <Pencil size={14} aria-hidden="true" />
+                          Edit
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          disabled={!!profilePending}
+                          aria-label={`Delete persistent profile for ${prof.interface}`}
+                          onClick={() => {
+                            setDeleteError("");
+                            setDeleteRollbackSeconds(rollbackSeconds);
+                            setDeleteTarget(prof);
+                          }}
+                        >
+                          <Trash2 size={14} aria-hidden="true" />
+                          Delete
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
 
       <section className="panel">
         <div className="panel-heading">
@@ -790,6 +1150,315 @@ export function Network() {
               variant="outline"
               disabled={busy}
               onClick={() => setConfirming(null)}
+            >
+              Cancel
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal
+        open={profileModalOpen}
+        onOpenChange={(o) => {
+          if (!o && !profileBusy && !previewBusy) setProfileModalOpen(false);
+        }}
+        title="Author persistent profile"
+        description={`Write a LinuxPilot-managed drop-in (${backendLabel(profileBackend)}) with automatic rollback if unconfirmed.`}
+        wide
+      >
+        <form
+          className="stack"
+          onSubmit={(e) => void handleApplyProfile(e)}
+          noValidate
+        >
+          {profileError && (
+            <Notice kind="error">
+              <span role="alert">{profileError}</span>
+            </Notice>
+          )}
+          <div className="field-row">
+            <div>
+              <label htmlFor={profIfaceId}>Interface</label>
+              <select
+                id={profIfaceId}
+                name="profileInterface"
+                value={profileIface}
+                onChange={(e) => {
+                  setProfileIface(e.target.value);
+                  setProfilePreview(null);
+                  if (profileError) setProfileError("");
+                }}
+              >
+                {selectableProfileIfaces.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor={profRollbackId}>Rollback timer</label>
+              <select
+                id={profRollbackId}
+                name="profileRollback"
+                value={profileRollbackSeconds}
+                onChange={(e) =>
+                  setProfileRollbackSeconds(Number(e.target.value))
+                }
+              >
+                {ROLLBACK_OPTIONS.map((sec) => (
+                  <option key={sec} value={sec}>
+                    {sec}s
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="row-actions">
+            <label className="checkbox" htmlFor={profDhcp4Id}>
+              <input
+                id={profDhcp4Id}
+                type="checkbox"
+                checked={profileDhcp4}
+                onChange={(e) => {
+                  setProfileDhcp4(e.target.checked);
+                  setProfilePreview(null);
+                  if (profileError) setProfileError("");
+                }}
+              />
+              DHCPv4
+            </label>
+            <label className="checkbox" htmlFor={profDhcp6Id}>
+              <input
+                id={profDhcp6Id}
+                type="checkbox"
+                checked={profileDhcp6}
+                onChange={(e) => {
+                  setProfileDhcp6(e.target.checked);
+                  setProfilePreview(null);
+                  if (profileError) setProfileError("");
+                }}
+              />
+              DHCPv6
+            </label>
+          </div>
+
+          <div>
+            <label htmlFor={profAddrsId}>
+              Static CIDR addresses (comma or newline separated)
+            </label>
+            <textarea
+              id={profAddrsId}
+              name="addresses"
+              rows={2}
+              placeholder="192.168.1.50/24"
+              value={profileAddresses}
+              onChange={(e) => {
+                setProfileAddresses(e.target.value);
+                setProfilePreview(null);
+                if (profileError) setProfileError("");
+              }}
+            />
+          </div>
+
+          <div className="field-row">
+            <div>
+              <label htmlFor={profGw4Id}>IPv4 gateway (optional)</label>
+              <input
+                id={profGw4Id}
+                name="gateway4"
+                type="text"
+                placeholder="192.168.1.1"
+                value={profileGateway4}
+                onChange={(e) => {
+                  setProfileGateway4(e.target.value);
+                  setProfilePreview(null);
+                  if (profileError) setProfileError("");
+                }}
+              />
+            </div>
+            <div>
+              <label htmlFor={profGw6Id}>IPv6 gateway (optional)</label>
+              <input
+                id={profGw6Id}
+                name="gateway6"
+                type="text"
+                placeholder="2001:db8::1"
+                value={profileGateway6}
+                onChange={(e) => {
+                  setProfileGateway6(e.target.value);
+                  setProfilePreview(null);
+                  if (profileError) setProfileError("");
+                }}
+              />
+            </div>
+          </div>
+
+          <div className="field-row">
+            <div>
+              <label htmlFor={profDnsId}>
+                DNS nameservers (comma or space separated)
+              </label>
+              <input
+                id={profDnsId}
+                name="nameservers"
+                type="text"
+                placeholder="1.1.1.1, 9.9.9.9"
+                value={profileNameservers}
+                onChange={(e) => {
+                  setProfileNameservers(e.target.value);
+                  setProfilePreview(null);
+                  if (profileError) setProfileError("");
+                }}
+              />
+            </div>
+            <div>
+              <label htmlFor={profSearchId}>
+                Search domains (comma or space separated)
+              </label>
+              <input
+                id={profSearchId}
+                name="searchDomains"
+                type="text"
+                placeholder="lan.local"
+                value={profileSearchDomains}
+                onChange={(e) => {
+                  setProfileSearchDomains(e.target.value);
+                  setProfilePreview(null);
+                  if (profileError) setProfileError("");
+                }}
+              />
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor={profMtuId}>MTU (optional, 576–9000 bytes)</label>
+            <input
+              id={profMtuId}
+              name="profileMtu"
+              type="text"
+              inputMode="numeric"
+              placeholder="1500"
+              value={profileMtu}
+              onChange={(e) => {
+                setProfileMtu(e.target.value);
+                setProfilePreview(null);
+                if (profileError) setProfileError("");
+              }}
+            />
+          </div>
+
+          {profilePreview && (
+            <div className="stack">
+              <div className="row-actions">
+                <strong>Target file:</strong>
+                <code>{profilePreview.file_path}</code>
+                <Badge tone={profilePreview.changed ? "warn" : "neutral"}>
+                  {profilePreview.changed ? "Changes detected" : "Unchanged"}
+                </Badge>
+              </div>
+              {(profilePreview.warnings ?? []).map((w) => (
+                <Notice key={w} kind="warning">
+                  {w}
+                </Notice>
+              ))}
+              {profilePreview.rendered != null && (
+                <div>
+                  <strong>Rendered config</strong>
+                  <pre className="package-output">
+                    {profilePreview.rendered}
+                  </pre>
+                </div>
+              )}
+              {profilePreview.previous != null && (
+                <div>
+                  <strong>Previous config</strong>
+                  <pre className="package-output">
+                    {profilePreview.previous}
+                  </pre>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="row-actions">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={previewBusy || profileBusy}
+              onClick={() => void handlePreviewProfile()}
+            >
+              <Eye size={14} aria-hidden="true" />
+              {previewBusy ? "Previewing…" : "Preview config & diff"}
+            </Button>
+            <Button type="submit" disabled={profileBusy || previewBusy}>
+              {profileBusy ? "Applying…" : "Apply with rollback"}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={profileBusy || previewBusy}
+              onClick={() => setProfileModalOpen(false)}
+            >
+              Cancel
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal
+        open={deleteTarget !== null}
+        onOpenChange={(o) => {
+          if (!o && !deleteBusy) setDeleteTarget(null);
+        }}
+        title="Delete persistent profile"
+        description={
+          deleteTarget
+            ? `Remove ${deleteTarget.file_path} for ${deleteTarget.interface}. Automatically reverts in ${deleteRollbackSeconds}s if unconfirmed.`
+            : ""
+        }
+      >
+        <div className="stack">
+          {deleteError && (
+            <Notice kind="error">
+              <span role="alert">{deleteError}</span>
+            </Notice>
+          )}
+          <Notice kind="warning">
+            Removing this managed drop-in will re-apply the network backend and
+            may interrupt active connections until confirmed or automatically
+            rolled back.
+          </Notice>
+          <div>
+            <label htmlFor={deleteRollbackId}>Rollback timer</label>
+            <select
+              id={deleteRollbackId}
+              value={deleteRollbackSeconds}
+              onChange={(e) => setDeleteRollbackSeconds(Number(e.target.value))}
+              disabled={deleteBusy}
+            >
+              {ROLLBACK_OPTIONS.map((sec) => (
+                <option key={sec} value={sec}>
+                  {sec}s
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="row-actions">
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={deleteBusy}
+              onClick={() => void handleDeleteProfile()}
+            >
+              {deleteBusy ? "Deleting…" : "Delete with rollback"}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={deleteBusy}
+              onClick={() => setDeleteTarget(null)}
             >
               Cancel
             </Button>

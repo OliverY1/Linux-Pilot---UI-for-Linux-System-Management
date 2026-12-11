@@ -11,7 +11,7 @@
 //! the helper sandbox to restore the exact pre-change state.
 use linuxpilot_shared::{
     DEFAULT_ROLLBACK_SECONDS, MAX_ROLLBACK_SECONDS, MIN_ROLLBACK_SECONDS, PendingRollback,
-    RollbackDomain, valid_rollback_id,
+    PersistentNetworkBackend, RollbackDomain, valid_rollback_id,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -52,6 +52,13 @@ pub enum RollbackPayload {
         mtu: u32,
         addresses: Vec<String>,
         routes: Vec<crate::network::SavedRoute>,
+    },
+    NetworkProfile {
+        backend: PersistentNetworkBackend,
+        interface: String,
+        path: String,
+        previous_content: Option<String>,
+        mode: u32,
     },
 }
 
@@ -352,6 +359,22 @@ pub async fn execute_restore(payload: &RollbackPayload) -> anyhow::Result<()> {
             addresses,
             routes,
         } => crate::network::restore(interface, *was_up, *mtu, addresses, routes).await,
+        RollbackPayload::NetworkProfile {
+            backend,
+            interface,
+            path,
+            previous_content,
+            mode,
+        } => {
+            crate::network_profiles::restore(
+                *backend,
+                interface,
+                path,
+                previous_content.as_deref(),
+                *mode,
+            )
+            .await
+        }
     }
 }
 
@@ -483,6 +506,83 @@ mod tests {
                 "firewall",
                 "0123456789abcdef"
             ]
+        );
+
+        let profile_args = timer_args(
+            RollbackDomain::NetworkProfile,
+            "fedcba9876543210",
+            120,
+            Path::new("/usr/libexec/linuxpilot/linuxpilot-helper"),
+        );
+        assert!(profile_args.contains(&"--unit=linuxpilot-rollback-network-profile".to_string()));
+        assert!(profile_args.contains(&"--on-active=120s".to_string()));
+        assert_eq!(
+            &profile_args[profile_args.len() - 4..],
+            &[
+                "/usr/libexec/linuxpilot/linuxpilot-helper",
+                "--rollback",
+                "network_profile",
+                "fedcba9876543210"
+            ]
+        );
+    }
+
+    #[test]
+    fn network_profile_snapshot_roundtrips_with_previous_and_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("rollback");
+
+        let snap_some = RollbackSnapshot {
+            pending: PendingRollback {
+                id: "0123456789abcdef".into(),
+                domain: RollbackDomain::NetworkProfile,
+                summary: "Update persistent netplan profile for eth0".into(),
+                created_at: 2000,
+                deadline: 2060,
+                timeout_seconds: 60,
+            },
+            payload: RollbackPayload::NetworkProfile {
+                backend: PersistentNetworkBackend::Netplan,
+                interface: "eth0".into(),
+                path: "/etc/netplan/99-linuxpilot-eth0.yaml".into(),
+                previous_content: Some("network:\n  version: 2\n".into()),
+                mode: 0o600,
+            },
+        };
+        save_snapshot(&state_dir, &snap_some).unwrap();
+        let loaded = load_snapshot(&state_dir, RollbackDomain::NetworkProfile)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded, snap_some);
+
+        let snap_none = RollbackSnapshot {
+            pending: PendingRollback {
+                id: "abcdef0123456789".into(),
+                domain: RollbackDomain::NetworkProfile,
+                summary: "Create persistent systemd_networkd profile for ens3".into(),
+                created_at: 3000,
+                deadline: 3090,
+                timeout_seconds: 90,
+            },
+            payload: RollbackPayload::NetworkProfile {
+                backend: PersistentNetworkBackend::SystemdNetworkd,
+                interface: "ens3".into(),
+                path: "/etc/systemd/network/99-linuxpilot-ens3.network".into(),
+                previous_content: None,
+                mode: 0o644,
+            },
+        };
+        save_snapshot(&state_dir, &snap_none).unwrap();
+        let loaded_none = load_snapshot(&state_dir, RollbackDomain::NetworkProfile)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded_none, snap_none);
+
+        remove_snapshot(&state_dir, RollbackDomain::NetworkProfile).unwrap();
+        assert!(
+            load_snapshot(&state_dir, RollbackDomain::NetworkProfile)
+                .unwrap()
+                .is_none()
         );
     }
 }

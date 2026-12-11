@@ -1,12 +1,32 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { Download, RefreshCw, Save, Trash2 } from "lucide-react";
-import type { AclEntry, AclSubjectType, FileScope } from "../../types/api";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  Download,
+  History,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Trash2,
+} from "lucide-react";
+import type {
+  AclEntry,
+  AclSubjectType,
+  FileRevisionDetail,
+  FileRevisionMeta,
+  FileRevisionsResponse,
+  FileScope,
+} from "../../types/api";
 import { api, ApiError, mutate } from "../../services/api";
 import { Modal, useActions } from "../../components/dialog";
 import { Button } from "../../components/ui/button";
-import { Failure, Loading, Notice } from "../../components/common";
-import { basename, symbolic, validName } from "./model";
+import {
+  Badge,
+  Failure,
+  Loading,
+  Notice,
+  bytes,
+} from "../../components/common";
+import { basename, formatDate, symbolic, validName } from "./model";
 
 /* ---------- Text editor ---------- */
 
@@ -19,12 +39,16 @@ export function EditorDialog({
   target,
   scope,
   canWrite,
+  reloadKey = 0,
+  onHistory,
   onClose,
   onSaved,
 }: {
   target: EditorTarget | null;
   scope: FileScope;
   canWrite: boolean;
+  reloadKey?: number;
+  onHistory?: (target: { path: string; currentSha256?: string }) => void;
   onClose: () => void;
   onSaved: (path: string) => void;
 }) {
@@ -66,7 +90,7 @@ export function EditorDialog({
       setError("");
       setConflict(false);
     } else void load(target.path);
-  }, [target]);
+  }, [target, reloadKey]);
 
   async function save(e?: FormEvent) {
     e?.preventDefault();
@@ -196,6 +220,18 @@ export function EditorDialog({
               {dirty && " · modified"}
             </span>
             <div className="row-actions">
+              {scope === "managed" && !target.isNew && onHistory && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() =>
+                    onHistory({ path: target.path, currentSha256: sha256 })
+                  }
+                >
+                  <History size={16} />
+                  History
+                </Button>
+              )}
               <Button type="button" variant="outline" onClick={download}>
                 <Download size={16} />
                 Download
@@ -429,21 +465,304 @@ export function ReplaceDialog({
   );
 }
 
+/* ---------- Revision history (managed scope only) ---------- */
+
+export interface RevisionTarget {
+  path?: string;
+  dir?: string;
+  currentSha256?: string;
+}
+
+function actionTone(action: string): "good" | "warn" | "neutral" {
+  if (action === "delete") return "warn";
+  if (action === "restore") return "good";
+  return "neutral";
+}
+
+export function RevisionDialog({
+  target,
+  canWrite,
+  existingPaths,
+  onClose,
+  onRestored,
+}: {
+  target: RevisionTarget | null;
+  canWrite: boolean;
+  existingPaths?: Set<string>;
+  onClose: () => void;
+  onRestored: (path: string) => void;
+}) {
+  const client = useQueryClient();
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [restoreError, setRestoreError] = useState("");
+
+  const listQuery = useQuery({
+    queryKey: ["file-revisions", target?.path ?? null, target?.dir ?? null],
+    queryFn: () => {
+      const params = new URLSearchParams({ scope: "managed" });
+      if (target?.path) params.set("path", target.path);
+      else params.set("dir", target?.dir ?? ".");
+      return api<FileRevisionsResponse>(`/files/revisions?${params}`);
+    },
+    enabled: target !== null,
+    retry: false,
+  });
+
+  const revisions: FileRevisionMeta[] = listQuery.data?.revisions ?? [];
+
+  useEffect(() => {
+    setSelectedId(null);
+    setConfirming(false);
+    setRestoreError("");
+  }, [target]);
+
+  useEffect(() => {
+    if (!revisions.length) {
+      setSelectedId(null);
+      return;
+    }
+    if (selectedId === null || !revisions.some((r) => r.id === selectedId)) {
+      setSelectedId(revisions[0].id);
+    }
+  }, [revisions, selectedId]);
+
+  const detailQuery = useQuery({
+    queryKey: ["file-revision-detail", selectedId],
+    queryFn: () => api<FileRevisionDetail>(`/files/revisions/${selectedId}`),
+    enabled: target !== null && selectedId !== null,
+    retry: false,
+  });
+
+  async function restore(detail: FileRevisionDetail) {
+    if (!canWrite || busy) return;
+    setBusy(true);
+    setRestoreError("");
+    try {
+      let expectedSha256: string | undefined;
+      if (target?.currentSha256 && detail.path === target.path) {
+        expectedSha256 = target.currentSha256;
+      } else if (
+        detail.is_utf8 &&
+        (existingPaths?.has(detail.path) || (target?.path && !existingPaths))
+      ) {
+        try {
+          const current = await api<{ sha256?: string }>(
+            `/files/content?path=${encodeURIComponent(detail.path)}&scope=managed`,
+          );
+          if (current.sha256) expectedSha256 = current.sha256;
+        } catch {
+          // Target may not exist on disk (deleted) or may not be UTF-8 text.
+        }
+      }
+      await mutate(`/files/revisions/${detail.id}/restore`, {
+        confirmed: true,
+        ...(expectedSha256 ? { expected_sha256: expectedSha256 } : {}),
+      });
+      await client.invalidateQueries({ queryKey: ["files"] });
+      await client.invalidateQueries({ queryKey: ["file-revisions"] });
+      await client.invalidateQueries({ queryKey: ["file-preview"] });
+      setConfirming(false);
+      onRestored(detail.path);
+      onClose();
+    } catch (err) {
+      setRestoreError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const title = target?.path
+    ? `Revision history: ${basename(target.path)}`
+    : target?.dir !== undefined
+      ? `Folder revisions: ${describeFolder(target.dir)}`
+      : "Revision history";
+  const description = target?.path
+    ? `/${target.path} — Automatic snapshots captured before edits, overwrites, deletions, and restores (up to 10 revisions per file, ≤ 1 MiB).`
+    : `Recent file snapshots under ${describeFolder(target?.dir ?? ".")}, including deleted files so they can be inspected and restored.`;
+
+  const detail = detailQuery.data;
+  const targetExists = detail
+    ? (existingPaths?.has(detail.path) ?? Boolean(target?.path))
+    : false;
+
+  return (
+    <Modal
+      wide
+      open={target !== null}
+      onOpenChange={(open) => !open && !busy && onClose()}
+      title={title}
+      description={description}
+    >
+      {target &&
+        (listQuery.isPending ? (
+          <Loading />
+        ) : listQuery.error ? (
+          <Failure
+            error={listQuery.error}
+            retry={() => void listQuery.refetch()}
+          />
+        ) : revisions.length === 0 ? (
+          <Notice>
+            No revisions recorded yet. Snapshots are saved automatically before
+            files ≤ 1 MiB are edited, overwritten, deleted, or restored in the
+            managed directory.
+          </Notice>
+        ) : (
+          <div className="fm-editor">
+            {restoreError && <Notice kind="error">{restoreError}</Notice>}
+            <ul className="package-list" aria-label="File revisions">
+              {revisions.map((rev) => {
+                const active = rev.id === selectedId;
+                return (
+                  <li key={rev.id}>
+                    <button
+                      type="button"
+                      className="text-button"
+                      aria-pressed={active}
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        gap: "8px",
+                        width: "100%",
+                        fontWeight: active ? 600 : 400,
+                      }}
+                      onClick={() => {
+                        setSelectedId(rev.id);
+                        setConfirming(false);
+                        setRestoreError("");
+                      }}
+                    >
+                      <code>/{rev.path}</code>
+                      <Badge tone={actionTone(rev.action)}>{rev.action}</Badge>
+                      <span>{formatDate(rev.created_at)}</span>
+                      <span className="muted">by {rev.actor}</span>
+                      <span className="muted">{bytes(rev.size)}</span>
+                      <code className="muted">{rev.sha256.slice(0, 12)}</code>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+
+            {selectedId !== null &&
+              (detailQuery.isPending ? (
+                <Loading />
+              ) : detailQuery.error ? (
+                <Failure
+                  error={detailQuery.error}
+                  retry={() => void detailQuery.refetch()}
+                />
+              ) : (
+                detail && (
+                  <>
+                    <dl className="fm-preview-facts">
+                      <dt>Path</dt>
+                      <dd>
+                        <code>/{detail.path}</code>
+                      </dd>
+                      <dt>Captured</dt>
+                      <dd>
+                        {formatDate(detail.created_at)} by {detail.actor} (
+                        {detail.action})
+                      </dd>
+                      <dt>SHA-256</dt>
+                      <dd>
+                        <code>{detail.sha256}</code>
+                      </dd>
+                    </dl>
+                    {detail.is_utf8 && detail.content != null ? (
+                      <pre
+                        className="fm-preview-text"
+                        aria-label="Revision content"
+                      >
+                        {detail.content}
+                      </pre>
+                    ) : (
+                      <Notice>
+                        Binary content ({bytes(detail.size)}): inline text
+                        preview is unavailable, but this revision can still be
+                        restored.
+                      </Notice>
+                    )}
+                    {canWrite &&
+                      (confirming ? (
+                        <Notice kind="warning">
+                          <strong>Restore /{detail.path}?</strong>
+                          <p>
+                            {targetExists
+                              ? "This replaces the current file on disk and records its current contents as a new restore snapshot."
+                              : "This recreates the deleted file at its original managed path."}
+                          </p>
+                          <div className="form-actions">
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              disabled={busy}
+                              onClick={() => setConfirming(false)}
+                            >
+                              Cancel
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="destructive"
+                              size="sm"
+                              disabled={busy}
+                              onClick={() => void restore(detail)}
+                            >
+                              <RotateCcw size={14} />
+                              {busy ? "Restoring…" : "Confirm restore"}
+                            </Button>
+                          </div>
+                        </Notice>
+                      ) : (
+                        <div className="form-actions">
+                          <Button
+                            type="button"
+                            onClick={() => {
+                              setRestoreError("");
+                              setConfirming(true);
+                            }}
+                          >
+                            <RotateCcw size={15} />
+                            Restore this version
+                          </Button>
+                        </div>
+                      ))}
+                  </>
+                )
+              ))}
+          </div>
+        ))}
+    </Modal>
+  );
+}
+
 /* ---------- Mode, owner and ACL (privileged, through the helper) ---------- */
 
 export function ModeDialog({
   target,
+  scope = "managed",
   onClose,
 }: {
-  target: { path: string; mode: number } | null;
+  target: { path: string; mode: number; isDirectory?: boolean } | null;
+  scope?: FileScope;
   onClose: () => void;
 }) {
   const { confirm } = useActions();
   const [mode, setMode] = useState(0);
+  const [recursive, setRecursive] = useState(false);
   useEffect(() => {
-    if (target) setMode(target.mode);
-  }, [target]);
+    if (target) {
+      setMode(target.mode);
+      setRecursive(scope === "managed" && Boolean(target.isDirectory));
+    }
+  }, [target, scope]);
   const octal = mode.toString(8).padStart(4, "0");
+  const applyRecursive = scope === "managed" && recursive;
   return (
     <Modal
       open={target !== null}
@@ -483,17 +802,38 @@ export function ModeDialog({
             <code>{octal}</code>
             <code>{symbolic(octal)}</code>
           </p>
+          {scope === "managed" && (
+            <label className="checkbox">
+              <input
+                type="checkbox"
+                checked={recursive}
+                onChange={(e) => setRecursive(e.target.checked)}
+              />
+              Apply recursively to all contained files and subdirectories
+            </label>
+          )}
           <Notice>
-            Others can never get write access. Ownership is unchanged.
+            {applyRecursive
+              ? "Bounded recursive mode: traverses up to 2,000 entries (max depth 32) and refuses symlinks, hardlinks, setuid/setgid, and world-write. Subdirectories keep +x where read is granted."
+              : "Others can never get write access. Ownership is unchanged."}
           </Notice>
           <Button
             onClick={() => {
               onClose();
               confirm({
-                operation: { operation: "chmod", path: target.path, mode },
-                title: "Change file permissions",
+                operation: {
+                  operation: "chmod",
+                  path: target.path,
+                  mode,
+                  ...(applyRecursive ? { recursive: true } : {}),
+                },
+                title: applyRecursive
+                  ? "Change permissions recursively"
+                  : "Change file permissions",
                 target: target.path,
-                consequences: `Set mode to ${octal} (${symbolic(octal)}). This can remove access or expose file content to other accounts.`,
+                consequences: applyRecursive
+                  ? `Set mode to ${octal} (${symbolic(octal)}) recursively across /${target.path} (max 2,000 entries, depth 32; symlinks/hardlinks/world-write refused; directories derive +x for read-permitted roles).`
+                  : `Set mode to ${octal} (${symbolic(octal)}). This can remove access or expose file content to other accounts.`,
               });
             }}
           >
@@ -507,19 +847,29 @@ export function ModeDialog({
 
 export function OwnerDialog({
   target,
+  scope = "managed",
   onClose,
 }: {
-  target: { path: string; uid: number; gid: number } | null;
+  target: {
+    path: string;
+    uid: number;
+    gid: number;
+    isDirectory?: boolean;
+  } | null;
+  scope?: FileScope;
   onClose: () => void;
 }) {
   const { confirm } = useActions();
   const [uid, setUid] = useState(0),
-    [gid, setGid] = useState(0);
+    [gid, setGid] = useState(0),
+    [recursive, setRecursive] = useState(false);
   useEffect(() => {
     if (!target) return;
     setUid(target.uid);
     setGid(target.gid);
-  }, [target]);
+    setRecursive(scope === "managed" && Boolean(target.isDirectory));
+  }, [target, scope]);
+  const applyRecursive = scope === "managed" && recursive;
   return (
     <Modal
       open={target !== null}
@@ -533,16 +883,27 @@ export function OwnerDialog({
             e.preventDefault();
             onClose();
             confirm({
-              operation: { operation: "chown", path: target.path, uid, gid },
-              title: "Change file ownership",
+              operation: {
+                operation: "chown",
+                path: target.path,
+                uid,
+                gid,
+                ...(applyRecursive ? { recursive: true } : {}),
+              },
+              title: applyRecursive
+                ? "Change ownership recursively"
+                : "Change file ownership",
               target: target.path,
-              consequences: `Assign UID ${uid} and GID ${gid}. The helper allows only the API account or existing regular non-privileged UIDs/GIDs.`,
+              consequences: applyRecursive
+                ? `Assign UID ${uid} and GID ${gid} recursively across /${target.path} (max 2,000 entries, depth 32; symlinks, hardlinks, setuid/setgid, and privileged UIDs/GIDs are refused).`
+                : `Assign UID ${uid} and GID ${gid}. The helper allows only the API account or existing regular non-privileged UIDs/GIDs.`,
             });
           }}
         >
           <Notice>
-            A file owned by someone other than the LinuxPilot service may no
-            longer be editable here.
+            {applyRecursive
+              ? "Bounded recursive ownership: traverses up to 2,000 entries (max depth 32) and refuses symlinks, hardlinks, and setuid/setgid entries. Files owned by another account may no longer be editable here."
+              : "A file owned by someone other than the LinuxPilot service may no longer be editable here."}
           </Notice>
           <label>
             Owner UID
@@ -566,6 +927,16 @@ export function OwnerDialog({
               onChange={(e) => setGid(Number(e.target.value))}
             />
           </label>
+          {scope === "managed" && (
+            <label className="checkbox">
+              <input
+                type="checkbox"
+                checked={recursive}
+                onChange={(e) => setRecursive(e.target.checked)}
+              />
+              Apply recursively to all contained files and subdirectories
+            </label>
+          )}
           <Button>Review change</Button>
         </form>
       )}
@@ -575,20 +946,25 @@ export function OwnerDialog({
 
 export function AclDialog({
   path,
+  isDirectory = false,
+  scope = "managed",
   onClose,
 }: {
   path: string | null;
+  isDirectory?: boolean;
+  scope?: FileScope;
   onClose: () => void;
 }) {
   const { confirm } = useActions();
   const [entries, setEntries] = useState<AclEntry[]>([]),
     [subjectType, setSubjectType] = useState<"user" | "group">("user"),
-    [subjectName, setSubjectName] = useState("");
+    [subjectName, setSubjectName] = useState(""),
+    [recursive, setRecursive] = useState(false);
   const q = useQuery({
     queryKey: ["file-acl", path],
     queryFn: () =>
       api<{ path: string; entries: AclEntry[] }>(
-        `/files/acl?path=${encodeURIComponent(path!)}`,
+        `/files/acl?path=${encodeURIComponent(path!)}&scope=managed`,
       ),
     enabled: path !== null,
     retry: false,
@@ -596,7 +972,11 @@ export function AclDialog({
   useEffect(() => {
     if (q.data) setEntries(q.data.entries);
   }, [q.data]);
-  useEffect(() => setSubjectName(""), [path]);
+  useEffect(() => {
+    setSubjectName("");
+    setRecursive(scope === "managed" && Boolean(isDirectory));
+  }, [path, isDirectory, scope]);
+  const applyRecursive = scope === "managed" && recursive;
   return (
     <Modal
       open={path !== null}
@@ -637,10 +1017,19 @@ export function AclDialog({
                 });
               onClose();
               confirm({
-                operation: { operation: "set_acl", path, entries: normalized },
-                title: "Update POSIX ACL",
+                operation: {
+                  operation: "set_acl",
+                  path,
+                  entries: normalized,
+                  ...(applyRecursive ? { recursive: true } : {}),
+                },
+                title: applyRecursive
+                  ? "Update POSIX ACL recursively"
+                  : "Update POSIX ACL",
                 target: path,
-                consequences: `Apply ${normalized.length} POSIX ACL entries via setfacl. Named subjects must be existing non-privileged regular users/groups.`,
+                consequences: applyRecursive
+                  ? `Apply ${normalized.length} POSIX ACL entries recursively across /${path} (max 2,000 entries, depth 32; symlinks, hardlinks, and world-write refused). Directory ACL entries with read automatically receive +x for traversal.`
+                  : `Apply ${normalized.length} POSIX ACL entries via setfacl. Named subjects must be existing non-privileged regular users/groups.`,
               });
             }}
           >
@@ -753,6 +1142,24 @@ export function AclDialog({
                 Add entry
               </Button>
             </div>
+            {scope === "managed" && (
+              <label className="checkbox">
+                <input
+                  type="checkbox"
+                  checked={recursive}
+                  onChange={(e) => setRecursive(e.target.checked)}
+                />
+                Apply recursively to all contained files and subdirectories
+              </label>
+            )}
+            {applyRecursive && (
+              <Notice>
+                Bounded recursive ACL: traverses up to 2,000 entries (max depth
+                32) and refuses symlinks, hardlinks, setuid/setgid, and
+                world-write. Directory ACL entries with read automatically get
+                +x so subdirectories remain traversable.
+              </Notice>
+            )}
             <Button type="submit">Review ACL change</Button>
           </form>
         ))}

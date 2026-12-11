@@ -21,7 +21,7 @@ Manage Debian, Ubuntu, and Raspberry Pi OS servers from your browser—without c
 ![LinuxPilot Overview with administrative access, live WebSocket telemetry, and server health summary](docs/screenshots/overview.png)
 
 > [!NOTE]
-> **Active development release (`0.11.1`):** LinuxPilot is a security-sensitive server administration tool and has not yet undergone an independent security audit or full disposable-VM distribution test matrix. Keep access private over an SSH tunnel, VPN, or TLS reverse proxy, and review [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) before installing.
+> **Active development release (`0.14.0`):** LinuxPilot is a security-sensitive server administration tool and has not yet undergone an independent security audit or full disposable-VM distribution test matrix. Keep access private over an SSH tunnel, VPN, or TLS reverse proxy, and review [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) before installing.
 
 ---
 
@@ -29,7 +29,7 @@ Manage Debian, Ubuntu, and Raspberry Pi OS servers from your browser—without c
 
 - **Privilege-separated by design** — The web and WebSocket server (`linuxpilot`) runs as an unprivileged system user with an empty Linux capability set. Only the separate root helper (`linuxpilot-helper`) validates live administrative tokens over a `SO_PEERCRED`-checked Unix socket and executes fixed, typed allowlisted operations—never arbitrary shell strings.
 - **Real Linux identity + 2FA** — Sign in with existing Linux accounts via PAM, optionally protected by RFC 6238 TOTP authenticator codes and single-use recovery codes. Everyone starts with limited read-only access; members of `sudo` elevate explicitly with a password prompt.
-- **Dead-man's-switch rollback** — Connectivity-sensitive mutations (UFW firewall, OpenSSH overrides, and runtime `iproute2` network changes) snapshot pre-change state and arm a transient systemd rollback timer (30–300 s) that restores the previous state automatically if you lose access before confirming.
+- **Dead-man's-switch rollback** — Connectivity-sensitive mutations (UFW firewall, OpenSSH overrides, runtime `iproute2` network changes, and persistent `netplan`/`systemd-networkd`/`ifupdown` drop-ins) snapshot pre-change state and arm a transient systemd rollback timer (30–300 s) that restores the previous state automatically if you lose access before confirming.
 - **Single-host, zero runtime bloat** — Compiled Rust binaries serve the static React bundle directly from disk. No cloud service, Docker daemon, Python runtime, or Node.js process is required in production.
 
 ---
@@ -40,11 +40,11 @@ Manage Debian, Ubuntu, and Raspberry Pi OS servers from your browser—without c
 | :--- | :--- |
 | **Access & Security** | PAM Linux sign-in, explicit `sudo` elevation, RFC 6238 TOTP 2FA with SVG QR provisioning & 8 single-use recovery codes, HttpOnly `SameSite=Strict` sessions, CSRF/Origin enforcement, SHA-256 hash-chained audit verification (`/audit/verify`), chronological NDJSON export (`/audit/export`), optional append-only JSONL & `/dev/log` syslog external audit sinks. |
 | **Monitoring & Logs** | Unified `sysinfo` collector over authenticated WebSockets (`/ws/metrics`), historical SQLite charts (CPU, per-core usage, RAM, swap, disk, network throughput, load, hardware sensors), process table & `pidfd`-pinned signaling, cursor-paginated `journalctl` viewer with live WebSocket streaming (`/ws/logs`), real-time job progress streaming (`/ws/jobs`). |
-| **Network, Firewall & SSH** | Rollback-guarded runtime `iproute2` interface state, MTU, IPv4/IPv6 CIDR addresses, and static routes (loopback/link-local/kernel-route protected, persistence backend detection); rollback-guarded UFW rules, defaults & logging; rollback-guarded OpenSSH drop-in overrides (`/etc/ssh/sshd_config.d/00-linuxpilot.conf`) validated with `sshd -t` and Ubuntu 24.04+ `ssh.socket` detection. |
-| **Packages, Storage & Docker** | APT refresh, upgrade, install, remove, purge, and `dpkg --configure -a` executed in restart-surviving transient systemd units with mandatory `apt-get -s` preview & protected-package guards; third-party APT `.list`/`.sources` toggling & GPG diagnostics; hierarchical `lsblk` tree, SMART disk health (`smartctl`), `/etc/fstab` & mount/unmount/TRIM actions; helper-backed Docker inventory, bounded logs, and opt-in container control (`docker_management = false` by default). |
-| **Files, Terminal & Automation** | Keyboard-first [File Manager](docs/file-manager.md) (Columns/Icons/List views, fuzzy filter, preview pane, drag-and-drop, SHA-256 conflict-checked editor) supporting both your Linux home directory (privilege-dropped worker) and the confined managed root, plus mode/owner/POSIX ACL editors; restricted non-root browser PTY terminal (`@xterm/xterm`, native Rust POSIX PTY, idle timeouts, zero keystroke logging); hardened non-root `linuxpilot-job-*` systemd timers; OpenAPI 3.1.0 spec (`/api/v1/openapi.json`) & validated configuration backup/restore. |
+| **Network, Firewall & SSH** | Rollback-guarded runtime `iproute2` interface state, MTU, IPv4/IPv6 CIDR addresses, and static routes (loopback/link-local/kernel-route protected, persistence backend detection); rollback-guarded persistent `netplan`, `systemd-networkd`, and `ifupdown` drop-in authoring (`99-linuxpilot-*`) with config/diff preview; rollback-guarded UFW rules, defaults & logging; rollback-guarded OpenSSH drop-in overrides (`/etc/ssh/sshd_config.d/00-linuxpilot.conf`) validated with `sshd -t` and Ubuntu 24.04+ `ssh.socket` detection. |
+| **Packages, Storage & Docker** | APT refresh, upgrade, install, remove, purge, and `dpkg --configure -a` executed in restart-surviving transient systemd units with mandatory `apt-get -s` preview & protected-package guards; `apt-mark` package holds (`hold`/`unhold`) & validated `99linuxpilot-unattended-upgrades` configuration; third-party APT `.list`/`.sources` toggling & GPG diagnostics; hierarchical `lsblk` tree, SMART disk health (`smartctl`), `/etc/fstab` & mount/unmount/TRIM actions; helper-backed Docker inventory, bounded logs, and opt-in container control (`docker_management = false` by default). |
+| **Files, Terminal & Automation** | Keyboard-first [File Manager](docs/file-manager.md) (Columns/Icons/List views, fuzzy filter, preview pane, drag-and-drop, SHA-256 conflict-checked editor) supporting both your Linux home directory (privilege-dropped worker) and the confined managed root, with automatic `managed`-scope file revision history (`<= 1 MiB`, 10/path, 64 MiB cap) and single-file/bounded recursive mode, owner & POSIX ACL editors; restricted non-root browser PTY terminal (`@xterm/xterm`, native Rust POSIX PTY, idle timeouts, zero keystroke logging); hardened non-root `linuxpilot-job-*` systemd timers; OpenAPI 3.1.0 spec (`/api/v1/openapi.json`) & validated configuration backup/restore. |
 
-> **Current limits:** Persistent netplan/NetworkManager profile authoring, recursive POSIX ACLs, and OS home-directory moves are intentionally not enabled yet. See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) for the exact scope and verification matrix.
+> **Current limits:** Persistent NetworkManager connection authoring, OS home-directory moves, and validated sudo policies are intentionally not enabled yet. See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) for the exact scope and verification matrix.
 
 ---
 
@@ -100,7 +100,7 @@ cargo build --release --workspace --locked
 scripts/build-deb.sh
 
 # Install the generated package from target/packages/
-sudo scripts/install.sh target/packages/linuxpilot_0.11.1_amd64.deb
+sudo scripts/install.sh target/packages/linuxpilot_0.14.0_amd64.deb
 ```
 
 ### Access securely
@@ -119,6 +119,9 @@ Open `http://127.0.0.1:8080`, sign in with your Linux account, click **Limited a
 
 | Version | Highlights |
 | :--- | :--- |
+| **0.14.0** | Confined `managed`-scope file revision history & restore (`0007_file_revisions.sql`, `<= 1 MiB`, 10/path, 64 MiB cap), directory POSIX ACL inspection, and step-by-step `O_NOFOLLOW` bounded recursive `chmod`, `chown`, and batched `set_acl`. |
+| **0.13.0** | Rollback-guarded persistent network profile authoring (`netplan`, `systemd-networkd`, `ifupdown`) via `99-linuxpilot-*` drop-ins, live config/diff preview (`/network/profiles/preview`), and transient `systemd-run` apply/restore. |
+| **0.12.0** | Held Debian package management (`apt-mark hold`/`unhold`, `/packages/holds`) and `unattended-upgrades` drop-in configuration (`/etc/apt/apt.conf.d/99linuxpilot-unattended-upgrades`) verified via `apt-config dump`. |
 | **0.11.1** | Maintenance & security hardening: SQLite `BEGIN IMMEDIATE` audit write fix, ISO/IEC 18004 QR format-bit fix, strict TOTP rate limit & deleted-user 2FA/session purge, `/ws/jobs` revalidation fix, and NIC carrier rollback retries. |
 | **0.11.0** | Real-time job progress WebSocket streaming (`/ws/jobs`), SHA-256 hash-chained audit verification (`/audit/verify`), chronological NDJSON audit export (`/audit/export`), and optional append-only JSONL / `/dev/log` syslog sinks. |
 | **0.10.0** | Rollback-guarded runtime `iproute2` network configuration (interfaces, MTU, IPv4/IPv6 CIDR addresses, static routes) with loopback/link-local protection and persistence backend detection. |

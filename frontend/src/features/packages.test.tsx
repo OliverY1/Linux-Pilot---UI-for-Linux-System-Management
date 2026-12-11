@@ -7,8 +7,10 @@ import type {
   AptSource,
   Auth,
   OperationJob,
+  PackageHoldsResponse,
   PackagePreview,
   PackageUpdates,
+  UnattendedUpgradesStatus,
 } from "../types/api";
 import { Packages, diagnoseAptOutput, parseNames } from "./packages";
 
@@ -78,17 +80,52 @@ const SOURCES: AptSource[] = [
   },
 ];
 
+const HOLDS: PackageHoldsResponse = {
+  holds: ["linux-image-generic"],
+  installed: true,
+  management: true,
+};
+
+const UNATTENDED: UnattendedUpgradesStatus = {
+  installed: true,
+  enabled: true,
+  managed_file: "/etc/apt/apt.conf.d/99linuxpilot-unattended-upgrades",
+  managed_exists: true,
+  config: {
+    enabled: true,
+    origins_mode: "security_only",
+    auto_reboot: true,
+    auto_reboot_time: "03:30",
+    remove_unused_dependencies: true,
+    remove_unused_kernel_packages: false,
+    autoclean_interval_days: 7,
+  },
+  timer_active: true,
+  management: true,
+  reason: null,
+  effective_summary: [
+    "Automatic upgrades enabled",
+    "Origins: security updates only",
+  ],
+};
+
 function setup({
   permissions = ["packages.read", "packages.manage"],
   updates = UPDATES,
   preview = PREVIEW,
   sources = SOURCES,
+  holds = HOLDS,
+  unattended = UNATTENDED,
+  installedPackages = [{ name: "bash", version: "5.2", status: "installed" }],
   failedOutput,
 }: {
   permissions?: string[];
   updates?: PackageUpdates;
   preview?: PackagePreview;
   sources?: AptSource[];
+  holds?: PackageHoldsResponse;
+  unattended?: UnattendedUpgradesStatus;
+  installedPackages?: { name: string; version: string; status: string }[];
   failedOutput?: string;
 } = {}) {
   let polls = 0;
@@ -97,12 +134,22 @@ function setup({
     if (path === "/packages/updates") return updates as never;
     if (path === "/packages/sources")
       return { sources, management: updates.management } as never;
+    if (path === "/packages/holds") return holds as never;
+    if (path === "/packages/unattended-upgrades") return unattended as never;
     if (path.startsWith("/packages?"))
       return {
-        packages: [{ name: "bash", version: "5.2", status: "installed" }],
-        total: 1,
+        packages: installedPackages,
+        total: installedPackages.length,
         limit: 500,
       } as never;
+    if (path.startsWith("/packages/")) {
+      const pkg = decodeURIComponent(path.slice("/packages/".length));
+      return {
+        package: pkg,
+        version: "5.2",
+        status: "install ok installed",
+      } as never;
+    }
     if (path === "/jobs/job-fail") {
       return {
         id: "job-fail",
@@ -224,9 +271,18 @@ describe("packages", () => {
 
   it("offers to finish an interrupted dpkg run", async () => {
     const { mutate } = setup({ updates: { ...UPDATES, interrupted: true } });
-    fireEvent.click(
-      await screen.findByRole("button", { name: /Finish it now/ }),
-    );
+    const repairTrigger = await screen.findByRole("button", {
+      name: /Finish it now/,
+    });
+    expect(
+      screen.getAllByRole("heading", { name: /Held packages/ }),
+    ).toHaveLength(1);
+    expect(
+      screen.getAllByRole("heading", {
+        name: /Automatic updates \(unattended-upgrades\)/,
+      }),
+    ).toHaveLength(1);
+    fireEvent.click(repairTrigger);
     fireEvent.click(screen.getByRole("button", { name: "Repair" }));
     await waitFor(() =>
       expect(mutate).toHaveBeenCalledWith(
@@ -288,5 +344,169 @@ describe("packages", () => {
         timeout: 4000,
       }),
     ).toBeInTheDocument();
+  });
+
+  it("lists held packages, shows Held badge on installed packages, and holds/unholds via confirmation modal", async () => {
+    const { mutate } = setup({
+      holds: {
+        holds: ["bash"],
+        installed: true,
+        management: true,
+      },
+      installedPackages: [
+        { name: "bash", version: "5.2", status: "installed" },
+        { name: "nginx", version: "1.24", status: "installed" },
+      ],
+    });
+
+    expect(
+      await screen.findByRole("list", { name: "Held packages" }),
+    ).toHaveTextContent("bash");
+    expect(screen.getAllByText("Held").length).toBeGreaterThanOrEqual(2);
+
+    fireEvent.change(screen.getByLabelText("Package to hold"), {
+      target: { value: "nginx" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Hold package" }));
+    expect(await screen.findByText("Hold nginx")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm hold" }));
+
+    await waitFor(() =>
+      expect(mutate).toHaveBeenCalledWith("/operations", {
+        operation: {
+          operation: "set_package_hold",
+          package: "nginx",
+          hold: true,
+        },
+        confirmed: true,
+      }),
+    );
+
+    const unholdButtons = screen.getAllByRole("button", { name: "Unhold" });
+    fireEvent.click(unholdButtons[0]);
+    expect(await screen.findByText("Unhold bash")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm unhold" }));
+
+    await waitFor(() =>
+      expect(mutate).toHaveBeenCalledWith("/operations", {
+        operation: {
+          operation: "set_package_hold",
+          package: "bash",
+          hold: false,
+        },
+        confirmed: true,
+      }),
+    );
+  });
+
+  it("hides hold and unattended-upgrades mutation controls in read-only mode", async () => {
+    const { mutate } = setup({
+      permissions: ["packages.read"],
+      holds: {
+        holds: ["curl"],
+        installed: true,
+        management: true,
+      },
+    });
+
+    expect(
+      await screen.findByRole("list", { name: "Held packages" }),
+    ).toHaveTextContent("curl");
+    expect(screen.queryByLabelText("Package to hold")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Hold package" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Unhold" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /Save automatic updates/ }),
+    ).toBeNull();
+    expect(screen.getByLabelText("Enable automatic updates")).toBeDisabled();
+    expect(mutate).not.toHaveBeenCalled();
+  });
+
+  it("shows an unavailable notice when unattended-upgrades is not installed", async () => {
+    setup({
+      unattended: {
+        ...UNATTENDED,
+        installed: false,
+        enabled: false,
+        timer_active: false,
+        reason:
+          "unattended-upgrades is not installed on this host (/usr/bin/unattended-upgrade missing).",
+      },
+    });
+
+    expect(
+      await screen.findByText(/unattended-upgrades is not installed/),
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText("Enable automatic updates")).toBeNull();
+  });
+
+  it("normalizes blank auto_reboot_time to null and confirms configure_unattended_upgrades", async () => {
+    const { mutate } = setup();
+
+    expect(
+      await screen.findByText("apt-daily-upgrade.timer active"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("/etc/apt/apt.conf.d/99linuxpilot-unattended-upgrades"),
+    ).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Allowed origins"), {
+      target: { value: "all_updates" },
+    });
+    fireEvent.click(screen.getByLabelText("Remove unused kernel packages"));
+    fireEvent.change(screen.getByLabelText("Autoclean interval (days)"), {
+      target: { value: "14" },
+    });
+    fireEvent.change(screen.getByLabelText("Automatic reboot time (HH:MM)"), {
+      target: { value: "   " },
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Save automatic updates/ }),
+    );
+    expect(
+      await screen.findByText("Save automatic updates configuration"),
+    ).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Apply configuration" }),
+    );
+
+    await waitFor(() =>
+      expect(mutate).toHaveBeenCalledWith("/operations", {
+        operation: {
+          operation: "configure_unattended_upgrades",
+          config: {
+            enabled: true,
+            origins_mode: "all_updates",
+            auto_reboot: true,
+            auto_reboot_time: null,
+            remove_unused_dependencies: true,
+            remove_unused_kernel_packages: true,
+            autoclean_interval_days: 14,
+          },
+        },
+        confirmed: true,
+      }),
+    );
+  });
+
+  it("handles partial holds and unattended-upgrades mocks without throwing and supports holding from package details", async () => {
+    const { mutate } = setup({
+      holds: {} as PackageHoldsResponse,
+      unattended: {} as UnattendedUpgradesStatus,
+    });
+
+    expect(
+      await screen.findByText("No packages are currently held."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Automatic update status is unavailable."),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "bash" }));
+    expect(await screen.findByText("install ok installed")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Hold…" })).toBeNull();
+    expect(mutate).not.toHaveBeenCalled();
   });
 });

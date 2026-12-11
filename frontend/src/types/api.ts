@@ -228,15 +228,35 @@ export type Operation =
       start_time: number;
       signal: "terminate" | "kill" | "hangup";
     }
-  | { operation: "chmod"; path: string; mode: number }
-  | { operation: "chown"; path: string; uid: number; gid: number }
-  | { operation: "set_acl"; path: string; entries: AclEntry[] }
+  | { operation: "chmod"; path: string; mode: number; recursive?: boolean }
+  | {
+      operation: "chown";
+      path: string;
+      uid: number;
+      gid: number;
+      recursive?: boolean;
+    }
+  | {
+      operation: "set_acl";
+      path: string;
+      entries: AclEntry[];
+      recursive?: boolean;
+    }
   | {
       operation: "packages";
       action: PackageAction;
       packages: string[];
       /** Removals the administrator saw in the preview; nothing else may go. */
       allow_removals: string[];
+    }
+  | {
+      operation: "set_package_hold";
+      package: string;
+      hold: boolean;
+    }
+  | {
+      operation: "configure_unattended_upgrades";
+      config: UnattendedUpgradesConfig;
     }
   | {
       operation: "set_apt_source";
@@ -261,6 +281,12 @@ export type Operation =
   | {
       operation: "network";
       change: NetworkChange;
+      rollback_seconds?: number;
+    }
+  | {
+      operation: "network_profile";
+      profile: NetworkProfileSpec;
+      delete?: boolean;
       rollback_seconds?: number;
     }
   | {
@@ -373,7 +399,65 @@ export interface SchedulerStatus {
   management: boolean;
   helper_available?: boolean;
 }
-export type RollbackDomain = "firewall" | "ssh" | "network";
+export interface FileRevisionMeta {
+  id: number;
+  path: string;
+  sha256: string;
+  size: number;
+  actor: string;
+  action: string;
+  created_at: number;
+}
+export interface FileRevisionDetail extends FileRevisionMeta {
+  is_utf8: boolean;
+  content?: string | null;
+}
+export interface FileRevisionsResponse {
+  path?: string | null;
+  dir?: string | null;
+  revisions: FileRevisionMeta[];
+}
+export type RollbackDomain = "firewall" | "ssh" | "network" | "network_profile";
+export type PersistentNetworkBackend =
+  "netplan" | "systemd_networkd" | "ifupdown" | "network_manager" | "unknown";
+export interface NetworkProfileSpec {
+  interface: string;
+  dhcp4: boolean;
+  dhcp6: boolean;
+  addresses: string[];
+  gateway4?: string | null;
+  gateway6?: string | null;
+  nameservers: string[];
+  search_domains: string[];
+  mtu?: number | null;
+}
+export interface ManagedNetworkProfile {
+  interface: string;
+  backend: PersistentNetworkBackend;
+  file_path: string;
+  content: string;
+  spec?: NetworkProfileSpec | null;
+}
+export interface NetworkProfilesResponse {
+  backend: PersistentNetworkBackend;
+  writable_persistence: boolean;
+  unsupported_reason?: string | null;
+  managed_dir?: string | null;
+  profiles: ManagedNetworkProfile[];
+  management: boolean;
+  helper_available?: boolean;
+  reason?: string | null;
+  pending_rollback: PendingRollback | null;
+}
+export interface NetworkProfilePreview {
+  backend: PersistentNetworkBackend;
+  file_path: string;
+  rendered?: string | null;
+  previous?: string | null;
+  changed: boolean;
+  warnings: string[];
+  helper_available?: boolean;
+}
 export interface PendingRollback {
   id: string;
   domain: RollbackDomain;
@@ -604,6 +688,32 @@ export interface AptSource {
 export interface AptSourcesResponse {
   sources: AptSource[];
   management: boolean;
+}
+export type UnattendedOriginsMode = "security_only" | "all_updates";
+export interface UnattendedUpgradesConfig {
+  enabled: boolean;
+  origins_mode: UnattendedOriginsMode;
+  auto_reboot: boolean;
+  auto_reboot_time?: string | null;
+  remove_unused_dependencies: boolean;
+  remove_unused_kernel_packages: boolean;
+  autoclean_interval_days: number;
+}
+export interface PackageHoldsResponse {
+  holds: string[];
+  installed: boolean;
+  management: boolean;
+}
+export interface UnattendedUpgradesStatus {
+  installed: boolean;
+  enabled: boolean;
+  managed_file: string;
+  managed_exists: boolean;
+  config: UnattendedUpgradesConfig;
+  timer_active: boolean;
+  management: boolean;
+  reason?: string | null;
+  effective_summary?: string[];
 }
 export type StorageMountAction = "mount" | "unmount" | "remount_ro" | "fstrim";
 export interface BlockDevice {

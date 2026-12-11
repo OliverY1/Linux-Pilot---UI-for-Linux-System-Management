@@ -1,6 +1,9 @@
 use crate::error::{ApiError, ApiResult};
 pub use linuxpilot_shared::valid_package_name;
-use linuxpilot_shared::{MAX_TRANSACTION_PACKAGES, PROTECTED_PACKAGES};
+use linuxpilot_shared::{
+    MAX_TRANSACTION_PACKAGES, PROTECTED_PACKAGES, UnattendedOriginsMode, UnattendedUpgradesConfig,
+    valid_reboot_time,
+};
 use serde_json::{Value, json};
 use std::{path::Path, process::Stdio};
 use tokio::{io::AsyncReadExt, process::Command};
@@ -760,6 +763,490 @@ pub async fn package_sources() -> ApiResult<Value> {
     );
     Ok(json!({ "sources": sources }))
 }
+pub fn parse_apt_mark_showhold(raw: &str) -> Vec<String> {
+    let mut holds: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect();
+    holds.sort();
+    holds.dedup();
+    holds
+}
+pub async fn package_holds() -> ApiResult<Value> {
+    if !Path::new("/usr/bin/apt-mark").is_file() {
+        return Ok(json!({
+            "holds": [],
+            "installed": false,
+            "management": false,
+        }));
+    }
+    let raw = command("/usr/bin/apt-mark", &["showhold"]).await?;
+    Ok(json!({
+        "holds": parse_apt_mark_showhold(&raw),
+        "installed": true,
+        "management": false,
+    }))
+}
+
+fn strip_apt_comments(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut in_block_comment = false;
+    let mut line_start = true;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_block_comment {
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            if b == b'\n' {
+                out.push('\n');
+                line_start = true;
+            }
+            i += 1;
+            continue;
+        }
+        if in_string {
+            let ch = raw[i..].chars().next().unwrap();
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += ch.len_utf8();
+            line_start = false;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+            line_start = false;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'#' {
+            let is_clear = line_start
+                && raw[i..].starts_with("#clear")
+                && raw
+                    .as_bytes()
+                    .get(i + 6)
+                    .is_some_and(|c| c.is_ascii_whitespace());
+            if !is_clear {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        line_start = ch == '\n' || (line_start && ch.is_ascii_whitespace());
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn unquote_apt_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed[1..trimmed.len() - 1].replace("\\\"", "\"")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn parse_apt_bool(raw: &str) -> Option<bool> {
+    let v = raw.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "true" | "yes" | "on" => Some(true),
+        "false" | "no" | "off" => Some(false),
+        _ => v.parse::<u32>().ok().map(|n| n > 0),
+    }
+}
+
+fn parse_apt_list_items(body: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in body.chars() {
+        if in_string {
+            cur.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_string = true;
+                cur.push(ch);
+            }
+            ';' => {
+                let item = unquote_apt_value(&cur);
+                if !item.is_empty() {
+                    items.push(item);
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let item = unquote_apt_value(&cur);
+    if !item.is_empty() {
+        items.push(item);
+    }
+    items
+}
+
+#[derive(Default)]
+struct ParsedAptUnattended {
+    update_lists: Option<bool>,
+    unattended_upgrade: Option<bool>,
+    autoclean_interval_days: u16,
+    auto_reboot: bool,
+    auto_reboot_time: Option<String>,
+    remove_unused_dependencies: bool,
+    remove_unused_kernel_packages: bool,
+    allowed_origins: Vec<String>,
+    origins_patterns: Vec<String>,
+}
+
+impl ParsedAptUnattended {
+    fn apply_scalar(&mut self, key: &str, raw_val: &str) {
+        let val = unquote_apt_value(raw_val);
+        let lower_key = key.trim().to_ascii_lowercase();
+        if let Some(list_key) = lower_key.strip_suffix("::") {
+            match list_key {
+                "unattended-upgrade::allowed-origins" if !val.is_empty() => {
+                    self.allowed_origins.push(val);
+                }
+                "unattended-upgrade::origins-pattern" if !val.is_empty() => {
+                    self.origins_patterns.push(val);
+                }
+                _ => {}
+            }
+            return;
+        }
+        match lower_key.as_str() {
+            "apt::periodic::update-package-lists" => {
+                if let Some(b) = parse_apt_bool(&val) {
+                    self.update_lists = Some(b);
+                }
+            }
+            "apt::periodic::unattended-upgrade" => {
+                if let Some(b) = parse_apt_bool(&val) {
+                    self.unattended_upgrade = Some(b);
+                }
+            }
+            "apt::periodic::autocleaninterval" => {
+                if let Ok(days) = val.trim().parse::<u16>() {
+                    self.autoclean_interval_days = days.min(365);
+                }
+            }
+            "unattended-upgrade::automatic-reboot" => {
+                if let Some(b) = parse_apt_bool(&val) {
+                    self.auto_reboot = b;
+                }
+            }
+            "unattended-upgrade::automatic-reboot-time" => {
+                let trimmed = val.trim();
+                if valid_reboot_time(trimmed) {
+                    self.auto_reboot_time = Some(trimmed.to_string());
+                } else {
+                    self.auto_reboot_time = None;
+                }
+            }
+            "unattended-upgrade::remove-unused-dependencies" => {
+                if let Some(b) = parse_apt_bool(&val) {
+                    self.remove_unused_dependencies = b;
+                }
+            }
+            "unattended-upgrade::remove-unused-kernel-packages" => {
+                if let Some(b) = parse_apt_bool(&val) {
+                    self.remove_unused_kernel_packages = b;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_list(&mut self, key: &str, body: &str) {
+        let lower_key = key.trim().trim_end_matches("::").to_ascii_lowercase();
+        let items = parse_apt_list_items(body);
+        match lower_key.as_str() {
+            "unattended-upgrade::allowed-origins" => self.allowed_origins.extend(items),
+            "unattended-upgrade::origins-pattern" => self.origins_patterns.extend(items),
+            _ => {}
+        }
+    }
+
+    fn apply_clear(&mut self, key: &str) {
+        match key
+            .trim()
+            .trim_end_matches(';')
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "unattended-upgrade::allowed-origins" => self.allowed_origins.clear(),
+            "unattended-upgrade::origins-pattern" => self.origins_patterns.clear(),
+            _ => {}
+        }
+    }
+
+    fn feed(&mut self, raw: &str) {
+        let cleaned = strip_apt_comments(raw);
+        let mut chars = cleaned.char_indices().peekable();
+        let mut head = String::new();
+        let mut in_string = false;
+        let mut escaped = false;
+
+        while let Some((_, ch)) = chars.next() {
+            if in_string {
+                head.push(ch);
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => {
+                    in_string = true;
+                    head.push(ch);
+                }
+                '{' => {
+                    let key = std::mem::take(&mut head);
+                    let mut body = String::new();
+                    let mut depth = 1usize;
+                    let mut body_str = false;
+                    let mut body_esc = false;
+                    for (_, bch) in chars.by_ref() {
+                        if body_str {
+                            body.push(bch);
+                            if body_esc {
+                                body_esc = false;
+                            } else if bch == '\\' {
+                                body_esc = true;
+                            } else if bch == '"' {
+                                body_str = false;
+                            }
+                            continue;
+                        }
+                        match bch {
+                            '"' => {
+                                body_str = true;
+                                body.push(bch);
+                            }
+                            '{' => {
+                                depth += 1;
+                                body.push(bch);
+                            }
+                            '}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                                body.push(bch);
+                            }
+                            _ => body.push(bch),
+                        }
+                    }
+                    while let Some(&(_, next_ch)) = chars.peek() {
+                        if next_ch.is_ascii_whitespace() || next_ch == ';' {
+                            chars.next();
+                            if next_ch == ';' {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    self.apply_list(&key, &body);
+                }
+                ';' => {
+                    let stmt = std::mem::take(&mut head);
+                    let trimmed = stmt.trim();
+                    if let Some(rest) = trimmed.strip_prefix("#clear")
+                        && rest.starts_with(char::is_whitespace)
+                    {
+                        self.apply_clear(rest);
+                    } else if let Some((key, val)) = trimmed.split_once(char::is_whitespace) {
+                        self.apply_scalar(key, val);
+                    }
+                }
+                '\n' if head.trim_start().starts_with("#clear") => {
+                    let stmt = std::mem::take(&mut head);
+                    if let Some(rest) = stmt.trim().strip_prefix("#clear") {
+                        self.apply_clear(rest);
+                    }
+                }
+                _ => head.push(ch),
+            }
+        }
+    }
+}
+
+pub fn parse_unattended_upgrades_files(
+    auto_20: Option<&str>,
+    conf_50: Option<&str>,
+    managed_99: Option<&str>,
+) -> Value {
+    let mut state = ParsedAptUnattended::default();
+    if let Some(text) = auto_20 {
+        state.feed(text);
+    }
+    if let Some(text) = conf_50 {
+        state.feed(text);
+    }
+    let managed_exists = managed_99.is_some();
+    if let Some(text) = managed_99 {
+        state.auto_reboot_time = None;
+        state.feed(text);
+    }
+
+    let enabled = state.update_lists.unwrap_or(false) && state.unattended_upgrade.unwrap_or(false);
+    let includes_updates = state
+        .allowed_origins
+        .iter()
+        .chain(state.origins_patterns.iter())
+        .any(|entry| {
+            let lower = entry.to_ascii_lowercase();
+            lower.contains("-updates")
+                || lower.contains("archive=updates")
+                || lower.contains("codename=updates")
+                || lower.contains("a=updates")
+        });
+    let origins_mode = if includes_updates {
+        UnattendedOriginsMode::AllUpdates
+    } else {
+        UnattendedOriginsMode::SecurityOnly
+    };
+    let config = UnattendedUpgradesConfig {
+        enabled,
+        origins_mode,
+        auto_reboot: state.auto_reboot,
+        auto_reboot_time: state.auto_reboot_time,
+        remove_unused_dependencies: state.remove_unused_dependencies,
+        remove_unused_kernel_packages: state.remove_unused_kernel_packages,
+        autoclean_interval_days: state.autoclean_interval_days,
+    };
+
+    let effective_summary = vec![
+        if config.enabled {
+            "Automatic upgrades enabled".to_string()
+        } else {
+            "Automatic upgrades disabled".to_string()
+        },
+        match config.origins_mode {
+            UnattendedOriginsMode::SecurityOnly => "Origins: security updates only".to_string(),
+            UnattendedOriginsMode::AllUpdates => {
+                "Origins: security and regular updates".to_string()
+            }
+        },
+        if config.auto_reboot {
+            format!(
+                "Automatic reboot: enabled ({})",
+                config.auto_reboot_time.as_deref().unwrap_or("immediate")
+            )
+        } else {
+            "Automatic reboot: disabled".to_string()
+        },
+        format!(
+            "Autoclean interval: {} days; remove unused dependencies: {}, kernels: {}",
+            config.autoclean_interval_days,
+            if config.remove_unused_dependencies {
+                "yes"
+            } else {
+                "no"
+            },
+            if config.remove_unused_kernel_packages {
+                "yes"
+            } else {
+                "no"
+            }
+        ),
+    ];
+
+    json!({
+        "enabled": config.enabled,
+        "managed_exists": managed_exists,
+        "config": config,
+        "effective_summary": effective_summary,
+    })
+}
+
+pub async fn unattended_upgrades() -> ApiResult<Value> {
+    const MANAGED_FILE: &str = "/etc/apt/apt.conf.d/99linuxpilot-unattended-upgrades";
+    let installed = Path::new("/usr/bin/unattended-upgrade").is_file();
+    let auto_20 = tokio::fs::read_to_string("/etc/apt/apt.conf.d/20auto-upgrades")
+        .await
+        .ok();
+    let conf_50 = tokio::fs::read_to_string("/etc/apt/apt.conf.d/50unattended-upgrades")
+        .await
+        .ok();
+    let managed_99 = tokio::fs::read_to_string(MANAGED_FILE).await.ok();
+
+    let parsed = parse_unattended_upgrades_files(
+        auto_20.as_deref(),
+        conf_50.as_deref(),
+        managed_99.as_deref(),
+    );
+    let timer_active = command(
+        "/usr/bin/systemctl",
+        &["is-active", "--quiet", "apt-daily-upgrade.timer"],
+    )
+    .await
+    .is_ok();
+    let reason = if installed {
+        None
+    } else {
+        Some(
+            "unattended-upgrades is not installed on this host (/usr/bin/unattended-upgrade missing).",
+        )
+    };
+
+    Ok(json!({
+        "installed": installed,
+        "enabled": parsed["enabled"],
+        "managed_file": MANAGED_FILE,
+        "managed_exists": parsed["managed_exists"],
+        "config": parsed["config"],
+        "effective_summary": parsed["effective_summary"],
+        "timer_active": timer_active,
+        "management": false,
+        "reason": reason,
+    }))
+}
 /// `reboot-required` and the packages that asked for it, as written by
 /// Debian's and Ubuntu's package hooks into `run_dir`.
 pub fn reboot_state(run_dir: &Path) -> (bool, Vec<String>) {
@@ -1092,5 +1579,114 @@ Conf openssl (3.0.13-0ubuntu3.5 Ubuntu:24.04/noble-security [amd64])
         assert_eq!(rows[3]["format"], "deb822");
         assert_eq!(rows[3]["enabled"], true);
         assert_eq!(rows[3]["keyring_exists"], false);
+    }
+
+    #[test]
+    fn parses_apt_mark_showhold_sorted_and_deduplicated() {
+        let raw = "  nginx  \n\ncurl\nnginx\nlibc6:amd64\n   \n";
+        assert_eq!(
+            parse_apt_mark_showhold(raw),
+            vec!["curl", "libc6:amd64", "nginx"]
+        );
+        assert!(parse_apt_mark_showhold("  \n\n").is_empty());
+    }
+
+    #[test]
+    fn parses_unattended_upgrades_files_with_defaults_comments_and_clear() {
+        let empty = parse_unattended_upgrades_files(None, None, None);
+        assert_eq!(empty["enabled"], false);
+        assert_eq!(empty["managed_exists"], false);
+        assert_eq!(empty["config"]["origins_mode"], "security_only");
+        assert_eq!(empty["config"]["auto_reboot"], false);
+        assert_eq!(empty["config"]["auto_reboot_time"], Value::Null);
+        assert_eq!(empty["config"]["autoclean_interval_days"], 0);
+
+        let auto_20 = r#"
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+"#;
+        let conf_50 = r#"
+Unattended-Upgrade::Allowed-Origins {
+    "${distro_id}:${distro_codename}";
+    "${distro_id}:${distro_codename}-security";
+    // "${distro_id}:${distro_codename}-updates";
+};
+// Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+"#;
+        let defaults_only = parse_unattended_upgrades_files(Some(auto_20), Some(conf_50), None);
+        assert_eq!(defaults_only["enabled"], true);
+        assert_eq!(defaults_only["managed_exists"], false);
+        assert_eq!(defaults_only["config"]["origins_mode"], "security_only");
+        assert_eq!(defaults_only["config"]["auto_reboot"], false);
+        assert_eq!(
+            defaults_only["config"]["remove_unused_kernel_packages"],
+            true
+        );
+
+        // When 50unattended-upgrades enables -updates, a managed drop-in with #clear overrides it.
+        let conf_50_updates = r#"
+Unattended-Upgrade::Allowed-Origins {
+    "${distro_id}:${distro_codename}-updates";
+};
+Unattended-Upgrade::Automatic-Reboot-Time "02:00";
+"#;
+        let managed_99 = r#"
+// Managed by LinuxPilot. Do not edit by hand.
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-Time "04:30";
+Unattended-Upgrade::Remove-Unused-Dependencies "true";
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "false";
+#clear Unattended-Upgrade::Allowed-Origins;
+#clear Unattended-Upgrade::Origins-Pattern;
+Unattended-Upgrade::Allowed-Origins {
+    "${distro_id}:${distro_codename}-security";
+};
+Unattended-Upgrade::Origins-Pattern {
+    "origin=Debian,codename=${distro_codename}-security";
+};
+"#;
+        let overridden =
+            parse_unattended_upgrades_files(Some(auto_20), Some(conf_50_updates), Some(managed_99));
+        assert_eq!(overridden["enabled"], true);
+        assert_eq!(overridden["managed_exists"], true);
+        assert_eq!(overridden["config"]["origins_mode"], "security_only");
+        assert_eq!(overridden["config"]["auto_reboot"], true);
+        assert_eq!(overridden["config"]["auto_reboot_time"], "04:30");
+        assert_eq!(overridden["config"]["remove_unused_dependencies"], true);
+        assert_eq!(overridden["config"]["remove_unused_kernel_packages"], false);
+        assert_eq!(overridden["config"]["autoclean_interval_days"], 7);
+        assert!(
+            overridden["effective_summary"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty())
+        );
+
+        // Managed drop-in enabling AllUpdates and disabling periodic execution.
+        let managed_all = r#"
+APT::Periodic::Update-Package-Lists "0";
+APT::Periodic::Unattended-Upgrade "0";
+APT::Periodic::AutocleanInterval "14";
+Unattended-Upgrade::Automatic-Reboot "false";
+#clear Unattended-Upgrade::Allowed-Origins;
+#clear Unattended-Upgrade::Origins-Pattern;
+Unattended-Upgrade::Allowed-Origins {
+    "${distro_id}:${distro_codename}-security";
+    "${distro_id}:${distro_codename}-updates";
+};
+"#;
+        let all = parse_unattended_upgrades_files(
+            Some(auto_20),
+            Some(conf_50_updates),
+            Some(managed_all),
+        );
+        assert_eq!(all["enabled"], false);
+        assert_eq!(all["config"]["origins_mode"], "all_updates");
+        assert_eq!(all["config"]["auto_reboot"], false);
+        assert_eq!(all["config"]["auto_reboot_time"], Value::Null);
+        assert_eq!(all["config"]["autoclean_interval_days"], 14);
     }
 }

@@ -1,7 +1,37 @@
 # Implementation status
 
-LinuxPilot 0.11.1 is an **incomplete, security-sensitive development release**.
+LinuxPilot 0.14.0 is an **incomplete, security-sensitive development release**.
 It does not yet satisfy the full product definition of done. Updated 2026-12-11.
+
+> **0.14.0 adds Confined File Revision History & Bounded Recursive Permission/ACL Operations**
+> via SQLite migration `0007_file_revisions.sql` (automatic pre-change
+> snapshots up to 1 MiB in `managed` scope on edit, overwrite upload, delete,
+> and restore; capped at 10 revisions per path and 64 MiB total via
+> `BEGIN IMMEDIATE`), `GET /api/v1/files/revisions`,
+> `GET /api/v1/files/revisions/{id}`, `POST /api/v1/files/revisions/{id}/restore`,
+> directory `getfacl` support on `GET /api/v1/files/acl`, and step-by-step
+> `O_NOFOLLOW` fail-closed recursive `chmod`, `chown`, and batched `set_acl`
+> (`max 2,000` entries, `depth 32`, automatic directory `+x` derivation for
+> read-permitted roles).
+
+> **0.13.0 adds Persistent Network Profile Authoring (`netplan`, `systemd-networkd`, `ifupdown`) with Preview & Timed Rollback**
+> via `GET /api/v1/network/profiles`, `POST /api/v1/network/profiles/preview`,
+> and typed `network_profile` operations (`privileged-helper/src/network_profiles.rs`).
+> LinuxPilot manages only `99-linuxpilot-<iface>.*` drop-in files with
+> `O_NOFOLLOW` atomic writes, validates/applies changes via transient
+> `systemd-run --wait --pipe --quiet` units, and arms a dead-man's-switch
+> `RollbackDomain::NetworkProfile` (`linuxpilot-rollback-network-profile.timer`)
+> rollback automatically; NetworkManager hosts remain read-only for persistent
+> profiles.
+
+> **0.12.0 adds Held Packages (`apt-mark`) & Unattended-Upgrades Configuration**
+> via `GET /api/v1/packages/holds`, `GET /api/v1/packages/unattended-upgrades`,
+> and typed `set_package_hold` (`apt-mark hold`/`unhold`) and
+> `configure_unattended_upgrades` operations (`privileged-helper/src/packages.rs`).
+> Automatic-update settings are written atomically to
+> `/etc/apt/apt.conf.d/99linuxpilot-unattended-upgrades` with `#clear` origin
+> directives and verified via `/usr/bin/apt-config dump --no-empty` (restoring
+> the previous drop-in on validation failure), all gated by `package_management`.
 
 > **0.11.1 fixes SQLite `SQLITE_BUSY_SNAPSHOT` audit write races, QR format-bit ordering, and 2FA/WS hardening**
 > across versions 0.8.0–0.11.0: switches write transactions to `BEGIN IMMEDIATE`,
@@ -142,6 +172,37 @@ It does not yet satisfy the full product definition of done. Updated 2026-12-11.
   explicit opt-in and root).
 - MIT license, architecture/API/security/developer/install/configuration/testing/
   troubleshooting/release/dependency documentation; systemd/deb/CI sources.
+
+## Confined file revision history and recursive permission/ACL operations (0.14.0)
+
+- Confined `managed`-scope file revision history (`backend/migrations/0007_file_revisions.sql`, `backend/src/modules/filesystem.rs`):
+  - Automatically snapshots regular single-link files (`<= 1 MiB`, `O_NOFOLLOW | O_NONBLOCK`) before `PUT /files/content` (`edit`), `POST /files/upload?overwrite=true` (`upload`), `POST /files/delete` (`delete`), and `POST /files/revisions/{id}/restore` (`restore`). Files `> 1 MiB`, directories, symlinks, and `home`-scope files are skipped silently so valid operations are never blocked.
+  - Pre-change bytes are read before the disk mutation and persisted/pruned inside a single `BEGIN IMMEDIATE` transaction only after the disk mutation succeeds, retaining up to `10` revisions per normalized relative path and `64 MiB` total globally.
+  - `GET /api/v1/files/revisions` supports both per-file (`?path=...`) and folder-level (`?dir=...`) queries (so deleted files remain discoverable and restorable); `GET /api/v1/files/revisions/{id}` returns UTF-8 content or binary metadata; `POST /api/v1/files/revisions/{id}/restore` requires explicit confirmation, rejects existing directories or symlinks, and supports `expected_sha256` optimistic concurrency.
+  - `GET /api/v1/files/acl` now supports confined directories (`O_DIRECTORY | O_NOFOLLOW`) in addition to regular single-link files.
+- Bounded recursive `chmod`, `chown`, and `set_acl` (`privileged-helper/src/recursive_perms.rs`, `shared/src/lib.rs`):
+  - Adds backwards-compatible `recursive: bool` (default `false`) to `Operation::Chmod`, `Operation::Chown`, and `Operation::SetAcl`.
+  - When `recursive == true`, performs a step-by-step `O_NOFOLLOW` pre-flight traversal from `policy.file_root` (`symlink_metadata` + `O_DIRECTORY | O_NOFOLLOW` per segment), failing closed before any mutation if any entry is a symlink, special file, hardlink (`nlink > 1`), or carries setuid/setgid bits (`0o6000`), or if the tree exceeds `2,000` entries or depth `32`.
+  - Re-opens validated entries with `O_NOFOLLOW`, derives directory execute bits where read is granted (`(mode & 0o444) >> 2` for `chmod`; `execute: true` when `read == true` for directory ACLs), and batches `setfacl` up to `64` descriptors per invocation.
+- File Manager & Permissions UI (`frontend/src/features/files/`): adds **History** and **Folder revisions** dialogs (`RevisionDialog`) in `managed` scope, directory context-menu permission/owner/ACL actions, and recursive toggle with clear consequence text.
+
+## Persistent network profile authoring (0.13.0)
+
+- Helper-backed persistent network drop-in authoring (`privileged-helper/src/network_profiles.rs`, `shared/src/lib.rs`, `privileged-helper/src/rollback.rs`):
+  - Supports `netplan` (`/etc/netplan/99-linuxpilot-<iface>.yaml`, mode `0600`), `systemd-networkd` (`/etc/systemd/network/99-linuxpilot-<iface>.network`, mode `0644`), and `ifupdown` (`/etc/network/interfaces.d/99-linuxpilot-<iface>`, mode `0644`, rejecting `.` in interface names because `run-parts` ignores dotted filenames and refusing interfaces already defined in `/etc/network/interfaces`). NetworkManager and unknown backends remain read-only (`writable_persistence: false`).
+  - `GET /api/v1/network/profiles` (`network.read`) lists LinuxPilot-managed `99-linuxpilot-*` drop-ins and pending `network_profile` rollback state (with graceful offline fallback when the helper is stopped).
+  - `POST /api/v1/network/profiles/preview` (`network.read`) validates `NetworkProfileSpec`, reads any existing `0600`/`0644` drop-in via the helper, renders target configuration + diff preview, and emits collision warnings.
+  - Typed `network_profile` operation (`network.manage`, gated by `network_management = true`): writes or deletes only `99-linuxpilot-<iface>.*` atomically (`O_NOFOLLOW`), pre-validates (`netplan generate`), applies live changes via transient `systemd-run --wait --pipe --quiet` units outside the helper sandbox (automatically restoring the previous drop-in if validation or apply fails), and arms `RollbackDomain::NetworkProfile` (`linuxpilot-rollback-network-profile.timer`, 30–300 s, default 60 s).
+- Network page UI (`frontend/src/features/network.tsx`): adds the **Persistent profiles** card, **Author persistent profile** modal with live config/diff preview, delete confirmation, and shared rollback countdown banner.
+
+## Held packages and unattended-upgrades configuration (0.12.0)
+
+- Package holds (`apt-mark`) and automatic-update configuration (`privileged-helper/src/packages.rs`, `backend/src/modules/inventory.rs`):
+  - `GET /api/v1/packages/holds` (`packages.read`) runs `/usr/bin/apt-mark showhold` and reports currently held packages alongside `installed` and `management` flags.
+  - Typed `set_package_hold` operation (`packages.manage`, gated by `package_management = true`) runs `/usr/bin/apt-mark hold|unhold -- <package>` with strict Debian package-name validation.
+  - `GET /api/v1/packages/unattended-upgrades` (`packages.read`) parses `/etc/apt/apt.conf.d/20auto-upgrades`, `50unattended-upgrades`, and `99linuxpilot-unattended-upgrades`, checks `apt-daily-upgrade.timer` state, and reports a clean unavailable state when `/usr/bin/unattended-upgrade` is not installed.
+  - Typed `configure_unattended_upgrades` operation (`packages.manage`, gated by `package_management = true`) renders `/etc/apt/apt.conf.d/99linuxpilot-unattended-upgrades` with `#clear` origin directives, writes atomically (`O_NOFOLLOW`, `0644` `root:root`), validates the effective APT tree with `/usr/bin/apt-config dump --no-empty`, and restores the previous drop-in if validation fails.
+- Packages page UI (`frontend/src/features/packages.tsx`): adds **Held packages** management, **Held** badges and Hold/Unhold actions on package rows/details, and the **Automatic updates (`unattended-upgrades`)** editor with confirmation modal.
 
 ## Docker and scheduled tasks (0.5.0)
 
@@ -308,11 +369,14 @@ and purge.
 - Account creation, shell/description update (`modify_user`), expiration
   (`set_user_expiry`), deletion (`delete_user` under `users.delete`), password
   lock/unlock/reset, regular-user SSH authorized key management, regular group
-  creation/rename/deletion/membership, service lifecycle, `chmod`, `chown`, and
-  `set_acl` are connected from UI through typed IPC to fixed OS adapters. Privileged
+  creation/rename/deletion/membership, service lifecycle, single-file and
+  bounded recursive `chmod`, `chown`, and `set_acl`, `apt-mark` holds,
+  `99linuxpilot-unattended-upgrades`, and persistent `network_profile` drop-ins
+  are connected from UI through typed IPC to fixed OS adapters. Privileged
   external commands (`usermod`, `userdel`, `groupadd`, `groupmod`, `groupdel`,
-  `gpasswd`, `systemctl`, `chpasswd`) have **not** been executed in unit/CI tests
-  (requires running the opt-in harness inside a disposable VM).
+  `gpasswd`, `systemctl`, `chpasswd`, `apt-mark`, `apt-config`, `netplan`,
+  `networkctl`, `ifreload`, `setfacl`) have **not** been executed in unit/CI
+  tests (requires running the opt-in harness inside a disposable VM).
 - Process signal dispatch pins PID/start time and drops to target uid for delivery;
   root helper uid-dropping path still needs disposable integration verification.
 - File permission UI is connected and requires administrative access; no
@@ -327,17 +391,20 @@ and purge.
 
 ## Missing functionality
 
-- OS user home-directory migration; second factors and one-time codes at sign-in.
-- Recursive file/permission/ACL changes, validated sudo policies, and file
-  revision history.
+- OS user home-directory migration; PAM multi-prompt one-time codes beyond TOTP.
+- Validated sudo policies, `home`-scope file revision history, and recursive
+  directory deletion (confined `managed`-scope file revision history and bounded
+  recursive `chmod`/`chown`/`set_acl` are implemented in 0.14.0).
 - Remote signed/immutable WORM audit collectors beyond local JSONL/syslog forwarding
   (0.11.0 adds SHA-256 hash-chained SQLite audit verification, JSONL file sink, and `/dev/log` syslog sink).
-- Persistent netplan/NetworkManager/ifupdown profile authoring (0.10.0 provides
-  rollback-guarded runtime `iproute2` interface/address/MTU/route management).
-- Package rollback (Debian archives rarely keep older versions), held packages,
-  repository management and unattended-upgrades configuration.
-- SMART, mounts/fsck/LVM/RAID administration; Docker image pulls/compose/exec.
-- Backup/restore UI and automation; signed releases/automatic updater.
+- Persistent NetworkManager connection profile authoring (0.10.0 provides
+  rollback-guarded runtime `iproute2` interface/address/MTU/route management, and
+  0.13.0 adds rollback-guarded persistent `netplan`, `systemd-networkd`, and
+  `ifupdown` drop-in authoring; NetworkManager hosts remain read-only for
+  persistent profiles).
+- Package rollback (Debian archives rarely keep older versions).
+- LVM/RAID creation or modification; Docker image pulls/compose/exec.
+- Automated backup/restore scheduling; signed releases/automatic updater.
 - Generated OpenAPI/TypeScript contracts; current contracts are hand maintained.
 - Fresh Debian/Ubuntu and ARM64/Raspberry Pi OS installation/integration matrix.
 
@@ -375,10 +442,15 @@ and purge.
   policy analysis. Custom privilege arrangements require OS-administrator review.
 - OS tools/PAM/NSS are trusted dependencies. Password memory is not guaranteed
   zeroized. Passwords/tokens/file contents are excluded from audit logs.
-- File writes replace ownership/mode with private API-owned files, which also
-  drops modes, owners and ACLs set through the helper on the same file; SHA-256
-  conflict detection catches concurrent edits, though no file revision rollback
-  exists. Managed roots must exclude secrets and executables.
+- File writes replace ownership/mode with private API-owned files when the
+  service owns them (in-place write otherwise), preserving modes, owners and
+  access ACLs; SHA-256 conflict detection catches concurrent edits. In `managed`
+  scope, edits, overwrite uploads, deletes, and restores on regular single-link
+  files up to `1 MiB` capture automatic pre-change snapshots in SQLite
+  (`file_revisions`, up to `10` revisions per normalized path and `64 MiB` total
+  global cap). Files larger than `1 MiB`, directories, symlinks, and `home`-scope
+  files do not record revisions so large operations are never blocked. Managed
+  roots must exclude secrets and executables.
 - Journal/process visibility is OS-limited. Some hardware data are unavailable.
 - Rate limiting uses direct peer IP; reverse proxy users share its bucket.
 - Audit lives in the mutable application DB and expires after 90 days. It is not
@@ -399,8 +471,10 @@ and purge.
 4. Run package transactions in disposable amd64 VMs (Debian 13, Ubuntu LTS),
    including a full upgrade and a LinuxPilot self-upgrade from a local APT
    repository.
-5. Implement timed rollback and recovery confirmation for firewall/network/SSH.
+5. Verify real UFW, OpenSSH, runtime `iproute2`, and persistent `netplan`/
+   `systemd-networkd`/`ifupdown` rollbacks inside disposable Debian/Ubuntu VMs
+   (and evaluate NetworkManager persistent profile authoring if required).
 6. Verify the restricted PTY browser terminal, Docker management, SMART/mount
-   administration, and scheduled tasks inside disposable Debian/Ubuntu VMs.
-7. Add second-factor sign-in, generated contracts,
-   configuration backup/restore, external audit sink and signed release tooling.
+   administration, scheduled tasks, `apt-mark`/`unattended-upgrades`, and
+   recursive `chmod`/`chown`/`setfacl` inside disposable Debian/Ubuntu VMs.
+7. Add generated OpenAPI/TypeScript contracts and signed release tooling.

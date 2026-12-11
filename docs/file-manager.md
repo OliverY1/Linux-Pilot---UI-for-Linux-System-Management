@@ -55,10 +55,11 @@ browser.
 | Move | Drag items onto a folder, a part of the location bar or a pinned place. Hold Ctrl or Alt to copy instead |
 | Upload | Drop files from your computer onto the view or onto a folder, or use Upload. Each file can be up to 1 MiB; you are asked before an existing file is replaced |
 | Rename | F2 or the context menu |
-| Delete | Delete or the context menu, after a confirmation. There is no trash. Folders must be empty |
+| Delete | Delete or the context menu, after a confirmation. There is no trash; folders must be empty. In Managed files, deleting a regular file up to 1 MiB saves a pre-delete snapshot in revision history |
 | New folder / file | F7 / Shift+F4, the toolbar or the background context menu |
 | Edit | The editor saves with Ctrl+S. If the file changed on disk after you opened it, nothing is overwritten and you can reload |
-| Permissions, owner, ACL | Context menu of a regular file. These go through the privileged helper and are shown for review before they run |
+| Revision history | **History** (file context menu, preview pane, or editor) and **Folder revisions** (toolbar or background context menu) in Managed files let you inspect and restore prior versions or deleted files up to 1 MiB |
+| Permissions, owner, ACL | Context menu of a regular file or directory in Managed files. These go through the privileged helper (optionally recursively) and are shown for review before they run |
 
 ## Keyboard
 
@@ -105,6 +106,14 @@ These come from the server's file API and its security model:
   entries. A file that belongs to another account can only be saved if it gives
   the LinuxPilot service write access; LinuxPilot never changes its owner to save
   it. New files are private to the service (mode 0600).
-- Mode, owner and ACL changes apply to regular single-link files only, never
-  recursively.
-- There is no trash, undo or file history.
+- Mode, owner and POSIX ACL inspection and changes apply in Managed files to
+  regular single-link files and directories, with optional recursive application
+  bounded to 2,000 entries and depth 32 via step-by-step `O_NOFOLLOW`
+  traversal; symlinks, hardlinks (`nlink > 1`), special files, setuid/setgid
+  bits, and world-write (`0o002`) remain prohibited. When applying recursively,
+  directories automatically receive `+x` wherever read permission is granted.
+- There is no trash bin, and Home (`~`) scope has no file revision history. In
+  Managed files, edits, overwrite uploads, deletes, and restores on regular
+  single-link files up to 1 MiB automatically store up to 10 revisions per path
+  (64 MiB global cap); files larger than 1 MiB are edited or deleted without
+  saving a revision.

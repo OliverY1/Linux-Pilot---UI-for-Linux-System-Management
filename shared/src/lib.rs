@@ -96,15 +96,21 @@ pub enum Operation {
     Chmod {
         path: String,
         mode: u32,
+        #[serde(default)]
+        recursive: bool,
     },
     Chown {
         path: String,
         uid: u32,
         gid: u32,
+        #[serde(default)]
+        recursive: bool,
     },
     SetAcl {
         path: String,
         entries: Vec<AclEntry>,
+        #[serde(default)]
+        recursive: bool,
     },
     /// An APT transaction. The helper simulates it first and refuses it if it
     /// would remove a protected package or any package not in `allow_removals`
@@ -116,6 +122,15 @@ pub enum Operation {
         packages: Vec<String>,
         #[serde(default)]
         allow_removals: Vec<String>,
+    },
+    /// Place or remove an APT hold (`apt-mark hold` / `apt-mark unhold`) on a package.
+    SetPackageHold {
+        package: String,
+        hold: bool,
+    },
+    /// Write and validate `/etc/apt/apt.conf.d/99linuxpilot-unattended-upgrades`.
+    ConfigureUnattendedUpgrades {
+        config: UnattendedUpgradesConfig,
     },
     /// Enable or disable a third-party APT repository drop-in under
     /// `/etc/apt/sources.list.d/` without bypassing GPG verification.
@@ -145,6 +160,15 @@ pub enum Operation {
     /// protected by a timed dead-man's-switch rollback.
     Network {
         change: NetworkChange,
+        #[serde(default)]
+        rollback_seconds: Option<u32>,
+    },
+    /// Author or delete a persistent network interface drop-in (`netplan`,
+    /// `systemd-networkd`, or `ifupdown`) protected by a timed rollback.
+    NetworkProfile {
+        profile: NetworkProfileSpec,
+        #[serde(default)]
+        delete: bool,
         #[serde(default)]
         rollback_seconds: Option<u32>,
     },
@@ -314,6 +338,56 @@ pub fn valid_apt_source_file(file: &str) -> bool {
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum UnattendedOriginsMode {
+    SecurityOnly,
+    AllUpdates,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UnattendedUpgradesConfig {
+    pub enabled: bool,
+    pub origins_mode: UnattendedOriginsMode,
+    pub auto_reboot: bool,
+    #[serde(default)]
+    pub auto_reboot_time: Option<String>,
+    pub remove_unused_dependencies: bool,
+    pub remove_unused_kernel_packages: bool,
+    pub autoclean_interval_days: u16,
+}
+pub fn valid_reboot_time(value: &str) -> bool {
+    let b = value.as_bytes();
+    if b.len() != 5
+        || b[2] != b':'
+        || !b[0].is_ascii_digit()
+        || !b[1].is_ascii_digit()
+        || !b[3].is_ascii_digit()
+        || !b[4].is_ascii_digit()
+    {
+        return false;
+    }
+    let Ok(hour) = value[0..2].parse::<u8>() else {
+        return false;
+    };
+    let Ok(min) = value[3..5].parse::<u8>() else {
+        return false;
+    };
+    hour <= 23 && min <= 59
+}
+impl UnattendedUpgradesConfig {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.autoclean_interval_days > 365 {
+            return Err("Autoclean interval must be between 0 and 365 days");
+        }
+        if let Some(t) = &self.auto_reboot_time
+            && !valid_reboot_time(t)
+        {
+            return Err("Automatic reboot time must be HH:MM in 24-hour format");
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum StorageMountAction {
     Mount,
     Unmount,
@@ -379,6 +453,7 @@ pub enum RollbackDomain {
     Firewall,
     Ssh,
     Network,
+    NetworkProfile,
 }
 impl RollbackDomain {
     pub fn as_str(self) -> &'static str {
@@ -386,6 +461,7 @@ impl RollbackDomain {
             Self::Firewall => "firewall",
             Self::Ssh => "ssh",
             Self::Network => "network",
+            Self::NetworkProfile => "network_profile",
         }
     }
     pub fn from_str_name(value: &str) -> Option<Self> {
@@ -393,6 +469,7 @@ impl RollbackDomain {
             "firewall" => Some(Self::Firewall),
             "ssh" => Some(Self::Ssh),
             "network" => Some(Self::Network),
+            "network_profile" => Some(Self::NetworkProfile),
             _ => None,
         }
     }
@@ -401,6 +478,7 @@ impl RollbackDomain {
             Self::Firewall => "linuxpilot-rollback-firewall",
             Self::Ssh => "linuxpilot-rollback-ssh",
             Self::Network => "linuxpilot-rollback-network",
+            Self::NetworkProfile => "linuxpilot-rollback-network-profile",
         }
     }
     pub fn timer_unit(self) -> &'static str {
@@ -408,6 +486,7 @@ impl RollbackDomain {
             Self::Firewall => "linuxpilot-rollback-firewall.timer",
             Self::Ssh => "linuxpilot-rollback-ssh.timer",
             Self::Network => "linuxpilot-rollback-network.timer",
+            Self::NetworkProfile => "linuxpilot-rollback-network-profile.timer",
         }
     }
     pub fn service_unit(self) -> &'static str {
@@ -415,6 +494,7 @@ impl RollbackDomain {
             Self::Firewall => "linuxpilot-rollback-firewall.service",
             Self::Ssh => "linuxpilot-rollback-ssh.service",
             Self::Network => "linuxpilot-rollback-network.service",
+            Self::NetworkProfile => "linuxpilot-rollback-network-profile.service",
         }
     }
 }
@@ -650,10 +730,644 @@ pub fn valid_network_interface(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 15
         && !matches!(name, "lo" | "all" | "default" | "." | "..")
+        && !name.contains("..")
         && name.as_bytes()[0].is_ascii_alphanumeric()
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+pub fn valid_search_domain(domain: &str) -> bool {
+    (1..=253).contains(&domain.len())
+        && !domain.starts_with(['.', '-'])
+        && !domain.ends_with(['.', '-'])
+        && !domain.contains("..")
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistentNetworkBackend {
+    Netplan,
+    SystemdNetworkd,
+    Ifupdown,
+    NetworkManager,
+    Unknown,
+}
+impl PersistentNetworkBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Netplan => "netplan",
+            Self::SystemdNetworkd => "systemd_networkd",
+            Self::Ifupdown => "ifupdown",
+            Self::NetworkManager => "network_manager",
+            Self::Unknown => "unknown",
+        }
+    }
+    pub fn from_backend_str(value: &str) -> Self {
+        match value {
+            "netplan" => Self::Netplan,
+            "systemd-networkd" | "systemd_networkd" => Self::SystemdNetworkd,
+            "ifupdown" => Self::Ifupdown,
+            "networkmanager" | "network_manager" => Self::NetworkManager,
+            _ => Self::Unknown,
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkProfileSpec {
+    pub interface: String,
+    pub dhcp4: bool,
+    pub dhcp6: bool,
+    #[serde(default)]
+    pub addresses: Vec<String>,
+    #[serde(default)]
+    pub gateway4: Option<String>,
+    #[serde(default)]
+    pub gateway6: Option<String>,
+    #[serde(default)]
+    pub nameservers: Vec<String>,
+    #[serde(default)]
+    pub search_domains: Vec<String>,
+    #[serde(default)]
+    pub mtu: Option<u32>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedNetworkProfile {
+    pub interface: String,
+    pub backend: PersistentNetworkBackend,
+    pub file_path: String,
+    pub content: String,
+    pub spec: Option<NetworkProfileSpec>,
+}
+impl NetworkProfileSpec {
+    pub fn validate(&self, delete: bool) -> Result<(), &'static str> {
+        if !valid_network_interface(&self.interface) {
+            return Err("Invalid or protected network interface name");
+        }
+        if delete {
+            return Ok(());
+        }
+        if !self.dhcp4 && !self.dhcp6 && self.addresses.is_empty() {
+            return Err("Enable DHCPv4, DHCPv6, or provide at least one static CIDR address");
+        }
+        if self.addresses.len() > 16 {
+            return Err("Provide at most 16 static CIDR addresses");
+        }
+        if self.addresses.iter().any(|a| !valid_interface_cidr(a)) {
+            return Err(
+                "Address must be a non-loopback, non-link-local IPv4/IPv6 CIDR (e.g. 192.168.1.50/24)",
+            );
+        }
+        if let Some(gw4) = &self.gateway4 {
+            let Ok(std::net::IpAddr::V4(v4)) = gw4.parse::<std::net::IpAddr>() else {
+                return Err("IPv4 gateway must be a valid IPv4 address");
+            };
+            if v4.is_unspecified() || v4.is_loopback() || v4.is_multicast() {
+                return Err("IPv4 gateway must be a unicast non-loopback address");
+            }
+        }
+        if let Some(gw6) = &self.gateway6 {
+            let Ok(std::net::IpAddr::V6(v6)) = gw6.parse::<std::net::IpAddr>() else {
+                return Err("IPv6 gateway must be a valid IPv6 address");
+            };
+            if v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || is_ipv6_link_local(v6)
+            {
+                return Err("IPv6 gateway must be a unicast non-link-local address");
+            }
+        }
+        if self.nameservers.len() > 8 {
+            return Err("Provide at most 8 DNS nameservers");
+        }
+        for ns in &self.nameservers {
+            let Ok(ip) = ns.parse::<std::net::IpAddr>() else {
+                return Err("DNS nameservers must be valid IPv4 or IPv6 addresses");
+            };
+            if ip.is_unspecified() || ip.is_multicast() {
+                return Err("DNS nameserver cannot be unspecified or multicast");
+            }
+        }
+        if self.search_domains.len() > 6 {
+            return Err("Provide at most 6 DNS search domains");
+        }
+        if self.search_domains.iter().any(|d| !valid_search_domain(d)) {
+            return Err("Invalid DNS search domain");
+        }
+        if let Some(mtu) = self.mtu
+            && !(576..=9000).contains(&mtu)
+        {
+            return Err("MTU must be between 576 and 9000 bytes");
+        }
+        Ok(())
+    }
+}
+pub fn network_profile_path(
+    backend: PersistentNetworkBackend,
+    interface: &str,
+) -> Option<(&'static str, String)> {
+    if !valid_network_interface(interface) {
+        return None;
+    }
+    match backend {
+        PersistentNetworkBackend::Netplan => {
+            Some(("/etc/netplan", format!("99-linuxpilot-{interface}.yaml")))
+        }
+        PersistentNetworkBackend::SystemdNetworkd => Some((
+            "/etc/systemd/network",
+            format!("99-linuxpilot-{interface}.network"),
+        )),
+        PersistentNetworkBackend::Ifupdown => {
+            if interface.contains('.') {
+                return None;
+            }
+            Some((
+                "/etc/network/interfaces.d",
+                format!("99-linuxpilot-{interface}"),
+            ))
+        }
+        PersistentNetworkBackend::NetworkManager | PersistentNetworkBackend::Unknown => None,
+    }
+}
+pub fn expected_dropin_path(backend: PersistentNetworkBackend, interface: &str) -> Option<String> {
+    let (dir, file) = network_profile_path(backend, interface)?;
+    Some(format!("{dir}/{file}"))
+}
+pub fn render_network_profile(
+    backend: PersistentNetworkBackend,
+    spec: &NetworkProfileSpec,
+) -> Result<String, &'static str> {
+    spec.validate(false)?;
+    match backend {
+        PersistentNetworkBackend::Netplan => {
+            let mut out = String::from("# Managed by LinuxPilot — do not edit manually\n");
+            out.push_str("network:\n  version: 2\n  ethernets:\n");
+            out.push_str(&format!("    {}:\n", spec.interface));
+            out.push_str(&format!("      dhcp4: {}\n", spec.dhcp4));
+            out.push_str(&format!("      dhcp6: {}\n", spec.dhcp6));
+            if !spec.addresses.is_empty() {
+                out.push_str("      addresses:\n");
+                for addr in &spec.addresses {
+                    out.push_str(&format!("        - {addr}\n"));
+                }
+            }
+            if spec.gateway4.is_some() || spec.gateway6.is_some() {
+                out.push_str("      routes:\n");
+                if let Some(gw4) = &spec.gateway4 {
+                    out.push_str("        - to: default\n");
+                    out.push_str(&format!("          via: {gw4}\n"));
+                }
+                if let Some(gw6) = &spec.gateway6 {
+                    out.push_str("        - to: default\n");
+                    out.push_str(&format!("          via: {gw6}\n"));
+                }
+            }
+            if !spec.nameservers.is_empty() || !spec.search_domains.is_empty() {
+                out.push_str("      nameservers:\n");
+                if !spec.nameservers.is_empty() {
+                    out.push_str("        addresses:\n");
+                    for ns in &spec.nameservers {
+                        out.push_str(&format!("          - {ns}\n"));
+                    }
+                }
+                if !spec.search_domains.is_empty() {
+                    out.push_str("        search:\n");
+                    for d in &spec.search_domains {
+                        out.push_str(&format!("          - {d}\n"));
+                    }
+                }
+            }
+            if let Some(mtu) = spec.mtu {
+                out.push_str(&format!("      mtu: {mtu}\n"));
+            }
+            Ok(out)
+        }
+        PersistentNetworkBackend::SystemdNetworkd => {
+            let mut out = String::from("# Managed by LinuxPilot — do not edit manually\n");
+            out.push_str("[Match]\n");
+            out.push_str(&format!("Name={}\n\n", spec.interface));
+            out.push_str("[Network]\n");
+            let dhcp = match (spec.dhcp4, spec.dhcp6) {
+                (true, true) => "yes",
+                (true, false) => "ipv4",
+                (false, true) => "ipv6",
+                (false, false) => "no",
+            };
+            out.push_str(&format!("DHCP={dhcp}\n"));
+            for addr in &spec.addresses {
+                out.push_str(&format!("Address={addr}\n"));
+            }
+            if let Some(gw4) = &spec.gateway4 {
+                out.push_str(&format!("Gateway={gw4}\n"));
+            }
+            if let Some(gw6) = &spec.gateway6 {
+                out.push_str(&format!("Gateway={gw6}\n"));
+            }
+            for ns in &spec.nameservers {
+                out.push_str(&format!("DNS={ns}\n"));
+            }
+            if !spec.search_domains.is_empty() {
+                out.push_str(&format!("Domains={}\n", spec.search_domains.join(" ")));
+            }
+            if let Some(mtu) = spec.mtu {
+                out.push_str(&format!("\n[Link]\nMTUBytes={mtu}\n"));
+            }
+            Ok(out)
+        }
+        PersistentNetworkBackend::Ifupdown => {
+            if spec.interface.contains('.') {
+                return Err(
+                    "ifupdown drop-ins under /etc/network/interfaces.d do not support '.' in interface names",
+                );
+            }
+            let mut v4_addrs = Vec::new();
+            let mut v6_addrs = Vec::new();
+            for addr in &spec.addresses {
+                if let Some((ip, _)) = parse_cidr(addr) {
+                    if ip.is_ipv4() {
+                        v4_addrs.push(addr.as_str());
+                    } else {
+                        v6_addrs.push(addr.as_str());
+                    }
+                }
+            }
+            let emit_v4 = spec.dhcp4 || !v4_addrs.is_empty();
+            let emit_v6 = spec.dhcp6 || !v6_addrs.is_empty();
+            let mut out = String::from("# Managed by LinuxPilot — do not edit manually\n");
+            out.push_str(&format!("auto {}\n", spec.interface));
+            let mut shared_opts_emitted = false;
+            if emit_v4 {
+                if spec.dhcp4 {
+                    out.push_str(&format!("iface {} inet dhcp\n", spec.interface));
+                    for addr in &v4_addrs {
+                        out.push_str(&format!(
+                            "    post-up /sbin/ip addr replace {addr} dev {}\n",
+                            spec.interface
+                        ));
+                    }
+                } else {
+                    out.push_str(&format!("iface {} inet static\n", spec.interface));
+                    for addr in &v4_addrs {
+                        out.push_str(&format!("    address {addr}\n"));
+                    }
+                    if let Some(gw4) = &spec.gateway4 {
+                        out.push_str(&format!("    gateway {gw4}\n"));
+                    }
+                }
+                if let Some(mtu) = spec.mtu {
+                    out.push_str(&format!("    mtu {mtu}\n"));
+                }
+                if !spec.nameservers.is_empty() {
+                    out.push_str(&format!(
+                        "    dns-nameservers {}\n",
+                        spec.nameservers.join(" ")
+                    ));
+                }
+                if !spec.search_domains.is_empty() {
+                    out.push_str(&format!(
+                        "    dns-search {}\n",
+                        spec.search_domains.join(" ")
+                    ));
+                }
+                shared_opts_emitted = true;
+            }
+            if emit_v6 {
+                if spec.dhcp6 {
+                    out.push_str(&format!("iface {} inet6 dhcp\n", spec.interface));
+                    for addr in &v6_addrs {
+                        out.push_str(&format!(
+                            "    post-up /sbin/ip -6 addr replace {addr} dev {}\n",
+                            spec.interface
+                        ));
+                    }
+                } else {
+                    out.push_str(&format!("iface {} inet6 static\n", spec.interface));
+                    for addr in &v6_addrs {
+                        out.push_str(&format!("    address {addr}\n"));
+                    }
+                    if let Some(gw6) = &spec.gateway6 {
+                        out.push_str(&format!("    gateway {gw6}\n"));
+                    }
+                }
+                if !shared_opts_emitted {
+                    if let Some(mtu) = spec.mtu {
+                        out.push_str(&format!("    mtu {mtu}\n"));
+                    }
+                    if !spec.nameservers.is_empty() {
+                        out.push_str(&format!(
+                            "    dns-nameservers {}\n",
+                            spec.nameservers.join(" ")
+                        ));
+                    }
+                    if !spec.search_domains.is_empty() {
+                        out.push_str(&format!(
+                            "    dns-search {}\n",
+                            spec.search_domains.join(" ")
+                        ));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        PersistentNetworkBackend::NetworkManager | PersistentNetworkBackend::Unknown => {
+            Err("Persistent profile authoring is not supported for this network backend")
+        }
+    }
+}
+fn parse_yaml_bool(val: &str) -> Option<bool> {
+    match val
+        .trim()
+        .trim_matches(['"', '\''])
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "true" | "yes" => Some(true),
+        "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+pub fn parse_managed_network_profile(
+    backend: PersistentNetworkBackend,
+    interface: &str,
+    content: &str,
+) -> Option<NetworkProfileSpec> {
+    if !valid_network_interface(interface) {
+        return None;
+    }
+    let mut spec = NetworkProfileSpec {
+        interface: interface.to_string(),
+        dhcp4: false,
+        dhcp6: false,
+        addresses: Vec::new(),
+        gateway4: None,
+        gateway6: None,
+        nameservers: Vec::new(),
+        search_domains: Vec::new(),
+        mtu: None,
+    };
+    match backend {
+        PersistentNetworkBackend::Netplan => {
+            let mut in_ethernets = false;
+            let mut in_iface = false;
+            let mut section: Option<&str> = None;
+            let mut ns_section: Option<&str> = None;
+            let mut saw_iface = false;
+            for raw_line in content.lines() {
+                let no_comment = raw_line.split('#').next().unwrap_or("");
+                let trimmed = no_comment.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let indent = raw_line.len() - raw_line.trim_start().len();
+                if indent == 0 {
+                    in_ethernets = false;
+                    in_iface = false;
+                    section = None;
+                    ns_section = None;
+                    continue;
+                }
+                if indent == 2 {
+                    in_ethernets = trimmed == "ethernets:";
+                    in_iface = false;
+                    section = None;
+                    ns_section = None;
+                    continue;
+                }
+                if indent == 4 && in_ethernets {
+                    let key = trimmed.trim_end_matches(':').trim_matches(['"', '\'']);
+                    in_iface = key == interface;
+                    if in_iface {
+                        saw_iface = true;
+                    }
+                    section = None;
+                    ns_section = None;
+                    continue;
+                }
+                if !in_iface {
+                    continue;
+                }
+                if indent == 6 {
+                    ns_section = None;
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        let k = k.trim();
+                        let v = v.trim();
+                        match k {
+                            "dhcp4" => {
+                                spec.dhcp4 = parse_yaml_bool(v)?;
+                                section = None;
+                            }
+                            "dhcp6" => {
+                                spec.dhcp6 = parse_yaml_bool(v)?;
+                                section = None;
+                            }
+                            "mtu" => {
+                                spec.mtu = v.parse::<u32>().ok();
+                                section = None;
+                            }
+                            "addresses" => section = Some("addresses"),
+                            "routes" => section = Some("routes"),
+                            "nameservers" => section = Some("nameservers"),
+                            _ => section = None,
+                        }
+                    }
+                    continue;
+                }
+                match section {
+                    Some("addresses") if indent >= 8 => {
+                        if let Some(item) = trimmed.strip_prefix("- ") {
+                            spec.addresses
+                                .push(item.trim().trim_matches(['"', '\'']).to_string());
+                        }
+                    }
+                    Some("routes") if indent >= 8 => {
+                        let rest = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim();
+                        if let Some(via) = rest.strip_prefix("via:") {
+                            let gw = via.trim().trim_matches(['"', '\'']);
+                            match gw.parse::<std::net::IpAddr>().ok()? {
+                                std::net::IpAddr::V4(_) => spec.gateway4 = Some(gw.to_string()),
+                                std::net::IpAddr::V6(_) => spec.gateway6 = Some(gw.to_string()),
+                            }
+                        }
+                    }
+                    Some("nameservers") if indent == 8 => {
+                        ns_section = match trimmed {
+                            "addresses:" => Some("addresses"),
+                            "search:" => Some("search"),
+                            _ => None,
+                        };
+                    }
+                    Some("nameservers") if indent >= 10 => {
+                        if let Some(item) = trimmed.strip_prefix("- ") {
+                            let val = item.trim().trim_matches(['"', '\'']).to_string();
+                            match ns_section {
+                                Some("addresses") => spec.nameservers.push(val),
+                                Some("search") => spec.search_domains.push(val),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !saw_iface {
+                return None;
+            }
+            spec.validate(false).ok().map(|()| spec)
+        }
+        PersistentNetworkBackend::SystemdNetworkd => {
+            let mut section = String::new();
+            let mut matched_iface = false;
+            for raw_line in content.lines() {
+                let line = raw_line.split('#').next().unwrap_or("").trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if line.starts_with('[') && line.ends_with(']') {
+                    section = line[1..line.len() - 1].trim().to_string();
+                    continue;
+                }
+                let Some((k, v)) = line.split_once('=') else {
+                    continue;
+                };
+                let k = k.trim();
+                let v = v.trim();
+                match (section.as_str(), k) {
+                    ("Match", "Name") => {
+                        if v == interface {
+                            matched_iface = true;
+                        }
+                    }
+                    ("Network", "DHCP") => match v.to_ascii_lowercase().as_str() {
+                        "yes" | "true" => {
+                            spec.dhcp4 = true;
+                            spec.dhcp6 = true;
+                        }
+                        "ipv4" => {
+                            spec.dhcp4 = true;
+                            spec.dhcp6 = false;
+                        }
+                        "ipv6" => {
+                            spec.dhcp4 = false;
+                            spec.dhcp6 = true;
+                        }
+                        "no" | "false" => {
+                            spec.dhcp4 = false;
+                            spec.dhcp6 = false;
+                        }
+                        _ => {}
+                    },
+                    ("Network", "Address") => spec.addresses.push(v.to_string()),
+                    ("Network", "Gateway") => match v.parse::<std::net::IpAddr>().ok()? {
+                        std::net::IpAddr::V4(_) => spec.gateway4 = Some(v.to_string()),
+                        std::net::IpAddr::V6(_) => spec.gateway6 = Some(v.to_string()),
+                    },
+                    ("Network", "DNS") => {
+                        for ns in v.split_whitespace() {
+                            spec.nameservers.push(ns.to_string());
+                        }
+                    }
+                    ("Network", "Domains") => {
+                        for d in v.split_whitespace() {
+                            spec.search_domains.push(d.to_string());
+                        }
+                    }
+                    ("Link", "MTUBytes") => {
+                        spec.mtu = v.parse::<u32>().ok();
+                    }
+                    _ => {}
+                }
+            }
+            if !matched_iface {
+                return None;
+            }
+            spec.validate(false).ok().map(|()| spec)
+        }
+        PersistentNetworkBackend::Ifupdown => {
+            let mut active_family: Option<&str> = None;
+            let mut saw_iface = false;
+            for raw_line in content.lines() {
+                let line = raw_line.split('#').next().unwrap_or("").trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.first() == Some(&"auto") {
+                    active_family = None;
+                    continue;
+                }
+                if parts.len() >= 4 && parts[0] == "iface" {
+                    if parts[1] == interface {
+                        saw_iface = true;
+                        match (parts[2], parts[3]) {
+                            ("inet", "dhcp") => {
+                                spec.dhcp4 = true;
+                                active_family = Some("inet");
+                            }
+                            ("inet", "static") => {
+                                active_family = Some("inet");
+                            }
+                            ("inet6", "dhcp") => {
+                                spec.dhcp6 = true;
+                                active_family = Some("inet6");
+                            }
+                            ("inet6", "static") => {
+                                active_family = Some("inet6");
+                            }
+                            _ => active_family = None,
+                        }
+                    } else {
+                        active_family = None;
+                    }
+                    continue;
+                }
+                if active_family.is_none() || parts.len() < 2 {
+                    continue;
+                }
+                match parts[0] {
+                    "address" => spec.addresses.push(parts[1].to_string()),
+                    "gateway" => match parts[1].parse::<std::net::IpAddr>().ok()? {
+                        std::net::IpAddr::V4(_) => spec.gateway4 = Some(parts[1].to_string()),
+                        std::net::IpAddr::V6(_) => spec.gateway6 = Some(parts[1].to_string()),
+                    },
+                    "mtu" => spec.mtu = parts[1].parse::<u32>().ok(),
+                    "dns-nameservers" => {
+                        for ns in &parts[1..] {
+                            spec.nameservers.push((*ns).to_string());
+                        }
+                    }
+                    "dns-search" => {
+                        for d in &parts[1..] {
+                            spec.search_domains.push((*d).to_string());
+                        }
+                    }
+                    "post-up" | "up" => {
+                        if let Some(pos) = parts.iter().position(|p| *p == "replace" || *p == "add")
+                            && let Some(cidr) = parts.get(pos + 1)
+                            && valid_interface_cidr(cidr)
+                        {
+                            spec.addresses.push((*cidr).to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !saw_iface {
+                return None;
+            }
+            spec.validate(false).ok().map(|()| spec)
+        }
+        PersistentNetworkBackend::NetworkManager | PersistentNetworkBackend::Unknown => None,
+    }
 }
 /// Parse a strict `<ip>/<prefix>` CIDR block.
 pub fn parse_cidr(value: &str) -> Option<(std::net::IpAddr, u8)> {
@@ -1243,12 +1957,12 @@ impl Operation {
             } if *pid <= 1 || *pid > i32::MAX as u32 || *start_time == 0 => {
                 return Err("Invalid process identity");
             }
-            Self::Chmod { path, mode }
+            Self::Chmod { path, mode, .. }
                 if !valid_confined_path(path) || *mode > 0o777 || mode & 0o002 != 0 =>
             {
                 return Err("Invalid confined path or prohibited file mode");
             }
-            Self::Chown { path, uid, gid }
+            Self::Chown { path, uid, gid, .. }
                 if !valid_confined_path(path)
                     || *uid == 0
                     || *gid == 0
@@ -1257,7 +1971,7 @@ impl Operation {
             {
                 return Err("Invalid confined path or prohibited owner identity");
             }
-            Self::SetAcl { path, entries }
+            Self::SetAcl { path, entries, .. }
                 if !valid_confined_path(path) || !valid_acl_entries(entries) =>
             {
                 return Err("Invalid confined path or prohibited POSIX ACL specification");
@@ -1286,6 +2000,14 @@ impl Operation {
                 {
                     return Err("Invalid list of approved removals");
                 }
+            }
+            Self::SetPackageHold { package, .. } => {
+                if !valid_package_name(package) {
+                    return Err("Invalid Debian package name");
+                }
+            }
+            Self::ConfigureUnattendedUpgrades { config } => {
+                config.validate()?;
             }
             Self::SetAptSource { file, .. } => {
                 if !valid_apt_source_file(file) {
@@ -1371,6 +2093,16 @@ impl Operation {
                 }
                 valid_network_change(change)?;
             }
+            Self::NetworkProfile {
+                profile,
+                delete,
+                rollback_seconds,
+            } => {
+                if !valid_rollback_seconds(*rollback_seconds) {
+                    return Err("Rollback timeout must be between 30 and 300 seconds");
+                }
+                profile.validate(*delete)?;
+            }
             Self::ConfirmRollback { id, .. } | Self::RevertRollback { id, .. }
                 if !valid_rollback_id(id) =>
             {
@@ -1420,16 +2152,19 @@ impl Operation {
             Self::Service { .. } => "services.manage",
             Self::Signal { .. } => "processes.manage",
             Self::Chmod { .. } | Self::Chown { .. } | Self::SetAcl { .. } => "permissions.manage",
-            Self::Packages { .. } | Self::SetAptSource { .. } => "packages.manage",
+            Self::Packages { .. }
+            | Self::SetAptSource { .. }
+            | Self::SetPackageHold { .. }
+            | Self::ConfigureUnattendedUpgrades { .. } => "packages.manage",
             Self::StorageMount { .. } => "storage.manage",
             Self::Firewall { .. } => "firewall.manage",
             Self::SshConfig { .. } => "ssh.manage",
-            Self::Network { .. } => "network.manage",
+            Self::Network { .. } | Self::NetworkProfile { .. } => "network.manage",
             Self::ConfirmRollback { domain, .. } | Self::RevertRollback { domain, .. } => {
                 match domain {
                     RollbackDomain::Firewall => "firewall.manage",
                     RollbackDomain::Ssh => "ssh.manage",
-                    RollbackDomain::Network => "network.manage",
+                    RollbackDomain::Network | RollbackDomain::NetworkProfile => "network.manage",
                 }
             }
             Self::DockerContainer { .. } => "docker.manage",
@@ -1467,6 +2202,8 @@ impl Operation {
                 PackageAction::Repair => "package_repair",
             },
             Self::SetAptSource { .. } => "set_apt_source",
+            Self::SetPackageHold { .. } => "set_package_hold",
+            Self::ConfigureUnattendedUpgrades { .. } => "configure_unattended_upgrades",
             Self::StorageMount { .. } => "storage_mount",
             Self::Firewall { change, .. } => match change {
                 FirewallChange::Enable => "firewall_enable",
@@ -1485,6 +2222,7 @@ impl Operation {
                 NetworkChange::AddRoute { .. } => "network_add_route",
                 NetworkChange::DeleteRoute { .. } => "network_delete_route",
             },
+            Self::NetworkProfile { .. } => "network_profile",
             Self::ConfirmRollback { .. } => "rollback_confirm",
             Self::RevertRollback { .. } => "rollback_revert",
             Self::DockerContainer { action, .. } => match action {
@@ -1526,8 +2264,20 @@ impl Operation {
                 group, username, ..
             } => format!("{group}:{username}"),
             Self::Signal { pid, .. } => pid.to_string(),
-            Self::Chmod { path, .. } | Self::Chown { path, .. } | Self::SetAcl { path, .. } => {
-                path.clone()
+            Self::Chmod {
+                path, recursive, ..
+            }
+            | Self::Chown {
+                path, recursive, ..
+            }
+            | Self::SetAcl {
+                path, recursive, ..
+            } => {
+                if *recursive {
+                    format!("{path} (recursive)")
+                } else {
+                    path.clone()
+                }
             }
             Self::Packages {
                 action, packages, ..
@@ -1540,6 +2290,12 @@ impl Operation {
             }
             Self::SetAptSource { file, enabled } => {
                 format!("{file}:{}", if *enabled { "enabled" } else { "disabled" })
+            }
+            Self::SetPackageHold { package, hold } => {
+                format!("{}:{package}", if *hold { "hold" } else { "unhold" })
+            }
+            Self::ConfigureUnattendedUpgrades { .. } => {
+                "99linuxpilot-unattended-upgrades".to_string()
             }
             Self::StorageMount { target, action } => {
                 format!("{}:{target}", action.as_str())
@@ -1600,6 +2356,13 @@ impl Operation {
                     ..
                 } => format!("route:-{destination}@{interface}"),
             },
+            Self::NetworkProfile {
+                profile, delete, ..
+            } => format!(
+                "{}:{}",
+                if *delete { "delete" } else { "upsert" },
+                profile.interface
+            ),
             Self::ConfirmRollback { domain, id } | Self::RevertRollback { domain, id } => {
                 format!("{}:{id}", domain.as_str())
             }
@@ -1661,6 +2424,16 @@ pub enum HelperRequest {
     StorageStatus,
     /// Read-only live network interfaces, routes, DNS, listeners, persistent backend, and rollback state.
     NetworkStatus,
+    /// Read-only list of LinuxPilot-managed persistent network profile drop-ins.
+    NetworkProfiles,
+    /// Read-only preview/diff of a persistent network profile drop-in.
+    NetworkProfilePreview {
+        profile: NetworkProfileSpec,
+        #[serde(default)]
+        delete: bool,
+        #[serde(default)]
+        backend: Option<PersistentNetworkBackend>,
+    },
     /// User-scoped home-directory filesystem action executed by a privilege-dropped
     /// worker running as the signed-in user identified by `token`.
     UserFs { token: String, action: UserFsAction },
@@ -1702,6 +2475,17 @@ impl std::fmt::Debug for HelperRequest {
             Self::SchedulerStatus => f.write_str("SchedulerStatus"),
             Self::StorageStatus => f.write_str("StorageStatus"),
             Self::NetworkStatus => f.write_str("NetworkStatus"),
+            Self::NetworkProfiles => f.write_str("NetworkProfiles"),
+            Self::NetworkProfilePreview {
+                profile,
+                delete,
+                backend,
+            } => f
+                .debug_struct("NetworkProfilePreview")
+                .field("interface", &profile.interface)
+                .field("delete", delete)
+                .field("backend", backend)
+                .finish(),
             Self::UserFs { action, .. } => f
                 .debug_struct("UserFs")
                 .field("action", &action.kind())
@@ -2039,7 +2823,8 @@ mod tests {
             Operation::Chown {
                 path: "notes.txt".into(),
                 uid: 0,
-                gid: 1000
+                gid: 1000,
+                recursive: false,
             }
             .validate_input()
             .is_err()
@@ -2048,7 +2833,8 @@ mod tests {
             Operation::Chown {
                 path: "../secret".into(),
                 uid: 1000,
-                gid: 1000
+                gid: 1000,
+                recursive: false,
             }
             .validate_input()
             .is_err()
@@ -2715,5 +3501,293 @@ mod tests {
         ] {
             assert!(bad.validate_input().is_err(), "expected error for {bad:?}");
         }
+    }
+
+    #[test]
+    fn package_hold_and_unattended_upgrades_validate_strictly() {
+        assert!(valid_reboot_time("00:00"));
+        assert!(valid_reboot_time("23:59"));
+        assert!(!valid_reboot_time("24:00"));
+        assert!(!valid_reboot_time("12:60"));
+        assert!(!valid_reboot_time("2:30"));
+        assert!(!valid_reboot_time("12:3"));
+        assert!(!valid_reboot_time("ab:cd"));
+
+        let hold = Operation::SetPackageHold {
+            package: "nginx".into(),
+            hold: true,
+        };
+        assert!(hold.validate_input().is_ok());
+        assert_eq!(hold.permission(), "packages.manage");
+        assert_eq!(hold.kind(), "set_package_hold");
+        assert_eq!(hold.target(), "hold:nginx");
+
+        let unhold = Operation::SetPackageHold {
+            package: "libc6:arm64".into(),
+            hold: false,
+        };
+        assert!(unhold.validate_input().is_ok());
+        assert_eq!(unhold.target(), "unhold:libc6:arm64");
+
+        assert!(
+            Operation::SetPackageHold {
+                package: "-bad".into(),
+                hold: true,
+            }
+            .validate_input()
+            .is_err()
+        );
+
+        let ua_ok = Operation::ConfigureUnattendedUpgrades {
+            config: UnattendedUpgradesConfig {
+                enabled: true,
+                origins_mode: UnattendedOriginsMode::SecurityOnly,
+                auto_reboot: true,
+                auto_reboot_time: Some("03:30".into()),
+                remove_unused_dependencies: true,
+                remove_unused_kernel_packages: true,
+                autoclean_interval_days: 7,
+            },
+        };
+        assert!(ua_ok.validate_input().is_ok());
+        assert_eq!(ua_ok.permission(), "packages.manage");
+        assert_eq!(ua_ok.kind(), "configure_unattended_upgrades");
+        assert_eq!(ua_ok.target(), "99linuxpilot-unattended-upgrades");
+
+        let ua_bad_time = Operation::ConfigureUnattendedUpgrades {
+            config: UnattendedUpgradesConfig {
+                enabled: true,
+                origins_mode: UnattendedOriginsMode::AllUpdates,
+                auto_reboot: true,
+                auto_reboot_time: Some("25:00".into()),
+                remove_unused_dependencies: false,
+                remove_unused_kernel_packages: false,
+                autoclean_interval_days: 7,
+            },
+        };
+        assert!(ua_bad_time.validate_input().is_err());
+
+        let ua_bad_days = Operation::ConfigureUnattendedUpgrades {
+            config: UnattendedUpgradesConfig {
+                enabled: true,
+                origins_mode: UnattendedOriginsMode::AllUpdates,
+                auto_reboot: false,
+                auto_reboot_time: None,
+                remove_unused_dependencies: false,
+                remove_unused_kernel_packages: false,
+                autoclean_interval_days: 366,
+            },
+        };
+        assert!(ua_bad_days.validate_input().is_err());
+    }
+
+    #[test]
+    fn network_profiles_validate_render_and_round_trip() {
+        assert!(!valid_network_interface("eth0..1"));
+        assert!(!valid_network_interface(".."));
+        assert!(!valid_network_interface("lo"));
+        assert!(valid_network_interface("eth0.100"));
+
+        assert!(valid_search_domain("corp.example.com"));
+        assert!(valid_search_domain("local"));
+        assert!(!valid_search_domain(""));
+        assert!(!valid_search_domain("-bad.example"));
+        assert!(!valid_search_domain("bad-.example"));
+        assert!(!valid_search_domain("bad..example"));
+        assert!(!valid_search_domain("bad domain"));
+
+        assert_eq!(RollbackDomain::NetworkProfile.as_str(), "network_profile");
+        assert_eq!(
+            RollbackDomain::from_str_name("network_profile"),
+            Some(RollbackDomain::NetworkProfile)
+        );
+        assert_eq!(
+            RollbackDomain::NetworkProfile.timer_unit(),
+            "linuxpilot-rollback-network-profile.timer"
+        );
+        assert_eq!(
+            RollbackDomain::NetworkProfile.service_unit(),
+            "linuxpilot-rollback-network-profile.service"
+        );
+        assert_eq!(
+            Operation::ConfirmRollback {
+                domain: RollbackDomain::NetworkProfile,
+                id: "0123456789abcdef".into(),
+            }
+            .permission(),
+            "network.manage"
+        );
+
+        assert_eq!(
+            expected_dropin_path(PersistentNetworkBackend::Netplan, "eth0").as_deref(),
+            Some("/etc/netplan/99-linuxpilot-eth0.yaml")
+        );
+        assert_eq!(
+            expected_dropin_path(PersistentNetworkBackend::SystemdNetworkd, "eth0").as_deref(),
+            Some("/etc/systemd/network/99-linuxpilot-eth0.network")
+        );
+        assert_eq!(
+            expected_dropin_path(PersistentNetworkBackend::Ifupdown, "eth0").as_deref(),
+            Some("/etc/network/interfaces.d/99-linuxpilot-eth0")
+        );
+        assert!(expected_dropin_path(PersistentNetworkBackend::Ifupdown, "eth0.10").is_none());
+        assert!(expected_dropin_path(PersistentNetworkBackend::NetworkManager, "eth0").is_none());
+
+        let dual_stack = NetworkProfileSpec {
+            interface: "eth0".into(),
+            dhcp4: false,
+            dhcp6: false,
+            addresses: vec!["192.168.10.20/24".into(), "2001:db8::20/64".into()],
+            gateway4: Some("192.168.10.1".into()),
+            gateway6: Some("2001:db8::1".into()),
+            nameservers: vec!["1.1.1.1".into(), "2001:4860:4860::8888".into()],
+            search_domains: vec!["lab.internal".into(), "example.com".into()],
+            mtu: Some(1500),
+        };
+        for backend in [
+            PersistentNetworkBackend::Netplan,
+            PersistentNetworkBackend::SystemdNetworkd,
+            PersistentNetworkBackend::Ifupdown,
+        ] {
+            let rendered = render_network_profile(backend, &dual_stack).unwrap();
+            let parsed = parse_managed_network_profile(backend, "eth0", &rendered).unwrap();
+            assert_eq!(parsed, dual_stack, "round-trip failed for {backend:?}");
+        }
+
+        // IPv6-only ifupdown profile must not emit an empty `inet` stanza.
+        let v6_only = NetworkProfileSpec {
+            interface: "enp1s0".into(),
+            dhcp4: false,
+            dhcp6: false,
+            addresses: vec!["2001:db8::50/64".into()],
+            gateway4: None,
+            gateway6: Some("2001:db8::1".into()),
+            nameservers: vec!["2001:4860:4860::8888".into()],
+            search_domains: vec![],
+            mtu: Some(1480),
+        };
+        let ifup_v6 = render_network_profile(PersistentNetworkBackend::Ifupdown, &v6_only).unwrap();
+        assert!(!ifup_v6.contains("inet static") && !ifup_v6.contains("inet dhcp"));
+        assert!(ifup_v6.contains("iface enp1s0 inet6 static"));
+        assert_eq!(
+            parse_managed_network_profile(PersistentNetworkBackend::Ifupdown, "enp1s0", &ifup_v6),
+            Some(v6_only)
+        );
+
+        let op = Operation::NetworkProfile {
+            profile: dual_stack.clone(),
+            delete: false,
+            rollback_seconds: Some(60),
+        };
+        assert!(op.validate_input().is_ok());
+        assert_eq!(op.permission(), "network.manage");
+        assert_eq!(op.kind(), "network_profile");
+        assert_eq!(op.target(), "upsert:eth0");
+
+        let del_op = Operation::NetworkProfile {
+            profile: NetworkProfileSpec {
+                interface: "eth0".into(),
+                dhcp4: false,
+                dhcp6: false,
+                addresses: vec![],
+                gateway4: None,
+                gateway6: None,
+                nameservers: vec![],
+                search_domains: vec![],
+                mtu: None,
+            },
+            delete: true,
+            rollback_seconds: None,
+        };
+        assert!(del_op.validate_input().is_ok());
+        assert_eq!(del_op.target(), "delete:eth0");
+
+        // Invalid specs: neither DHCP nor static address, link-local gateway6, bad MTU
+        let empty_non_delete = NetworkProfileSpec {
+            interface: "eth0".into(),
+            dhcp4: false,
+            dhcp6: false,
+            addresses: vec![],
+            gateway4: None,
+            gateway6: None,
+            nameservers: vec![],
+            search_domains: vec![],
+            mtu: None,
+        };
+        assert!(empty_non_delete.validate(false).is_err());
+
+        let link_local_gw6 = NetworkProfileSpec {
+            gateway6: Some("fe80::1".into()),
+            ..dual_stack.clone()
+        };
+        assert!(link_local_gw6.validate(false).is_err());
+
+        let preview_req: HelperRequest = serde_json::from_str(
+            r#"{"request":"network_profile_preview","profile":{"interface":"eth0","dhcp4":true,"dhcp6":false}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            preview_req,
+            HelperRequest::NetworkProfilePreview {
+                delete: false,
+                backend: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn recursive_permission_operations_default_false_and_annotate_target() {
+        let legacy: Operation =
+            serde_json::from_str(r#"{"operation":"chmod","path":"dir","mode":420}"#).unwrap();
+        assert_eq!(legacy.target(), "dir");
+        assert!(legacy.validate_input().is_ok());
+
+        let rec_chmod = Operation::Chmod {
+            path: "site/assets".into(),
+            mode: 0o640,
+            recursive: true,
+        };
+        assert!(rec_chmod.validate_input().is_ok());
+        assert_eq!(rec_chmod.target(), "site/assets (recursive)");
+
+        let rec_chown = Operation::Chown {
+            path: "site/assets".into(),
+            uid: 1000,
+            gid: 1000,
+            recursive: true,
+        };
+        assert!(rec_chown.validate_input().is_ok());
+        assert_eq!(rec_chown.target(), "site/assets (recursive)");
+
+        let rec_acl = Operation::SetAcl {
+            path: "site".into(),
+            entries: vec![
+                AclEntry {
+                    subject_type: AclSubjectType::User,
+                    subject: None,
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+                AclEntry {
+                    subject_type: AclSubjectType::Group,
+                    subject: None,
+                    read: true,
+                    write: false,
+                    execute: false,
+                },
+                AclEntry {
+                    subject_type: AclSubjectType::Other,
+                    subject: None,
+                    read: false,
+                    write: false,
+                    execute: false,
+                },
+            ],
+            recursive: true,
+        };
+        assert!(rec_acl.validate_input().is_ok());
+        assert_eq!(rec_acl.target(), "site (recursive)");
     }
 }

@@ -3,9 +3,13 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUpCircle,
   Download,
+  Lock,
   RefreshCw,
+  Save,
   Search,
+  ShieldCheck,
   Trash2,
+  Unlock,
   Wrench,
 } from "lucide-react";
 import { api, mutate } from "../services/api";
@@ -14,9 +18,13 @@ import type {
   AptSourcesResponse,
   OperationJob,
   PackageAction,
+  PackageHoldsResponse,
   PackagePreview,
   PackageUpdates,
   RecordValue,
+  UnattendedOriginsMode,
+  UnattendedUpgradesConfig,
+  UnattendedUpgradesStatus,
 } from "../types/api";
 import { useAllowed } from "../app/context";
 import {
@@ -36,6 +44,22 @@ export interface TransactionRequest {
 }
 const PREVIEWED: PackageAction[] = ["upgrade", "install", "remove", "purge"];
 const FINISHED = ["succeeded", "failed"];
+const DEFAULT_UNATTENDED_FILE =
+  "/etc/apt/apt.conf.d/99linuxpilot-unattended-upgrades";
+const REBOOT_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+function validPackageName(name: string) {
+  const [base, arch] = name.includes(":")
+    ? [name.slice(0, name.indexOf(":")), name.slice(name.indexOf(":") + 1)]
+    : [name, null];
+  const baseOk =
+    base.length >= 2 &&
+    base.length <= 128 &&
+    /^[a-z0-9][a-z0-9+.-]+$/i.test(base) &&
+    /^[a-z0-9+.-]+$/.test(base.slice(1));
+  const archOk = arch === null || /^[a-z0-9-]{1,32}$/.test(arch);
+  return baseOk && archOk;
+}
 
 function display(v: unknown) {
   return v === null || v === undefined || v === "" ? "—" : String(v);
@@ -245,7 +269,27 @@ export function Packages() {
       enabled: boolean;
     } | null>(null),
     [sourceBusy, setSourceBusy] = useState(false),
-    [sourceError, setSourceError] = useState("");
+    [sourceError, setSourceError] = useState(""),
+    [holdInput, setHoldInput] = useState(""),
+    [holdFormError, setHoldFormError] = useState(""),
+    [holdConfirm, setHoldConfirm] = useState<{
+      pkg: string;
+      hold: boolean;
+    } | null>(null),
+    [holdBusy, setHoldBusy] = useState(false),
+    [holdError, setHoldError] = useState(""),
+    [uaEnabled, setUaEnabled] = useState(false),
+    [uaOrigins, setUaOrigins] =
+      useState<UnattendedOriginsMode>("security_only"),
+    [uaRemoveDeps, setUaRemoveDeps] = useState(false),
+    [uaRemoveKernels, setUaRemoveKernels] = useState(false),
+    [uaAutoReboot, setUaAutoReboot] = useState(false),
+    [uaAutoRebootTime, setUaAutoRebootTime] = useState(""),
+    [uaAutocleanDays, setUaAutocleanDays] = useState("7"),
+    [uaFormError, setUaFormError] = useState(""),
+    [uaConfirm, setUaConfirm] = useState<UnattendedUpgradesConfig | null>(null),
+    [uaBusy, setUaBusy] = useState(false),
+    [uaModalError, setUaModalError] = useState("");
   const installed = useQuery({
     queryKey: ["packages", applied],
     queryFn: () =>
@@ -264,16 +308,121 @@ export function Packages() {
     queryFn: () => api<AptSourcesResponse>("/packages/sources"),
     retry: false,
   });
+  const holds = useQuery({
+    queryKey: ["package-holds"],
+    queryFn: () => api<PackageHoldsResponse>("/packages/holds"),
+    retry: false,
+  });
+  const unattended = useQuery({
+    queryKey: ["unattended-upgrades"],
+    queryFn: () =>
+      api<UnattendedUpgradesStatus>("/packages/unattended-upgrades"),
+    retry: false,
+  });
   const info = useQuery({
     queryKey: ["package-detail", detail],
     queryFn: () => api<RecordValue>(`/packages/${encodeURIComponent(detail!)}`),
     enabled: !!detail,
     retry: false,
   });
+  useEffect(() => {
+    const cfg = unattended.data?.config;
+    if (!cfg) return;
+    setUaEnabled(Boolean(cfg.enabled));
+    setUaOrigins(cfg.origins_mode ?? "security_only");
+    setUaRemoveDeps(Boolean(cfg.remove_unused_dependencies));
+    setUaRemoveKernels(Boolean(cfg.remove_unused_kernel_packages));
+    setUaAutoReboot(Boolean(cfg.auto_reboot));
+    setUaAutoRebootTime(cfg.auto_reboot_time ?? "");
+    setUaAutocleanDays(String(cfg.autoclean_interval_days ?? 0));
+  }, [unattended.data?.config]);
   const managed = status.data?.management === true;
   const writable = canManage && managed;
+  const heldPackages = holds.data?.holds ?? [];
+  const heldSet = new Set(heldPackages);
+  const holdsWritable = canManage && holds.data?.management === true;
+  const unattendedWritable = canManage && unattended.data?.management === true;
   function start(action: PackageAction, packages: string[] = []) {
     setRequest({ action, packages });
+  }
+  function openHoldConfirm(pkg: string, hold: boolean) {
+    setHoldError("");
+    setHoldConfirm({ pkg, hold });
+  }
+  async function applyHoldChange() {
+    if (!holdConfirm) return;
+    setHoldBusy(true);
+    setHoldError("");
+    try {
+      await mutate("/operations", {
+        operation: {
+          operation: "set_package_hold",
+          package: holdConfirm.pkg,
+          hold: holdConfirm.hold,
+        },
+        confirmed: true,
+      });
+      if (holdConfirm.hold) setHoldInput("");
+      setHoldConfirm(null);
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["package-holds"] }),
+        client.invalidateQueries({ queryKey: ["package-updates"] }),
+      ]);
+    } catch (e) {
+      setHoldError((e as Error).message);
+    } finally {
+      setHoldBusy(false);
+    }
+  }
+  function submitUnattendedForm(e: FormEvent) {
+    e.preventDefault();
+    setUaFormError("");
+    const days = Number(uaAutocleanDays.trim());
+    if (!Number.isInteger(days) || days < 0 || days > 365) {
+      setUaFormError(
+        "Autoclean interval must be a whole number from 0 to 365.",
+      );
+      return;
+    }
+    const trimmedTime = uaAutoRebootTime.trim();
+    const normalizedTime = trimmedTime === "" ? null : trimmedTime;
+    if (normalizedTime !== null && !REBOOT_TIME_RE.test(normalizedTime)) {
+      setUaFormError("Automatic reboot time must be HH:MM in 24-hour format.");
+      return;
+    }
+    setUaModalError("");
+    setUaConfirm({
+      enabled: uaEnabled,
+      origins_mode: uaOrigins,
+      auto_reboot: uaAutoReboot,
+      auto_reboot_time: normalizedTime,
+      remove_unused_dependencies: uaRemoveDeps,
+      remove_unused_kernel_packages: uaRemoveKernels,
+      autoclean_interval_days: days,
+    });
+  }
+  async function applyUnattendedConfig() {
+    if (!uaConfirm) return;
+    setUaBusy(true);
+    setUaModalError("");
+    try {
+      await mutate("/operations", {
+        operation: {
+          operation: "configure_unattended_upgrades",
+          config: uaConfirm,
+        },
+        confirmed: true,
+      });
+      setUaConfirm(null);
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["unattended-upgrades"] }),
+        client.invalidateQueries({ queryKey: ["package-updates"] }),
+      ]);
+    } catch (e) {
+      setUaModalError((e as Error).message);
+    } finally {
+      setUaBusy(false);
+    }
   }
   async function applySourceToggle() {
     if (!sourceToggle) return;
@@ -493,6 +642,245 @@ export function Packages() {
         </section>
       )}
 
+      <section className="panel settings-panel">
+        <div className="section-toolbar">
+          <h3>
+            <Lock size={16} />
+            Held packages
+          </h3>
+          <Badge tone={heldPackages.length > 0 ? "warn" : "neutral"}>
+            {heldPackages.length} held
+          </Badge>
+        </div>
+        <p className="muted">
+          Packages placed on hold with <code>apt-mark hold</code> are skipped
+          during automatic and manual APT upgrades until unheld.
+        </p>
+        {holds.isPending ? (
+          <p className="muted">Checking held packages…</p>
+        ) : holds.error ? (
+          <Failure error={holds.error} retry={() => void holds.refetch()} />
+        ) : holds.data?.installed === false ? (
+          <Notice>
+            <code>/usr/bin/apt-mark</code> is not installed on this server.
+          </Notice>
+        ) : (
+          <>
+            {heldPackages.length === 0 ? (
+              <p className="muted">No packages are currently held.</p>
+            ) : (
+              <ul className="package-list" aria-label="Held packages">
+                {heldPackages.map((pkg) => (
+                  <li key={pkg} className="row-actions">
+                    <strong>{pkg}</strong>
+                    <Badge tone="warn">Held</Badge>
+                    {holdsWritable && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => openHoldConfirm(pkg, false)}
+                      >
+                        <Unlock size={14} />
+                        Unhold
+                      </Button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {holdsWritable && (
+              <form
+                className="package-search"
+                onSubmit={(e: FormEvent) => {
+                  e.preventDefault();
+                  const pkg = holdInput.trim();
+                  if (!validPackageName(pkg)) {
+                    setHoldFormError(
+                      "Enter a valid Debian package name (for example nginx or libc6:amd64).",
+                    );
+                    return;
+                  }
+                  setHoldFormError("");
+                  openHoldConfirm(pkg, true);
+                }}
+              >
+                <label className="search">
+                  <Lock size={16} />
+                  <input
+                    aria-label="Package to hold"
+                    placeholder="Package name to hold, for example nginx"
+                    value={holdInput}
+                    onChange={(e) => {
+                      setHoldInput(e.target.value);
+                      if (holdFormError) setHoldFormError("");
+                    }}
+                    maxLength={160}
+                  />
+                </label>
+                <Button
+                  type="submit"
+                  variant="outline"
+                  disabled={!holdInput.trim()}
+                >
+                  Hold package
+                </Button>
+              </form>
+            )}
+            {holdFormError && <Notice kind="error">{holdFormError}</Notice>}
+          </>
+        )}
+      </section>
+
+      <section className="panel settings-panel">
+        <div className="section-toolbar">
+          <h3>
+            <ShieldCheck size={16} />
+            Automatic updates (unattended-upgrades)
+          </h3>
+          {unattended.data?.installed === true && (
+            <div className="row-actions">
+              <Badge tone={unattended.data.enabled ? "good" : "neutral"}>
+                {unattended.data.enabled ? "Enabled" : "Disabled"}
+              </Badge>
+              <Badge tone={unattended.data.timer_active ? "good" : "neutral"}>
+                {unattended.data.timer_active
+                  ? "apt-daily-upgrade.timer active"
+                  : "apt-daily-upgrade.timer inactive"}
+              </Badge>
+            </div>
+          )}
+        </div>
+        {unattended.isPending ? (
+          <p className="muted">Checking automatic updates configuration…</p>
+        ) : unattended.error ? (
+          <Failure
+            error={unattended.error}
+            retry={() => void unattended.refetch()}
+          />
+        ) : unattended.data?.installed === false ? (
+          <Notice>
+            {unattended.data.reason ??
+              "unattended-upgrades is not installed on this server."}
+          </Notice>
+        ) : unattended.data?.installed === true ? (
+          <>
+            <p className="muted">
+              Managed drop-in:{" "}
+              <code>
+                {unattended.data.managed_file || DEFAULT_UNATTENDED_FILE}
+              </code>
+              {unattended.data.managed_exists === false && " (not yet written)"}
+            </p>
+            {unattended.data.effective_summary &&
+              unattended.data.effective_summary.length > 0 && (
+                <ul className="package-list">
+                  {unattended.data.effective_summary.map((line) => (
+                    <li key={line} className="muted">
+                      {line}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            <form className="wide-form" onSubmit={submitUnattendedForm}>
+              <label className="checkbox">
+                <input
+                  type="checkbox"
+                  aria-label="Enable automatic updates"
+                  checked={uaEnabled}
+                  disabled={!unattendedWritable}
+                  onChange={(e) => setUaEnabled(e.target.checked)}
+                />
+                Enable periodic package list updates and unattended upgrades
+              </label>
+              <div className="field-row">
+                <label>
+                  Allowed origins
+                  <select
+                    aria-label="Allowed origins"
+                    value={uaOrigins}
+                    disabled={!unattendedWritable}
+                    onChange={(e) =>
+                      setUaOrigins(e.target.value as UnattendedOriginsMode)
+                    }
+                  >
+                    <option value="security_only">Security updates only</option>
+                    <option value="all_updates">
+                      Security and regular updates
+                    </option>
+                  </select>
+                </label>
+                <label>
+                  Autoclean interval (days)
+                  <input
+                    aria-label="Autoclean interval (days)"
+                    type="number"
+                    min={0}
+                    max={365}
+                    value={uaAutocleanDays}
+                    disabled={!unattendedWritable}
+                    onChange={(e) => setUaAutocleanDays(e.target.value)}
+                  />
+                </label>
+              </div>
+              <label className="checkbox">
+                <input
+                  type="checkbox"
+                  aria-label="Remove unused dependencies"
+                  checked={uaRemoveDeps}
+                  disabled={!unattendedWritable}
+                  onChange={(e) => setUaRemoveDeps(e.target.checked)}
+                />
+                Remove unused dependencies after upgrades
+              </label>
+              <label className="checkbox">
+                <input
+                  type="checkbox"
+                  aria-label="Remove unused kernel packages"
+                  checked={uaRemoveKernels}
+                  disabled={!unattendedWritable}
+                  onChange={(e) => setUaRemoveKernels(e.target.checked)}
+                />
+                Remove unused kernel packages after upgrades
+              </label>
+              <div className="field-row">
+                <label className="checkbox">
+                  <input
+                    type="checkbox"
+                    aria-label="Automatic reboot"
+                    checked={uaAutoReboot}
+                    disabled={!unattendedWritable}
+                    onChange={(e) => setUaAutoReboot(e.target.checked)}
+                  />
+                  Automatically reboot when required
+                </label>
+                <label>
+                  Automatic reboot time (HH:MM)
+                  <input
+                    aria-label="Automatic reboot time (HH:MM)"
+                    placeholder="Blank for immediate, or HH:MM (e.g. 03:30)"
+                    value={uaAutoRebootTime}
+                    disabled={!unattendedWritable}
+                    onChange={(e) => setUaAutoRebootTime(e.target.value)}
+                    maxLength={10}
+                  />
+                </label>
+              </div>
+              {uaFormError && <Notice kind="error">{uaFormError}</Notice>}
+              {unattendedWritable && (
+                <div className="row-actions">
+                  <Button type="submit" size="sm">
+                    <Save size={15} />
+                    Save automatic updates…
+                  </Button>
+                </div>
+              )}
+            </form>
+          </>
+        ) : (
+          <p className="muted">Automatic update status is unavailable.</p>
+        )}
+      </section>
+
       {writable && (
         <form
           className="package-search"
@@ -557,17 +945,54 @@ export function Packages() {
               {
                 key: "name",
                 label: "Package",
-                render: (r) => (
-                  <button
-                    type="button"
-                    className="text-button"
-                    onClick={() => setDetail(display(r.name))}
-                  >
-                    <strong>{display(r.name)}</strong>
-                  </button>
-                ),
+                render: (r) => {
+                  const name = display(r.name);
+                  return (
+                    <span className="row-actions">
+                      <button
+                        type="button"
+                        className="text-button"
+                        onClick={() => setDetail(name)}
+                      >
+                        <strong>{name}</strong>
+                      </button>
+                      {heldSet.has(name) && <Badge tone="warn">Held</Badge>}
+                    </span>
+                  );
+                },
               },
               { key: "version", label: "Installed version" },
+              ...(holdsWritable
+                ? [
+                    {
+                      key: "actions",
+                      label: "",
+                      render: (r: RecordValue) => {
+                        const name = display(r.name);
+                        const isHeld = heldSet.has(name);
+                        return (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => openHoldConfirm(name, !isHeld)}
+                          >
+                            {isHeld ? (
+                              <>
+                                <Unlock size={14} />
+                                Unhold
+                              </>
+                            ) : (
+                              <>
+                                <Lock size={14} />
+                                Hold
+                              </>
+                            )}
+                          </Button>
+                        );
+                      },
+                    },
+                  ]
+                : []),
             ]}
           />
         </>
@@ -585,6 +1010,14 @@ export function Packages() {
           <Failure error={info.error} />
         ) : (
           <>
+            {detail && heldSet.has(detail) && (
+              <p>
+                <Badge tone="warn">Held</Badge>{" "}
+                <span className="muted">
+                  This package is held at its installed version.
+                </span>
+              </p>
+            )}
             <dl className="details-list">
               {Object.entries(info.data).map(([k, v]) => (
                 <div key={k}>
@@ -593,37 +1026,63 @@ export function Packages() {
                 </div>
               ))}
             </dl>
-            {writable && detail && (
+            {(writable || holdsWritable) && detail && (
               <div className="row-actions">
-                <Button
-                  variant="outline"
-                  onClick={() => {
-                    setDetail(null);
-                    start("install", [detail]);
-                  }}
-                >
-                  <ArrowUpCircle size={15} />
-                  Upgrade…
-                </Button>
-                <Button
-                  variant="outline"
-                  onClick={() => {
-                    setDetail(null);
-                    start("remove", [detail]);
-                  }}
-                >
-                  <Trash2 size={15} />
-                  Remove…
-                </Button>
-                <Button
-                  variant="destructive"
-                  onClick={() => {
-                    setDetail(null);
-                    start("purge", [detail]);
-                  }}
-                >
-                  Purge…
-                </Button>
+                {holdsWritable && (
+                  <Button
+                    variant="outline"
+                    onClick={() => {
+                      const pkg = detail;
+                      setDetail(null);
+                      openHoldConfirm(pkg, !heldSet.has(pkg));
+                    }}
+                  >
+                    {heldSet.has(detail) ? (
+                      <>
+                        <Unlock size={15} />
+                        Unhold…
+                      </>
+                    ) : (
+                      <>
+                        <Lock size={15} />
+                        Hold…
+                      </>
+                    )}
+                  </Button>
+                )}
+                {writable && (
+                  <>
+                    <Button
+                      variant="outline"
+                      onClick={() => {
+                        setDetail(null);
+                        start("install", [detail]);
+                      }}
+                    >
+                      <ArrowUpCircle size={15} />
+                      Upgrade…
+                    </Button>
+                    <Button
+                      variant="outline"
+                      onClick={() => {
+                        setDetail(null);
+                        start("remove", [detail]);
+                      }}
+                    >
+                      <Trash2 size={15} />
+                      Remove…
+                    </Button>
+                    <Button
+                      variant="destructive"
+                      onClick={() => {
+                        setDetail(null);
+                        start("purge", [detail]);
+                      }}
+                    >
+                      Purge…
+                    </Button>
+                  </>
+                )}
               </div>
             )}
           </>
@@ -672,6 +1131,90 @@ export function Packages() {
                 : "Disable repository"}
           </Button>
         </div>
+      </Modal>
+      <Modal
+        open={holdConfirm !== null}
+        onOpenChange={(open) => !open && !holdBusy && setHoldConfirm(null)}
+        title={
+          holdConfirm
+            ? `${holdConfirm.hold ? "Hold" : "Unhold"} ${holdConfirm.pkg}`
+            : "Package hold"
+        }
+        description={
+          holdConfirm
+            ? holdConfirm.hold
+              ? `Runs apt-mark hold on ${holdConfirm.pkg} so APT skips upgrading it until unheld.`
+              : `Runs apt-mark unhold on ${holdConfirm.pkg} so APT can upgrade it again.`
+            : ""
+        }
+      >
+        {holdError && <Notice kind="error">{holdError}</Notice>}
+        <div className="form-actions">
+          <Button
+            variant="outline"
+            disabled={holdBusy}
+            onClick={() => setHoldConfirm(null)}
+          >
+            Cancel
+          </Button>
+          <Button disabled={holdBusy} onClick={() => void applyHoldChange()}>
+            {holdBusy
+              ? "Applying…"
+              : holdConfirm?.hold
+                ? "Confirm hold"
+                : "Confirm unhold"}
+          </Button>
+        </div>
+      </Modal>
+      <Modal
+        open={uaConfirm !== null}
+        onOpenChange={(open) => !open && !uaBusy && setUaConfirm(null)}
+        title="Save automatic updates configuration"
+        description={`Writes ${unattended.data?.managed_file || DEFAULT_UNATTENDED_FILE} and validates APT configuration with apt-config.`}
+      >
+        {uaConfirm && (
+          <>
+            <dl className="details-list">
+              <dt>Automatic upgrades</dt>
+              <dd>{uaConfirm.enabled ? "Enabled" : "Disabled"}</dd>
+              <dt>Allowed origins</dt>
+              <dd>
+                {uaConfirm.origins_mode === "all_updates"
+                  ? "Security and regular updates"
+                  : "Security updates only"}
+              </dd>
+              <dt>Remove unused dependencies / kernels</dt>
+              <dd>
+                {uaConfirm.remove_unused_dependencies ? "Yes" : "No"} /{" "}
+                {uaConfirm.remove_unused_kernel_packages ? "Yes" : "No"}
+              </dd>
+              <dt>Automatic reboot</dt>
+              <dd>
+                {uaConfirm.auto_reboot
+                  ? `Enabled (${uaConfirm.auto_reboot_time ?? "immediate"})`
+                  : "Disabled"}
+              </dd>
+              <dt>Autoclean interval</dt>
+              <dd>{uaConfirm.autoclean_interval_days} days</dd>
+            </dl>
+            {uaModalError && <Notice kind="error">{uaModalError}</Notice>}
+            <div className="form-actions">
+              <Button
+                variant="outline"
+                disabled={uaBusy}
+                onClick={() => setUaConfirm(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                disabled={uaBusy}
+                onClick={() => void applyUnattendedConfig()}
+              >
+                {uaBusy ? "Applying…" : "Apply configuration"}
+              </Button>
+            </div>
+          </>
+        )}
       </Modal>
     </>
   );

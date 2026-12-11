@@ -1,8 +1,7 @@
 use crate::authorization::Policy;
 use linuxpilot_shared::{
-    AclEntry, AclSubjectType, Operation, ProcessSignal, ServiceAction, normalize_ssh_key,
-    valid_acl_entries, valid_confined_path, valid_gecos, valid_iso_date, valid_name, valid_service,
-    valid_shell_path,
+    AclSubjectType, Operation, ProcessSignal, ServiceAction, normalize_ssh_key, valid_acl_entries,
+    valid_confined_path, valid_gecos, valid_iso_date, valid_name, valid_service, valid_shell_path,
 };
 use std::{
     io::{Read, Write},
@@ -362,28 +361,6 @@ fn write_authorized_keys(
     }
     res
 }
-fn format_acl_spec(entries: &[AclEntry]) -> String {
-    entries
-        .iter()
-        .map(|e| {
-            let perms = format!(
-                "{}{}{}",
-                if e.read { 'r' } else { '-' },
-                if e.write { 'w' } else { '-' },
-                if e.execute { 'x' } else { '-' }
-            );
-            match (&e.subject_type, &e.subject) {
-                (AclSubjectType::User, None) => format!("u::{perms}"),
-                (AclSubjectType::User, Some(s)) => format!("u:{s}:{perms}"),
-                (AclSubjectType::Group, None) => format!("g::{perms}"),
-                (AclSubjectType::Group, Some(s)) => format!("g:{s}:{perms}"),
-                (AclSubjectType::Mask, _) => format!("m::{perms}"),
-                (AclSubjectType::Other, _) => format!("o::{perms}"),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(",")
-}
 fn validate_login_shell(shell: &str) -> anyhow::Result<()> {
     anyhow::ensure!(valid_shell_path(shell), "Invalid shell path");
     let non_login = [
@@ -404,22 +381,6 @@ fn validate_login_shell(shell: &str) -> anyhow::Result<()> {
     let meta = std::fs::metadata(shell)?;
     anyhow::ensure!(meta.is_file(), "Shell target must be an existing binary");
     Ok(())
-}
-fn open_confined_regular_file(file_root: &Path, path: &str) -> anyhow::Result<cap_std::fs::File> {
-    let dir = cap_std::fs::Dir::open_ambient_dir(file_root, cap_std::ambient_authority())?;
-    use cap_std::fs::{MetadataExt, OpenOptionsExt};
-    let file = dir.open_with(
-        path,
-        cap_std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW),
-    )?;
-    let m = file.metadata()?;
-    anyhow::ensure!(
-        m.is_file() && m.nlink() == 1 && (m.mode() & 0o6000) == 0,
-        "Only regular non-special files with one link can be changed"
-    );
-    Ok(file)
 }
 /// The local account (from `/etc/passwd`, which `gpasswd` edits) that the
 /// administrator switch may change: a regular, non-service account.
@@ -595,7 +556,7 @@ pub fn validate(op: &Operation, policy: &Policy, actor: &str) -> anyhow::Result<
                 "Critical process is protected"
             );
         }
-        Operation::Chmod { path, mode } => {
+        Operation::Chmod { path, mode, .. } => {
             anyhow::ensure!(
                 valid_confined_path(path)
                     && Path::new(path)
@@ -608,7 +569,7 @@ pub fn validate(op: &Operation, policy: &Policy, actor: &str) -> anyhow::Result<
                 "setuid, setgid, special and world-writable modes are prohibited"
             );
         }
-        Operation::Chown { path, uid, gid } => {
+        Operation::Chown { path, uid, gid, .. } => {
             anyhow::ensure!(
                 valid_confined_path(path)
                     && Path::new(path)
@@ -623,7 +584,7 @@ pub fn validate(op: &Operation, policy: &Policy, actor: &str) -> anyhow::Result<
                 regular_group_by_gid(*gid, policy)?;
             }
         }
-        Operation::SetAcl { path, entries } => {
+        Operation::SetAcl { path, entries, .. } => {
             anyhow::ensure!(
                 valid_confined_path(path)
                     && Path::new(path)
@@ -669,7 +630,10 @@ pub fn validate(op: &Operation, policy: &Policy, actor: &str) -> anyhow::Result<
                 }
             }
         }
-        Operation::Packages { .. } | Operation::SetAptSource { .. } => {
+        Operation::Packages { .. }
+        | Operation::SetAptSource { .. }
+        | Operation::SetPackageHold { .. }
+        | Operation::ConfigureUnattendedUpgrades { .. } => {
             anyhow::ensure!(
                 policy.package_management,
                 "Package management is turned off in the helper policy"
@@ -687,7 +651,7 @@ pub fn validate(op: &Operation, policy: &Policy, actor: &str) -> anyhow::Result<
                 "SSH daemon management is turned off in the helper policy"
             );
         }
-        Operation::Network { .. } => {
+        Operation::Network { .. } | Operation::NetworkProfile { .. } => {
             anyhow::ensure!(
                 policy.network_management,
                 "Network management is turned off in the helper policy"
@@ -707,7 +671,8 @@ pub fn validate(op: &Operation, policy: &Policy, actor: &str) -> anyhow::Result<
                         "SSH daemon management is turned off in the helper policy"
                     );
                 }
-                linuxpilot_shared::RollbackDomain::Network => {
+                linuxpilot_shared::RollbackDomain::Network
+                | linuxpilot_shared::RollbackDomain::NetworkProfile => {
                     anyhow::ensure!(
                         policy.network_management,
                         "Network management is turned off in the helper policy"
@@ -899,6 +864,25 @@ pub async fn execute(
             crate::packages::set_apt_source(file, *enabled, policy)?;
             return Ok(None);
         }
+        Operation::SetPackageHold { package, hold } => {
+            return crate::packages::set_package_hold(package, *hold, policy)
+                .await
+                .map(Some);
+        }
+        Operation::ConfigureUnattendedUpgrades { config } => {
+            return crate::packages::configure_unattended_upgrades(config, policy)
+                .await
+                .map(Some);
+        }
+        Operation::NetworkProfile {
+            profile,
+            delete,
+            rollback_seconds,
+        } => {
+            return crate::network_profiles::apply(profile, *delete, *rollback_seconds, policy)
+                .await
+                .map(Some);
+        }
         Operation::Firewall {
             change,
             rollback_seconds,
@@ -993,48 +977,48 @@ pub async fn execute(
             let (uid, gid, home) = regular_user_identity(username, policy)?;
             return manage_ssh_keys_in_home(&home, uid, gid, SshKeyAction::Remove(public_key));
         }
-        Operation::Chmod { path, mode } => {
-            let file = open_confined_regular_file(&policy.file_root, path)?;
-            use cap_std::fs::PermissionsExt;
-            // The root-owned policy root must exclude the API database and configuration.
-            file.set_permissions(cap_std::fs::Permissions::from_mode(*mode))?;
-            return Ok(None);
+        Operation::Chmod {
+            path,
+            mode,
+            recursive,
+        } => {
+            return crate::recursive_perms::apply(
+                &policy.file_root,
+                path,
+                *recursive,
+                crate::recursive_perms::RecursiveAction::Chmod { mode: *mode },
+            )
+            .await;
         }
-        Operation::Chown { path, uid, gid } => {
-            let file = open_confined_regular_file(&policy.file_root, path)?;
-            anyhow::ensure!(
-                unsafe { libc::fchown(file.as_raw_fd(), *uid, *gid) } == 0,
-                "Ownership update denied: {}",
-                std::io::Error::last_os_error()
-            );
-            return Ok(None);
+        Operation::Chown {
+            path,
+            uid,
+            gid,
+            recursive,
+        } => {
+            return crate::recursive_perms::apply(
+                &policy.file_root,
+                path,
+                *recursive,
+                crate::recursive_perms::RecursiveAction::Chown {
+                    uid: *uid,
+                    gid: *gid,
+                },
+            )
+            .await;
         }
-        Operation::SetAcl { path, entries } => {
-            let file = open_confined_regular_file(&policy.file_root, path)?;
-            let raw_fd = file.as_raw_fd();
-            let spec = format_acl_spec(entries);
-            let mut cmd = Command::new("/usr/bin/setfacl");
-            cmd.args([&format!("--set={spec}"), &format!("/proc/self/fd/{raw_fd}")])
-                .env_clear()
-                .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-                .env("LC_ALL", "C")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true);
-            use std::os::unix::process::CommandExt;
-            unsafe {
-                cmd.as_std_mut().pre_exec(move || {
-                    if libc::fcntl(raw_fd, libc::F_SETFD, 0) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-            let status =
-                tokio::time::timeout(std::time::Duration::from_secs(10), cmd.status()).await??;
-            anyhow::ensure!(status.success(), "setfacl could not update the ACL");
-            return Ok(None);
+        Operation::SetAcl {
+            path,
+            entries,
+            recursive,
+        } => {
+            return crate::recursive_perms::apply(
+                &policy.file_root,
+                path,
+                *recursive,
+                crate::recursive_perms::RecursiveAction::SetAcl { entries },
+            )
+            .await;
         }
         Operation::Signal {
             pid,
@@ -1163,6 +1147,7 @@ pub fn signal_worker(args: &[String]) -> Option<anyhow::Result<()>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use linuxpilot_shared::AclEntry;
     fn policy() -> Policy {
         crate::authorization::test_policy(991, "/srv/files".into())
     }
@@ -1179,10 +1164,12 @@ mod tests {
             Operation::Chmod {
                 path: "../etc/shadow".into(),
                 mode: 0o644,
+                recursive: false,
             },
             Operation::Chmod {
                 path: "x".into(),
                 mode: 0o4777,
+                recursive: false,
             },
             Operation::Signal {
                 pid: 1,
@@ -1225,6 +1212,7 @@ mod tests {
             Operation::Chmod {
                 path: "document".into(),
                 mode: 0o640,
+                recursive: false,
             },
             &p,
             "tester",
@@ -1240,7 +1228,8 @@ mod tests {
             execute(
                 Operation::Chmod {
                     path: "link".into(),
-                    mode: 0o600
+                    mode: 0o600,
+                    recursive: false,
                 },
                 &p,
                 "tester",
@@ -1253,7 +1242,8 @@ mod tests {
             execute(
                 Operation::Chmod {
                     path: "document".into(),
-                    mode: 0o600
+                    mode: 0o600,
+                    recursive: false,
                 },
                 &p,
                 "tester",
@@ -1366,11 +1356,13 @@ mod tests {
                 path: "notes.txt".into(),
                 uid: 0,
                 gid: 1000,
+                recursive: false,
             },
             Operation::Chown {
                 path: "../etc/shadow".into(),
                 uid: 1000,
                 gid: 1000,
+                recursive: false,
             },
         ] {
             assert!(validate(&op, &p, "tester").is_err());
@@ -1504,6 +1496,7 @@ mod tests {
             Operation::SetAcl {
                 path: "acl.txt".into(),
                 entries: entries.clone(),
+                recursive: false,
             },
             &p,
             "tester",
@@ -1515,6 +1508,7 @@ mod tests {
                 Operation::SetAcl {
                     path: "link".into(),
                     entries,
+                    recursive: false,
                 },
                 &p,
                 "tester",
@@ -1543,6 +1537,7 @@ mod tests {
                 path: "owned.txt".into(),
                 uid,
                 gid,
+                recursive: false,
             },
             &p,
             "tester",
@@ -1555,6 +1550,7 @@ mod tests {
                     path: "link".into(),
                     uid,
                     gid,
+                    recursive: false,
                 },
                 &p,
                 "tester",
@@ -1562,5 +1558,90 @@ mod tests {
             .await
             .is_err()
         );
+    }
+    #[tokio::test]
+    async fn recursive_chmod_and_new_operation_policy_gates_work() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(root.join("app/sub")).unwrap();
+        std::fs::write(root.join("app/sub/cfg.conf"), "x").unwrap();
+        std::fs::set_permissions(
+            root.join("app/sub/cfg.conf"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+
+        let mut p = policy();
+        p.file_root = root.clone();
+        let res = execute(
+            Operation::Chmod {
+                path: "app".into(),
+                mode: 0o640,
+                recursive: true,
+            },
+            &p,
+            "tester",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(res["updated_count"], 3);
+        assert_eq!(
+            std::fs::metadata(root.join("app/sub/cfg.conf"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+        assert_eq!(
+            std::fs::metadata(root.join("app/sub"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750
+        );
+
+        let hold = Operation::SetPackageHold {
+            package: "curl".into(),
+            hold: true,
+        };
+        let unattended = Operation::ConfigureUnattendedUpgrades {
+            config: linuxpilot_shared::UnattendedUpgradesConfig {
+                enabled: true,
+                origins_mode: linuxpilot_shared::UnattendedOriginsMode::SecurityOnly,
+                auto_reboot: false,
+                auto_reboot_time: None,
+                remove_unused_dependencies: true,
+                remove_unused_kernel_packages: false,
+                autoclean_interval_days: 7,
+            },
+        };
+        let net_profile = Operation::NetworkProfile {
+            profile: linuxpilot_shared::NetworkProfileSpec {
+                interface: "eth0".into(),
+                dhcp4: true,
+                dhcp6: false,
+                addresses: vec![],
+                gateway4: None,
+                gateway6: None,
+                nameservers: vec![],
+                search_domains: vec![],
+                mtu: None,
+            },
+            delete: false,
+            rollback_seconds: Some(60),
+        };
+        assert!(validate(&hold, &p, "tester").is_ok());
+        assert!(validate(&unattended, &p, "tester").is_ok());
+        assert!(validate(&net_profile, &p, "tester").is_ok());
+
+        p.package_management = false;
+        p.network_management = false;
+        assert!(validate(&hold, &p, "tester").is_err());
+        assert!(validate(&unattended, &p, "tester").is_err());
+        assert!(validate(&net_profile, &p, "tester").is_err());
     }
 }

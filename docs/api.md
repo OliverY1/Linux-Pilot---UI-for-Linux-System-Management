@@ -82,10 +82,13 @@ Permissions with limited access: `system.read`, `processes.read`, `users.read`,
 | /services/{name} | services.read | Dependencies and unit file state |
 | /logs | logs.read | Up to 200 visible journal entries with cursors |
 | /network | network.read | Helper-backed iproute2 interfaces (with loopback protection), IPv4/IPv6 routes, structured DNS, listeners, detected persistence backend, management flag, and any pending timed rollback (falls back to unprivileged read-only inspection if helper is offline) |
+| /network/profiles | network.read | LinuxPilot-managed `99-linuxpilot-*` persistent network drop-ins, detected backend, `writable_persistence`, `unsupported_reason`, `helper_available`, `management`, and pending `network_profile` rollback (with offline fallback) |
 | /firewall | security.read | Structured UFW status, defaults, logging, numbered rules (or staged rules when inactive), management flag, and any pending timed rollback |
 | /storage | storage.read | Block device tree (`lsblk`), SMART disk health (when `smartmontools` is installed), `/etc/fstab` entries, active mounts, swap devices, `/proc/mdstat` RAID state and `management` flag |
 | /packages?q= | packages.read | Installed dpkg packages, up to 500 matches |
 | /packages/updates | packages.read | Pending updates from an APT simulation with their security class, `lists_updated` (Unix time of the newest package list), `reboot_required` and `reboot_packages`, `interrupted` (an unfinished dpkg run), `error` (why APT could not simulate, or null) and `management` (whether the helper policy allows package transactions) |
+| /packages/holds | packages.read | Held Debian packages reported by `/usr/bin/apt-mark showhold` (`holds`, `installed`, `management`) |
+| /packages/unattended-upgrades | packages.read | Automatic `unattended-upgrades` configuration parsed from `20auto-upgrades`, `50unattended-upgrades`, and `99linuxpilot-unattended-upgrades`, `apt-daily-upgrade.timer` state, `installed`, `managed_file`, `managed_exists`, `effective_summary`, `management`, and `reason` |
 | /packages/sources | packages.read | Configured APT repositories from `/etc/apt/sources.list` and `/etc/apt/sources.list.d/*.{list,sources}` (`file`, `format`, `enabled`, `protected`, `uris`, `suites`, `components`, `signed_by`, `keyring_exists`, `management`) |
 | /packages/{name} | packages.read | Package metadata from dpkg-query -s |
 | /ssh | ssh.read | Effective OpenSSH settings (`sshd -T`), systemd service/socket activation state, managed drop-in overrides (`00-linuxpilot.conf`), management flag, and any pending timed rollback |
@@ -97,7 +100,9 @@ Permissions with limited access: `system.read`, `processes.read`, `users.read`,
 | /files?path=.&scope=managed | files.read | Up to 2000 entries with name, directory, symlink, size, mode, uid, gid and `modified` (Unix seconds). `scope` is `managed` (default, server `file_root`) or `home` (signed-in user's Linux home directory via privilege-dropped helper worker) |
 | /files/content?path=relative&scope=managed | files.read | UTF-8 text up to 1 MiB and SHA-256 digest |
 | /files/download?path=relative&scope=managed | files.read | Raw confined regular file download up to 4 MiB |
-| /files/acl?path=relative | files.read | Regular file POSIX ACL entries via getfacl |
+| /files/acl?path=relative | files.read | Regular single-link file or confined directory POSIX ACL entries via getfacl (`scope=managed` only) |
+| /files/revisions?path=relative&dir=relative&scope=managed | files.read | List up to 50 stored `managed`-scope file revisions (`id`, `path`, `sha256`, `size`, `actor`, `action`, `created_at`) for a file (`path`) or folder (`dir`, including deleted files). Rejects `scope=home` |
+| /files/revisions/{id} | files.read | Detailed metadata and content (`is_utf8`, `content` UTF-8 string or `null` for binary) for one stored file revision |
 | /settings | system.read | Configuration and effective monitoring preferences |
 | /settings/export | settings.manage + audit.read | Sanitized configuration backup JSON bundle (`schema_version: 2`, preferences, configuration, helper policy) |
 | /openapi.json | system.read | OpenAPI 3.1.0 specification covering all `/api/v1` endpoints |
@@ -127,7 +132,9 @@ return newest-first pages with `next_cursor` and `has_more` for older-entry pagi
 | POST /files/rename | files.write | from, to, confirmed:true |
 | POST /files/copy | files.write | from, to, confirmed:true |
 | POST /files/delete | files.write | path, confirmed:true |
-| POST /files/upload | files.write | Query `path`, `confirmed=true`, `overwrite?`; raw body <= 1 MiB |
+| POST /files/upload | files.write | Query `path`, `confirmed=true`, `overwrite?`; raw body <= 1 MiB. In `managed` scope, `overwrite=true` snapshots the replaced regular file (`<= 1 MiB`) into revision history |
+| POST /files/revisions/{id}/restore | files.write | `confirmed:true`, `expected_sha256?`. Restores a stored `managed`-scope revision atomically (refuses existing directories or symlinks) and snapshots the prior disk file if `<= 1 MiB` |
+| POST /network/profiles/preview | network.read | `profile` (`NetworkProfileSpec`), `delete?`, `backend?`. Validates and renders a `99-linuxpilot-<iface>.*` drop-in, compares against any existing helper-read drop-in (`previous`, `changed`), and reports `ifupdown` collision warnings |
 | POST /packages/preview | packages.read | action (`upgrade`, `install`, `remove` or `purge`), packages. A dry run (`apt-get -s`): `install_or_upgrade`, `remove`, `protected` (protected packages it would remove), `summary`, `output` |
 
 Passwords are changed with the `set_password` operation or on the server itself.
@@ -162,16 +169,20 @@ policy's `file_root`. No arbitrary command field exists.
 | set_administrator | username, enabled:boolean | users.modify |
 | service | name, action | services.manage |
 | signal | pid, start_time, signal | processes.manage |
-| chmod | path, mode (integer) | permissions.manage |
-| chown | path, uid, gid | permissions.manage |
-| set_acl | path, entries | permissions.manage |
+| chmod | path, mode (integer), recursive?:boolean | permissions.manage |
+| chown | path, uid, gid, recursive?:boolean | permissions.manage |
+| set_acl | path, entries, recursive?:boolean | permissions.manage |
 | packages | action, packages, allow_removals | packages.manage |
+| set_package_hold | package, hold:boolean | packages.manage |
+| configure_unattended_upgrades | config (`enabled`, `origins_mode`, `auto_reboot`, `auto_reboot_time?`, `remove_unused_dependencies`, `remove_unused_kernel_packages`, `autoclean_interval_days`) | packages.manage |
 | set_apt_source | file, enabled:boolean | packages.manage |
 | storage_mount | target (clean absolute mount path), action (`mount` \| `unmount` \| `remount_ro` \| `fstrim`) | storage.manage |
 | firewall | change, rollback_seconds? | firewall.manage |
 | ssh_config | settings, rollback_seconds? | ssh.manage |
-| confirm_rollback | domain (`firewall` \| `ssh`), id | firewall.manage / ssh.manage |
-| revert_rollback | domain (`firewall` \| `ssh`), id | firewall.manage / ssh.manage |
+| network | change, rollback_seconds? | network.manage |
+| network_profile | profile (`interface`, `dhcp4`, `dhcp6`, `addresses`, `gateway4?`, `gateway6?`, `nameservers`, `search_domains`, `mtu?`), delete?:boolean, rollback_seconds? | network.manage |
+| confirm_rollback | domain (`firewall` \| `ssh` \| `network` \| `network_profile`), id | firewall.manage / ssh.manage / network.manage |
+| revert_rollback | domain (`firewall` \| `ssh` \| `network` \| `network_profile`), id | firewall.manage / ssh.manage / network.manage |
 | docker_container | container (12–64 hex ID), action (`start` \| `stop` \| `restart` \| `pause` \| `unpause` \| `remove`) | docker.manage |
 | docker_logs | container (12–64 hex ID), tail (1..500) | docker.read |
 | scheduler_upsert | job (`name`, `description`, `user`, `on_calendar`, `command`, `args`, `working_dir?`, `persistent`, `enabled`) | scheduler.manage |
@@ -186,7 +197,20 @@ Service actions: start, stop, restart, reload, enable, disable; names must end i
 `.service` and be in the OS allowlist. Signals: terminate, kill, hangup. Process
 start_time is the epoch-seconds value from `/processes`, not an arbitrary PID.
 Mode is a JSON integer (e.g. 416 decimal equals octal 0640); special/world-write
-bits are prohibited. No recursive chmod exists.
+bits are prohibited. Setting `recursive: true` on `chmod`, `chown`, or `set_acl`
+(default `false`) performs a step-by-step `O_NOFOLLOW` pre-flight walk from
+`file_root` bounded to at most 2,000 entries and depth 32, aborting before any
+mutation if a symlink, hardlink (`nlink > 1`), special file, or setuid/setgid
+entry is encountered. On directories, recursive `chmod` derives `+x` wherever
+read is granted (`(mode & 0o444) >> 2`), and recursive `set_acl` grants
+`execute: true` to directory ACL entries that have `read: true` while applying
+exact permissions to files.
+
+For `set_package_hold` (`apt-mark hold|unhold -- <package>`) and
+`configure_unattended_upgrades` (writing
+`/etc/apt/apt.conf.d/99linuxpilot-unattended-upgrades` with `#clear` origin
+directives and verifying `/usr/bin/apt-config dump --no-empty`), both operations
+require `package_management = true` in `/etc/linuxpilot/helper.toml`.
 
 ### Package transactions
 
@@ -212,12 +236,12 @@ at a time.
 
 ### Timed rollback for firewall, SSH, and network changes
 
-`firewall`, `ssh_config`, and `network` snapshot the previous configuration to
-`/run/linuxpilot-rollback/<domain>.json` (root-only, mode `0600`), apply the
+`firewall`, `ssh_config`, `network`, and `network_profile` snapshot the previous configuration to
+`/run/linuxpilot-rollback/<domain>.json` (root-owned `0700` directory, mode `0600`), apply the
 validated change, and schedule a transient systemd timer
-(`linuxpilot-rollback-firewall.timer`, `linuxpilot-rollback-ssh.timer`, or
-`linuxpilot-rollback-network.timer`, default 60 seconds, configurable 30–300
-seconds). Only one unconfirmed change may be pending per domain at a time.
+(`linuxpilot-rollback-firewall.timer`, `linuxpilot-rollback-ssh.timer`,
+`linuxpilot-rollback-network.timer`, or `linuxpilot-rollback-network-profile.timer`,
+default 60 seconds, configurable 30–300 seconds). Only one unconfirmed change may be pending per domain at a time.
 
 - Call `confirm_rollback` with the returned `id` before the deadline to keep
   the change and cancel the timer.
@@ -234,6 +258,17 @@ NetworkManager, systemd-networkd, or ifupdown profiles across reboots. Loopback
 (`lo`), link-local `fe80::`, and kernel routes are protected, and the rollback
 snapshot restores the exact administrative link state, MTU, non-link-local IPv4/IPv6
 addresses, and non-kernel routes on the affected interface.
+
+For `network_profile` (`network.manage`, controlled by `network_management = true`),
+LinuxPilot authors or deletes only `99-linuxpilot-<iface>.*` drop-ins under
+`/etc/netplan` (mode `0600`), `/etc/systemd/network` (mode `0644`), or
+`/etc/network/interfaces.d` (mode `0644`, rejecting `.` in interface names and
+refusing interfaces already defined in `/etc/network/interfaces`). Validation
+(`netplan generate`) and live apply/restore run via transient
+`systemd-run --wait --pipe --quiet` units outside the helper sandbox; if
+validation or apply fails, the previous drop-in is restored immediately without
+arming a rollback timer. NetworkManager hosts remain read-only for persistent
+profiles.
 
 For `ssh_config`, LinuxPilot writes only
 `/etc/ssh/sshd_config.d/00-linuxpilot.conf` (never editing

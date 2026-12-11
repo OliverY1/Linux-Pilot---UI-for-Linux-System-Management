@@ -163,10 +163,20 @@ pub fn router(s: AppState) -> Router {
         .route("/services/{name}", get(crate::api::service_detail))
         .route("/logs", get(crate::api::logs))
         .route("/network", get(crate::api::network))
+        .route("/network/profiles", get(crate::api::network_profiles))
+        .route(
+            "/network/profiles/preview",
+            post(crate::api::network_profile_preview),
+        )
         .route("/firewall", get(crate::api::firewall))
         .route("/storage", get(crate::api::storage))
         .route("/packages", get(crate::api::packages))
         .route("/packages/updates", get(crate::api::package_updates))
+        .route("/packages/holds", get(crate::api::package_holds))
+        .route(
+            "/packages/unattended-upgrades",
+            get(crate::api::unattended_upgrades),
+        )
         .route("/packages/sources", get(crate::api::package_sources))
         .route("/packages/preview", post(crate::api::package_preview))
         .route("/packages/{name}", get(crate::api::package_detail))
@@ -194,6 +204,18 @@ pub fn router(s: AppState) -> Router {
         .route("/files/download", get(crate::modules::filesystem::download))
         .route("/files/upload", post(crate::modules::filesystem::upload))
         .route("/files/acl", get(crate::modules::filesystem::acl))
+        .route(
+            "/files/revisions",
+            get(crate::modules::filesystem::revisions),
+        )
+        .route(
+            "/files/revisions/{id}",
+            get(crate::modules::filesystem::revision_detail),
+        )
+        .route(
+            "/files/revisions/{id}/restore",
+            post(crate::modules::filesystem::restore_revision),
+        )
         .route("/operations", post(crate::api::operate))
         .route("/operations/async", post(crate::api::operate_async))
         .route("/capabilities", get(crate::api::capabilities))

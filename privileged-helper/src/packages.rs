@@ -10,8 +10,8 @@
 //! restarts both, still runs to the end; the API picks up its result again.
 use crate::authorization::Policy;
 use linuxpilot_shared::{
-    PackageAction, TransactionStatus, is_protected_apt_source_file, valid_apt_source_file,
-    valid_transaction_id,
+    PackageAction, TransactionStatus, UnattendedOriginsMode, UnattendedUpgradesConfig,
+    is_protected_apt_source_file, valid_apt_source_file, valid_package_name, valid_transaction_id,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -23,10 +23,16 @@ use std::{
 use tokio::{io::AsyncReadExt, process::Command};
 
 const APT_GET: &str = "/usr/bin/apt-get";
+const APT_MARK: &str = "/usr/bin/apt-mark";
+const APT_CONFIG: &str = "/usr/bin/apt-config";
+const UNATTENDED_UPGRADE: &str = "/usr/bin/unattended-upgrade";
 const DPKG: &str = "/usr/bin/dpkg";
 const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const JOURNALCTL: &str = "/usr/bin/journalctl";
+const APT_CONF_D: &str = "/etc/apt/apt.conf.d";
+pub const UNATTENDED_DROPIN_NAME: &str = "99linuxpilot-unattended-upgrades";
+pub const UNATTENDED_DROPIN_PATH: &str = "/etc/apt/apt.conf.d/99linuxpilot-unattended-upgrades";
 /// The part of a transaction's output the helper returns.
 pub const MAX_OUTPUT: usize = 16 * 1024;
 
@@ -677,6 +683,276 @@ pub fn set_apt_source(file: &str, enabled: bool, policy: &Policy) -> anyhow::Res
     set_apt_source_in_dir(Path::new(APT_SOURCES_D), file, enabled)
 }
 
+/// Builds the fixed `apt-mark` command vector for holding or unholding a package.
+pub fn hold_command(package: &str, hold: bool) -> (&'static str, Vec<String>) {
+    (
+        APT_MARK,
+        vec![
+            if hold { "hold" } else { "unhold" }.into(),
+            "--".into(),
+            package.into(),
+        ],
+    )
+}
+
+/// Marks a Debian package as held or unheld via `/usr/bin/apt-mark`.
+pub async fn set_package_hold(
+    package: &str,
+    hold: bool,
+    policy: &Policy,
+) -> anyhow::Result<serde_json::Value> {
+    anyhow::ensure!(
+        policy.package_management,
+        "Package management is turned off in the helper policy"
+    );
+    anyhow::ensure!(valid_package_name(package), "Invalid Debian package name");
+    ensure_tool(APT_MARK)?;
+    let (program, args) = hold_command(package, hold);
+    let captured = capture(program, &args, Duration::from_secs(15)).await?;
+    if !captured.success {
+        let detail = captured
+            .stderr
+            .lines()
+            .find_map(|l| l.strip_prefix("E: "))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| captured.stderr.trim());
+        let detail = tail(detail, 300);
+        anyhow::bail!(
+            "apt-mark could not {} {package}: {}",
+            if hold { "hold" } else { "unhold" },
+            if detail.is_empty() {
+                "command failed"
+            } else {
+                detail
+            }
+        );
+    }
+    tracing::info!(package = %package, held = hold, "package hold state updated");
+    Ok(serde_json::json!({
+        "package": package,
+        "held": hold,
+    }))
+}
+
+/// Renders `/etc/apt/apt.conf.d/99linuxpilot-unattended-upgrades` in `apt.conf(5)` syntax.
+pub fn render_unattended_upgrades_conf(config: &UnattendedUpgradesConfig) -> String {
+    let periodic_flag = if config.enabled { "1" } else { "0" };
+    let mut lines = vec![
+        "// Managed by LinuxPilot. Do not edit by hand.".to_string(),
+        format!(r#"APT::Periodic::Update-Package-Lists "{periodic_flag}";"#),
+        format!(r#"APT::Periodic::Unattended-Upgrade "{periodic_flag}";"#),
+        format!(
+            r#"APT::Periodic::AutocleanInterval "{}";"#,
+            config.autoclean_interval_days
+        ),
+        format!(
+            r#"Unattended-Upgrade::Automatic-Reboot "{}";"#,
+            config.auto_reboot
+        ),
+    ];
+    if let Some(reboot_time) = &config.auto_reboot_time {
+        lines.push(format!(
+            r#"Unattended-Upgrade::Automatic-Reboot-Time "{reboot_time}";"#
+        ));
+    }
+    lines.push(format!(
+        r#"Unattended-Upgrade::Remove-Unused-Dependencies "{}";"#,
+        config.remove_unused_dependencies
+    ));
+    lines.push(format!(
+        r#"Unattended-Upgrade::Remove-Unused-Kernel-Packages "{}";"#,
+        config.remove_unused_kernel_packages
+    ));
+    lines.push("#clear Unattended-Upgrade::Allowed-Origins;".to_string());
+    lines.push("#clear Unattended-Upgrade::Origins-Pattern;".to_string());
+
+    lines.push("Unattended-Upgrade::Allowed-Origins {".to_string());
+    lines.push(r#"    "${distro_id}:${distro_codename}-security";"#.to_string());
+    lines.push(r#"    "${distro_id}ESMApps:${distro_codename}-apps-security";"#.to_string());
+    lines.push(r#"    "${distro_id}ESM:${distro_codename}-infra-security";"#.to_string());
+    if config.origins_mode == UnattendedOriginsMode::AllUpdates {
+        lines.push(r#"    "${distro_id}:${distro_codename}-updates";"#.to_string());
+    }
+    lines.push("};".to_string());
+
+    lines.push("Unattended-Upgrade::Origins-Pattern {".to_string());
+    lines.push(r#"    "origin=Debian,codename=${distro_codename}-security";"#.to_string());
+    lines.push(r#"    "origin=Ubuntu,archive=${distro_codename}-security";"#.to_string());
+    if config.origins_mode == UnattendedOriginsMode::AllUpdates {
+        lines.push(r#"    "origin=Debian,codename=${distro_codename}-updates";"#.to_string());
+        lines.push(r#"    "origin=Ubuntu,archive=${distro_codename}-updates";"#.to_string());
+    }
+    lines.push("};".to_string());
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+fn write_dropin_bytes_in_dir(dir_path: &Path, filename: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    use cap_std::fs::{OpenOptions, OpenOptionsExt, Permissions, PermissionsExt};
+    use std::os::fd::AsRawFd;
+
+    let dir = cap_std::fs::Dir::open_ambient_dir(dir_path, cap_std::ambient_authority())?;
+    if let Ok(meta) = dir.symlink_metadata(filename) {
+        anyhow::ensure!(
+            meta.is_file() && !meta.is_symlink(),
+            "Managed APT config drop-in {filename} must be a regular non-symlink file"
+        );
+    }
+
+    let suffix = crate::sessions::random_token()
+        .map(|t| t[..16].to_string())
+        .unwrap_or_else(|_| format!("{:016x}", std::process::id()));
+    let temp = format!(".linuxpilot-{suffix}.tmp");
+    let mut tmp = dir.open_with(
+        &temp,
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o644),
+    )?;
+    let res = (|| -> anyhow::Result<()> {
+        tmp.write_all(bytes)?;
+        tmp.set_permissions(Permissions::from_mode(0o644))?;
+        unsafe {
+            if libc::geteuid() == 0 && libc::fchown(tmp.as_raw_fd(), 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        tmp.sync_all()?;
+        dir.rename(&temp, &dir, filename)?;
+        dir.open_with(
+            ".",
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY),
+        )?
+        .sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = res {
+        let _ = dir.remove_file(&temp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn snapshot_dropin_in_dir(dir_path: &Path, filename: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    use cap_std::fs::{OpenOptions, OpenOptionsExt};
+
+    let dir = cap_std::fs::Dir::open_ambient_dir(dir_path, cap_std::ambient_authority())?;
+    match dir.symlink_metadata(filename) {
+        Ok(meta) => {
+            anyhow::ensure!(
+                meta.is_file() && !meta.is_symlink(),
+                "Managed APT config drop-in {filename} must be a regular non-symlink file"
+            );
+            let f = dir.open_with(
+                filename,
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK),
+            )?;
+            let mut raw = Vec::new();
+            f.take(MAX_SOURCE_BYTES as u64 + 1).read_to_end(&mut raw)?;
+            anyhow::ensure!(
+                raw.len() <= MAX_SOURCE_BYTES,
+                "Existing APT config drop-in exceeds 64 KiB"
+            );
+            Ok(Some(raw))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn restore_dropin_in_dir(
+    dir_path: &Path,
+    filename: &str,
+    previous: Option<&[u8]>,
+) -> anyhow::Result<()> {
+    match previous {
+        Some(bytes) => write_dropin_bytes_in_dir(dir_path, filename, bytes),
+        None => {
+            let dir = cap_std::fs::Dir::open_ambient_dir(dir_path, cap_std::ambient_authority())?;
+            match dir.remove_file(filename) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.into()),
+            }
+        }
+    }
+}
+
+/// Atomically writes `99linuxpilot-unattended-upgrades` inside `dir`.
+pub fn write_unattended_upgrades_in_dir(
+    dir: &Path,
+    config: &UnattendedUpgradesConfig,
+) -> anyhow::Result<()> {
+    config.validate().map_err(|e| anyhow::anyhow!(e))?;
+    let rendered = render_unattended_upgrades_conf(config);
+    write_dropin_bytes_in_dir(dir, UNATTENDED_DROPIN_NAME, rendered.as_bytes())
+}
+
+/// Validates and writes `/etc/apt/apt.conf.d/99linuxpilot-unattended-upgrades`,
+/// verifying the full APT config tree via `/usr/bin/apt-config dump --no-empty`.
+pub async fn configure_unattended_upgrades(
+    config: &UnattendedUpgradesConfig,
+    policy: &Policy,
+) -> anyhow::Result<serde_json::Value> {
+    anyhow::ensure!(
+        policy.package_management,
+        "Package management is turned off in the helper policy"
+    );
+    config.validate().map_err(|e| anyhow::anyhow!(e))?;
+    anyhow::ensure!(
+        Path::new(UNATTENDED_UPGRADE).is_file(),
+        "unattended-upgrades is not installed on this host ({UNATTENDED_UPGRADE} missing)"
+    );
+    ensure_tool(APT_CONFIG)?;
+
+    let conf_dir = Path::new(APT_CONF_D);
+    let previous = snapshot_dropin_in_dir(conf_dir, UNATTENDED_DROPIN_NAME)?;
+    write_unattended_upgrades_in_dir(conf_dir, config)?;
+
+    let validation = capture(
+        APT_CONFIG,
+        &["dump".into(), "--no-empty".into()],
+        Duration::from_secs(15),
+    )
+    .await;
+    let valid = match &validation {
+        Ok(c) if c.success => Ok(()),
+        Ok(c) => Err(anyhow::anyhow!(
+            "APT rejected the unattended-upgrades configuration: {}",
+            tail(
+                if c.stderr.trim().is_empty() {
+                    "apt-config exited with an error"
+                } else {
+                    c.stderr.trim()
+                },
+                300
+            )
+        )),
+        Err(e) => Err(anyhow::anyhow!("APT configuration validation failed: {e}")),
+    };
+    if let Err(err) = valid {
+        let _ = restore_dropin_in_dir(conf_dir, UNATTENDED_DROPIN_NAME, previous.as_deref());
+        return Err(err);
+    }
+
+    tracing::info!(
+        enabled = config.enabled,
+        origins = ?config.origins_mode,
+        "unattended-upgrades drop-in updated"
+    );
+    Ok(serde_json::json!({
+        "managed_file": UNATTENDED_DROPIN_PATH,
+        "config": config,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -910,5 +1186,180 @@ linuxpilot-apt-fedcba9876543210.service loaded failed failed LinuxPilot package 
 
         std::os::unix::fs::symlink(&list_path, tmp.path().join("link.list")).unwrap();
         assert!(set_apt_source_in_dir(tmp.path(), "link.list", false).is_err());
+    }
+
+    #[test]
+    fn hold_command_is_fixed_and_uses_separator() {
+        let (bin, args) = hold_command("nginx", true);
+        assert_eq!(bin, APT_MARK);
+        assert_eq!(args, vec!["hold", "--", "nginx"]);
+
+        let (bin, args) = hold_command("libc6:amd64", false);
+        assert_eq!(bin, APT_MARK);
+        assert_eq!(args, vec!["unhold", "--", "libc6:amd64"]);
+    }
+
+    #[tokio::test]
+    async fn set_package_hold_enforces_policy_and_package_name() {
+        let mut p = policy();
+        p.package_management = false;
+        let err = set_package_hold("nginx", true, &p)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("turned off"), "{err}");
+
+        p.package_management = true;
+        assert!(set_package_hold("-oAPT::Bad", true, &p).await.is_err());
+        assert!(set_package_hold("nginx;id", false, &p).await.is_err());
+    }
+
+    #[test]
+    fn renders_unattended_upgrades_conf_for_both_modes() {
+        let security_cfg = UnattendedUpgradesConfig {
+            enabled: true,
+            origins_mode: UnattendedOriginsMode::SecurityOnly,
+            auto_reboot: true,
+            auto_reboot_time: Some("03:30".into()),
+            remove_unused_dependencies: true,
+            remove_unused_kernel_packages: true,
+            autoclean_interval_days: 7,
+        };
+        let security_rendered = render_unattended_upgrades_conf(&security_cfg);
+        assert!(security_rendered.contains(r#"APT::Periodic::Update-Package-Lists "1";"#));
+        assert!(security_rendered.contains(r#"APT::Periodic::Unattended-Upgrade "1";"#));
+        assert!(security_rendered.contains(r#"APT::Periodic::AutocleanInterval "7";"#));
+        assert!(security_rendered.contains(r#"Unattended-Upgrade::Automatic-Reboot "true";"#));
+        assert!(
+            security_rendered.contains(r#"Unattended-Upgrade::Automatic-Reboot-Time "03:30";"#)
+        );
+        assert!(
+            security_rendered.contains(r#"Unattended-Upgrade::Remove-Unused-Dependencies "true";"#)
+        );
+        assert!(
+            security_rendered
+                .contains(r#"Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";"#)
+        );
+        assert!(security_rendered.contains("#clear Unattended-Upgrade::Allowed-Origins;"));
+        assert!(security_rendered.contains("#clear Unattended-Upgrade::Origins-Pattern;"));
+        assert!(security_rendered.contains("${distro_codename}-security"));
+        assert!(!security_rendered.contains("${distro_codename}-updates"));
+
+        let all_cfg = UnattendedUpgradesConfig {
+            enabled: false,
+            origins_mode: UnattendedOriginsMode::AllUpdates,
+            auto_reboot: false,
+            auto_reboot_time: None,
+            remove_unused_dependencies: false,
+            remove_unused_kernel_packages: false,
+            autoclean_interval_days: 0,
+        };
+        let all_rendered = render_unattended_upgrades_conf(&all_cfg);
+        assert!(all_rendered.contains(r#"APT::Periodic::Update-Package-Lists "0";"#));
+        assert!(all_rendered.contains(r#"APT::Periodic::Unattended-Upgrade "0";"#));
+        assert!(!all_rendered.contains("Automatic-Reboot-Time"));
+        assert!(all_rendered.contains("${distro_codename}-updates"));
+        assert!(all_rendered.contains("origin=Ubuntu,archive=${distro_codename}-updates"));
+    }
+
+    #[tokio::test]
+    async fn writes_unattended_upgrades_dropin_atomically_and_parses_with_apt_config() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = UnattendedUpgradesConfig {
+            enabled: true,
+            origins_mode: UnattendedOriginsMode::SecurityOnly,
+            auto_reboot: true,
+            auto_reboot_time: Some("04:15".into()),
+            remove_unused_dependencies: true,
+            remove_unused_kernel_packages: false,
+            autoclean_interval_days: 14,
+        };
+        write_unattended_upgrades_in_dir(tmp.path(), &cfg).unwrap();
+
+        let dropin = tmp.path().join(UNATTENDED_DROPIN_NAME);
+        let meta = std::fs::symlink_metadata(&dropin).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o644);
+        assert_eq!(
+            std::fs::read_to_string(&dropin).unwrap(),
+            render_unattended_upgrades_conf(&cfg)
+        );
+
+        // Snapshot + restore helper test.
+        let prev = snapshot_dropin_in_dir(tmp.path(), UNATTENDED_DROPIN_NAME)
+            .unwrap()
+            .unwrap();
+        let updated = UnattendedUpgradesConfig {
+            enabled: false,
+            origins_mode: UnattendedOriginsMode::AllUpdates,
+            ..cfg.clone()
+        };
+        write_unattended_upgrades_in_dir(tmp.path(), &updated).unwrap();
+        assert_ne!(std::fs::read(&dropin).unwrap(), prev);
+        restore_dropin_in_dir(tmp.path(), UNATTENDED_DROPIN_NAME, Some(&prev)).unwrap();
+        assert_eq!(std::fs::read(&dropin).unwrap(), prev);
+
+        // Symlink at target path must be refused.
+        let link_dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&dropin, link_dir.path().join(UNATTENDED_DROPIN_NAME)).unwrap();
+        assert!(write_unattended_upgrades_in_dir(link_dir.path(), &cfg).is_err());
+
+        // Policy / validation refusal in configure_unattended_upgrades.
+        let mut disabled_policy = policy();
+        disabled_policy.package_management = false;
+        assert!(
+            configure_unattended_upgrades(&cfg, &disabled_policy)
+                .await
+                .is_err()
+        );
+        let mut invalid_cfg = cfg.clone();
+        invalid_cfg.autoclean_interval_days = 400;
+        assert!(
+            configure_unattended_upgrades(&invalid_cfg, &policy())
+                .await
+                .is_err()
+        );
+
+        // Verify real apt-config parses the generated drop-in and clears earlier origins.
+        if Path::new(APT_CONFIG).is_file() {
+            let parts_dir = tmp.path().join("parts");
+            std::fs::create_dir(&parts_dir).unwrap();
+            std::fs::write(
+                parts_dir.join("50unattended-upgrades"),
+                "Unattended-Upgrade::Allowed-Origins {\n    \"${distro_id}:${distro_codename}-updates\";\n};\n",
+            )
+            .unwrap();
+            write_unattended_upgrades_in_dir(&parts_dir, &cfg).unwrap();
+            let apt_main = tmp.path().join("apt.conf");
+            std::fs::write(
+                &apt_main,
+                format!("Dir::Etc::parts \"{}\";\n", parts_dir.display()),
+            )
+            .unwrap();
+
+            let out = Command::new(APT_CONFIG)
+                .args(["dump", "--no-empty"])
+                .env_clear()
+                .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+                .env("LC_ALL", "C")
+                .env("APT_CONFIG", &apt_main)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "apt-config failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains(r#"APT::Periodic::Update-Package-Lists "1";"#));
+            assert!(stdout.contains(r#"APT::Periodic::Unattended-Upgrade "1";"#));
+            assert!(stdout.contains(r#"APT::Periodic::AutocleanInterval "14";"#));
+            assert!(stdout.contains(r#"Unattended-Upgrade::Automatic-Reboot-Time "04:15";"#));
+            assert!(stdout.contains("${distro_codename}-security"));
+            assert!(!stdout.contains("${distro_codename}-updates"));
+        }
     }
 }

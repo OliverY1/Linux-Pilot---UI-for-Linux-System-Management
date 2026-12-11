@@ -24,6 +24,7 @@ import {
   FolderOpen,
   FolderPlus,
   HardDrive,
+  History,
   Home,
   Keyboard,
   KeyRound,
@@ -93,10 +94,12 @@ import {
   NameDialog,
   OwnerDialog,
   ReplaceDialog,
+  RevisionDialog,
   ShortcutsDialog,
   describeFolder,
   type EditorTarget,
   type NameRequest,
+  type RevisionTarget,
 } from "./dialogs";
 
 export { symbolic } from "./model";
@@ -158,13 +161,20 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
     [modeTarget, setModeTarget] = useState<{
       path: string;
       mode: number;
+      isDirectory?: boolean;
     } | null>(null),
     [ownerTarget, setOwnerTarget] = useState<{
       path: string;
       uid: number;
       gid: number;
+      isDirectory?: boolean;
     } | null>(null),
-    [aclPath, setAclPath] = useState<string | null>(null),
+    [aclTarget, setAclTarget] = useState<{
+      path: string;
+      isDirectory?: boolean;
+    } | null>(null),
+    [revisionTarget, setRevisionTarget] = useState<RevisionTarget | null>(null),
+    [editorReloadKey, setEditorReloadKey] = useState(0),
     [shortcuts, setShortcuts] = useState(false);
   const pendingFocus = useRef<Focus>(null),
     listRef = useRef<HTMLDivElement>(null),
@@ -205,6 +215,15 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
   const taken = useMemo(
     () => new Set((q.data?.entries ?? []).map((e) => e.name)),
     [q.data],
+  );
+  const existingPaths = useMemo(
+    () =>
+      new Set(
+        (q.data?.entries ?? [])
+          .filter((e) => !e.directory && !e.symlink)
+          .map((e) => join(dir, e.name)),
+      ),
+    [q.data, dir],
   );
   const selection = useMemo(
     () => names.filter((n) => selected.has(n)).map((n) => byName.get(n)!),
@@ -280,6 +299,10 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
       setLocation(null);
       setProblem("");
       setClipboard(null);
+      setRevisionTarget(null);
+      setModeTarget(null);
+      setOwnerTarget(null);
+      setAclTarget(null);
       setBack([]);
       setForward([]);
       setSelected(new Set());
@@ -630,6 +653,7 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
     setModeTarget({
       path: join(dir, entry.name),
       mode: parseInt(entry.mode, 8) & 0o777,
+      isDirectory: entry.directory,
     });
   }
 
@@ -903,28 +927,46 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
         onSelect: () => togglePin(path),
       });
     }
-    if (regular && canManage)
+    if (scope === "managed" && regular)
+      items.push({
+        label: "History",
+        icon: <History size={15} />,
+        onSelect: () => setRevisionTarget({ path: join(dir, regular.name) }),
+      });
+    if (scope === "managed" && folder)
+      items.push({
+        label: "Folder revisions",
+        icon: <History size={15} />,
+        onSelect: () => setRevisionTarget({ dir: join(dir, folder.name) }),
+      });
+    const manageable = regular ?? folder;
+    if (manageable && canManage)
       items.push(
         null,
         {
           label: "Edit permissions",
           icon: <KeyRound size={15} />,
-          onSelect: () => editPermissions(regular),
+          onSelect: () => editPermissions(manageable),
         },
         {
           label: "Change owner",
           icon: <UserCheck size={15} />,
           onSelect: () =>
             setOwnerTarget({
-              path: join(dir, regular.name),
-              uid: regular.uid,
-              gid: regular.gid,
+              path: join(dir, manageable.name),
+              uid: manageable.uid,
+              gid: manageable.gid,
+              isDirectory: manageable.directory,
             }),
         },
         {
           label: "Edit ACL",
           icon: <Shield size={15} />,
-          onSelect: () => setAclPath(join(dir, regular.name)),
+          onSelect: () =>
+            setAclTarget({
+              path: join(dir, manageable.name),
+              isDirectory: manageable.directory,
+            }),
         },
       );
     if (canWrite)
@@ -999,6 +1041,12 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
         icon: <Pin size={15} />,
         onSelect: () => togglePin(dir),
       });
+    if (scope === "managed")
+      items.push({
+        label: "Folder revisions",
+        icon: <History size={15} />,
+        onSelect: () => setRevisionTarget({ dir }),
+      });
     return items;
   }
 
@@ -1052,8 +1100,9 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
       {permissions && (
         <Notice>
           Mode bits, ownership and POSIX ACLs can be changed for regular
-          single-link files in the managed area: right-click a file. Recursive
-          changes are not available; root ownership and world-writable modes are
+          single-link files and directories in the managed area: right-click a
+          file or folder. Recursive changes apply up to 2,000 entries (depth
+          32); symlinks, hardlinks, root ownership, and world-writable modes are
           refused.
         </Notice>
       )}
@@ -1245,6 +1294,16 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
           >
             <Keyboard size={16} />
           </Button>
+          {scope === "managed" && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setRevisionTarget({ dir })}
+            >
+              <History size={15} />
+              Folder revisions
+            </Button>
+          )}
           {canWrite && (
             <>
               <Button
@@ -1450,6 +1509,16 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
             onEdit={(entry) =>
               setEditor({ path: join(dir, entry.name), isNew: false })
             }
+            onHistory={
+              scope === "managed"
+                ? (entry) =>
+                    setRevisionTarget(
+                      entry.directory
+                        ? { dir: join(dir, entry.name) }
+                        : { path: join(dir, entry.name) },
+                    )
+                : undefined
+            }
           />
         )}
       </div>
@@ -1491,10 +1560,25 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
         target={editor}
         scope={scope}
         canWrite={canWrite}
+        reloadKey={editorReloadKey}
+        onHistory={
+          scope === "managed" ? (t) => setRevisionTarget(t) : undefined
+        }
         onClose={() => setEditor(null)}
         onSaved={(path) => {
           notify(`Saved ${basename(path)}.`);
           void refresh();
+        }}
+      />
+      <RevisionDialog
+        target={scope === "managed" ? revisionTarget : null}
+        canWrite={canWrite}
+        existingPaths={scope === "managed" ? existingPaths : undefined}
+        onClose={() => setRevisionTarget(null)}
+        onRestored={(restoredPath) => {
+          notify(`Restored ${basename(restoredPath)}.`);
+          void refresh();
+          if (editor?.path === restoredPath) setEditorReloadKey((k) => k + 1);
         }}
       />
       <NameDialog request={nameRequest} onClose={() => setNameRequest(null)} />
@@ -1513,9 +1597,22 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
           setReplace(null);
         }}
       />
-      <ModeDialog target={modeTarget} onClose={() => setModeTarget(null)} />
-      <OwnerDialog target={ownerTarget} onClose={() => setOwnerTarget(null)} />
-      <AclDialog path={aclPath} onClose={() => setAclPath(null)} />
+      <ModeDialog
+        target={modeTarget}
+        scope={scope}
+        onClose={() => setModeTarget(null)}
+      />
+      <OwnerDialog
+        target={ownerTarget}
+        scope={scope}
+        onClose={() => setOwnerTarget(null)}
+      />
+      <AclDialog
+        path={aclTarget?.path ?? null}
+        isDirectory={aclTarget?.isDirectory}
+        scope={scope}
+        onClose={() => setAclTarget(null)}
+      />
       <ShortcutsDialog open={shortcuts} onClose={() => setShortcuts(false)} />
     </div>
   );

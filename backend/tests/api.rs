@@ -371,10 +371,13 @@ async fn protects_every_inventory_route() {
         "/services",
         "/logs",
         "/network",
+        "/network/profiles",
         "/firewall",
         "/storage",
         "/packages",
         "/packages/updates",
+        "/packages/holds",
+        "/packages/unattended-upgrades",
         "/packages/sources",
         "/packages/bash",
         "/ssh",
@@ -383,6 +386,8 @@ async fn protects_every_inventory_route() {
         "/terminal/status",
         "/security/overview",
         "/files",
+        "/files/revisions",
+        "/files/revisions/1",
         "/files/acl?path=missing",
         "/users/alice/ssh-keys",
         "/settings",
@@ -2097,4 +2102,863 @@ async fn totp_confirm_has_strict_rate_limit_and_purge_cleans_deleted_user() {
         .await
         .unwrap();
     assert_eq!(totp_left, 0);
+}
+
+#[tokio::test]
+async fn packages_holds_and_unattended_upgrades_endpoints_and_permissions() {
+    let f = Fixture::new().await;
+    let viewer = f.session(Limited).await;
+    let admin = f.session(Administrative).await;
+
+    // Unauthenticated callers are rejected with 401.
+    assert_eq!(
+        f.call("GET", "/packages/holds", None, Value::Null).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        f.call("GET", "/packages/unattended-upgrades", None, Value::Null)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Both limited and administrative users can read holds and unattended-upgrades status.
+    for session in [&viewer, &admin] {
+        let (holds_st, holds) = f
+            .call("GET", "/packages/holds", Some(session), Value::Null)
+            .await;
+        assert_eq!(holds_st, StatusCode::OK);
+        assert!(holds["holds"].is_array());
+        assert!(holds["installed"].is_boolean());
+        assert_eq!(holds["management"], false);
+
+        let (uu_st, uu) = f
+            .call(
+                "GET",
+                "/packages/unattended-upgrades",
+                Some(session),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(uu_st, StatusCode::OK);
+        assert!(uu["installed"].is_boolean());
+        assert!(uu["enabled"].is_boolean());
+        assert_eq!(
+            uu["managed_file"],
+            "/etc/apt/apt.conf.d/99linuxpilot-unattended-upgrades"
+        );
+        assert!(uu["managed_exists"].is_boolean());
+        assert!(uu["timer_active"].is_boolean());
+        assert_eq!(uu["management"], false);
+        assert!(uu["config"]["origins_mode"].is_string());
+        assert!(uu["config"]["auto_reboot"].is_boolean());
+        assert!(uu["config"]["autoclean_interval_days"].is_number());
+    }
+
+    // Limited users cannot mutate package holds or unattended-upgrades configuration.
+    assert_eq!(
+        f.call(
+            "POST",
+            "/operations",
+            Some(&viewer),
+            json!({
+                "operation": {
+                    "operation": "set_package_hold",
+                    "package": "curl",
+                    "hold": true
+                },
+                "confirmed": true
+            })
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        f.call(
+            "POST",
+            "/operations",
+            Some(&viewer),
+            json!({
+                "operation": {
+                    "operation": "configure_unattended_upgrades",
+                    "config": {
+                        "enabled": true,
+                        "origins_mode": "security_only",
+                        "auto_reboot": false,
+                        "auto_reboot_time": null,
+                        "remove_unused_dependencies": true,
+                        "remove_unused_kernel_packages": false,
+                        "autoclean_interval_days": 7
+                    }
+                },
+                "confirmed": true
+            })
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Invalid inputs and unconfirmed requests are rejected with 400 before reaching the helper.
+    for bad in [
+        json!({
+            "operation": {
+                "operation": "set_package_hold",
+                "package": "curl;id",
+                "hold": true
+            },
+            "confirmed": true
+        }),
+        json!({
+            "operation": {
+                "operation": "set_package_hold",
+                "package": "curl",
+                "hold": true
+            },
+            "confirmed": false
+        }),
+        json!({
+            "operation": {
+                "operation": "configure_unattended_upgrades",
+                "config": {
+                    "enabled": true,
+                    "origins_mode": "security_only",
+                    "auto_reboot": true,
+                    "auto_reboot_time": "25:99",
+                    "remove_unused_dependencies": true,
+                    "remove_unused_kernel_packages": false,
+                    "autoclean_interval_days": 7
+                }
+            },
+            "confirmed": true
+        }),
+        json!({
+            "operation": {
+                "operation": "configure_unattended_upgrades",
+                "config": {
+                    "enabled": true,
+                    "origins_mode": "all_updates",
+                    "auto_reboot": false,
+                    "auto_reboot_time": null,
+                    "remove_unused_dependencies": false,
+                    "remove_unused_kernel_packages": false,
+                    "autoclean_interval_days": 999
+                }
+            },
+            "confirmed": true
+        }),
+    ] {
+        assert_eq!(
+            f.call("POST", "/operations", Some(&admin), bad).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    // Valid admin operations reach the helper boundary (503 without helper).
+    assert_eq!(
+        f.call(
+            "POST",
+            "/operations",
+            Some(&admin),
+            json!({
+                "operation": {
+                    "operation": "set_package_hold",
+                    "package": "curl",
+                    "hold": true
+                },
+                "confirmed": true
+            })
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        f.call(
+            "POST",
+            "/operations",
+            Some(&admin),
+            json!({
+                "operation": {
+                    "operation": "configure_unattended_upgrades",
+                    "config": {
+                        "enabled": true,
+                        "origins_mode": "security_only",
+                        "auto_reboot": true,
+                        "auto_reboot_time": "03:30",
+                        "remove_unused_dependencies": true,
+                        "remove_unused_kernel_packages": true,
+                        "autoclean_interval_days": 7
+                    }
+                },
+                "confirmed": true
+            })
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn network_profiles_and_preview_endpoints_and_permissions() {
+    let f = Fixture::new().await;
+    let viewer = f.session(Limited).await;
+    let admin = f.session(Administrative).await;
+
+    // Limited users can read persistent network profile inventory (clean offline fallback).
+    let (st, profiles) = f
+        .call("GET", "/network/profiles", Some(&viewer), Value::Null)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(profiles["helper_available"], false);
+    assert_eq!(profiles["writable_persistence"], false);
+    assert_eq!(profiles["management"], false);
+    assert!(profiles["backend"].is_string());
+    assert!(profiles["profiles"].is_array());
+    assert!(
+        profiles["reason"]
+            .as_str()
+            .is_some_and(|r| !r.trim().is_empty())
+    );
+
+    // Limited users can preview netplan, systemd-networkd, and ifupdown profiles.
+    let valid_spec = json!({
+        "interface": "eth0",
+        "dhcp4": false,
+        "dhcp6": false,
+        "addresses": ["192.168.10.20/24"],
+        "gateway4": "192.168.10.1",
+        "gateway6": null,
+        "nameservers": ["1.1.1.1"],
+        "search_domains": ["corp.internal"],
+        "mtu": 1500
+    });
+    for (backend, expected_path, expected_snippet) in [
+        (
+            "netplan",
+            "/etc/netplan/99-linuxpilot-eth0.yaml",
+            "ethernets:",
+        ),
+        (
+            "systemd_networkd",
+            "/etc/systemd/network/99-linuxpilot-eth0.network",
+            "[Match]",
+        ),
+        (
+            "ifupdown",
+            "/etc/network/interfaces.d/99-linuxpilot-eth0",
+            "iface eth0 inet static",
+        ),
+    ] {
+        let (pst, preview) = f
+            .call(
+                "POST",
+                "/network/profiles/preview",
+                Some(&viewer),
+                json!({
+                    "profile": valid_spec,
+                    "delete": false,
+                    "backend": backend
+                }),
+            )
+            .await;
+        assert_eq!(pst, StatusCode::OK, "{backend}");
+        assert_eq!(preview["backend"], backend);
+        assert_eq!(preview["file_path"], expected_path);
+        assert_eq!(preview["previous"], Value::Null);
+        assert_eq!(preview["changed"], true);
+        assert_eq!(preview["helper_available"], false);
+        assert!(
+            preview["rendered"]
+                .as_str()
+                .is_some_and(|r| r.contains(expected_snippet)),
+            "{preview}"
+        );
+        assert!(
+            preview["warnings"]
+                .as_array()
+                .is_some_and(|w| !w.is_empty()),
+            "{preview}"
+        );
+    }
+
+    // Delete preview renders null content while returning the target drop-in path.
+    let (del_st, del_preview) = f
+        .call(
+            "POST",
+            "/network/profiles/preview",
+            Some(&viewer),
+            json!({
+                "profile": {
+                    "interface": "eth0",
+                    "dhcp4": true,
+                    "dhcp6": false
+                },
+                "delete": true,
+                "backend": "netplan"
+            }),
+        )
+        .await;
+    assert_eq!(del_st, StatusCode::OK);
+    assert_eq!(del_preview["rendered"], Value::Null);
+    assert_eq!(
+        del_preview["file_path"],
+        "/etc/netplan/99-linuxpilot-eth0.yaml"
+    );
+
+    // Invalid interfaces, CIDRs, link-local IPv6 gateways, and ifupdown dot names return 400.
+    for bad_preview in [
+        json!({
+            "profile": { "interface": "lo", "dhcp4": true, "dhcp6": false },
+            "backend": "netplan"
+        }),
+        json!({
+            "profile": { "interface": "eth0.10", "dhcp4": true, "dhcp6": false },
+            "backend": "ifupdown"
+        }),
+        json!({
+            "profile": {
+                "interface": "eth0",
+                "dhcp4": false,
+                "dhcp6": false,
+                "addresses": ["not-a-cidr"]
+            },
+            "backend": "netplan"
+        }),
+        json!({
+            "profile": {
+                "interface": "eth0",
+                "dhcp4": false,
+                "dhcp6": true,
+                "gateway6": "fe80::1"
+            },
+            "backend": "netplan"
+        }),
+    ] {
+        assert_eq!(
+            f.call(
+                "POST",
+                "/network/profiles/preview",
+                Some(&viewer),
+                bad_preview
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    // Limited users cannot apply persistent profiles or confirm/revert network_profile rollbacks.
+    assert_eq!(
+        f.call(
+            "POST",
+            "/operations",
+            Some(&viewer),
+            json!({
+                "operation": {
+                    "operation": "network_profile",
+                    "profile": valid_spec,
+                    "delete": false,
+                    "rollback_seconds": 60
+                },
+                "confirmed": true
+            })
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        f.call(
+            "POST",
+            "/operations",
+            Some(&viewer),
+            json!({
+                "operation": {
+                    "operation": "confirm_rollback",
+                    "domain": "network_profile",
+                    "id": "0123456789abcdef"
+                },
+                "confirmed": true
+            })
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Admin validation rejects invalid network_profile operations with 400.
+    for bad_op in [
+        json!({
+            "operation": {
+                "operation": "network_profile",
+                "profile": { "interface": "lo", "dhcp4": true, "dhcp6": false },
+                "delete": false,
+                "rollback_seconds": 60
+            },
+            "confirmed": true
+        }),
+        json!({
+            "operation": {
+                "operation": "network_profile",
+                "profile": {
+                    "interface": "eth0",
+                    "dhcp4": true,
+                    "dhcp6": false,
+                    "gateway6": "fe80::1"
+                },
+                "delete": false,
+                "rollback_seconds": 60
+            },
+            "confirmed": true
+        }),
+        json!({
+            "operation": {
+                "operation": "network_profile",
+                "profile": valid_spec,
+                "delete": false,
+                "rollback_seconds": 10
+            },
+            "confirmed": true
+        }),
+        json!({
+            "operation": {
+                "operation": "network_profile",
+                "profile": valid_spec,
+                "delete": false,
+                "rollback_seconds": 60
+            },
+            "confirmed": false
+        }),
+    ] {
+        assert_eq!(
+            f.call("POST", "/operations", Some(&admin), bad_op).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    // Valid network_profile and rollback confirmation reach the helper boundary (503).
+    assert_eq!(
+        f.call(
+            "POST",
+            "/operations",
+            Some(&admin),
+            json!({
+                "operation": {
+                    "operation": "network_profile",
+                    "profile": valid_spec,
+                    "delete": false,
+                    "rollback_seconds": 60
+                },
+                "confirmed": true
+            })
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        f.call(
+            "POST",
+            "/operations",
+            Some(&admin),
+            json!({
+                "operation": {
+                    "operation": "revert_rollback",
+                    "domain": "network_profile",
+                    "id": "0123456789abcdef"
+                },
+                "confirmed": true
+            })
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn file_revisions_lifecycle_restore_conflicts_scope_and_directory_acl() {
+    let f = Fixture::new().await;
+    let viewer = f.session(Limited).await;
+    let admin = f.session(Administrative).await;
+
+    // Limited users cannot access file revisions.
+    assert_eq!(
+        f.call("GET", "/files/revisions", Some(&viewer), Value::Null)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        f.call("GET", "/files/revisions/1", Some(&viewer), Value::Null)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        f.call(
+            "POST",
+            "/files/revisions/1/restore",
+            Some(&viewer),
+            json!({ "confirmed": true })
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Home scope is rejected with 400 on revisions and acl endpoints.
+    assert_eq!(
+        f.call(
+            "GET",
+            "/files/revisions?scope=home&path=notes.txt",
+            Some(&admin),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        f.call(
+            "GET",
+            "/files/acl?scope=home&path=notes.txt",
+            Some(&admin),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Create directory and write v1 -> v2 -> v3 via HTTP API.
+    assert_eq!(
+        f.call(
+            "POST",
+            "/files/directory",
+            Some(&admin),
+            json!({ "path": "docs" })
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    for content in ["v1\n", "v2\n", "v3\n"] {
+        assert_eq!(
+            f.call(
+                "PUT",
+                "/files/content",
+                Some(&admin),
+                json!({
+                    "path": "docs/app.conf",
+                    "content": content,
+                    "confirmed": true
+                })
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+
+    // Querying with `./docs/app.conf` normalizes to `docs/app.conf` and shows previous versions.
+    let (list_st, list_body) = f
+        .call(
+            "GET",
+            "/files/revisions?path=./docs/app.conf",
+            Some(&admin),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(list_st, StatusCode::OK);
+    assert_eq!(list_body["path"], "docs/app.conf");
+    let revs = list_body["revisions"].as_array().unwrap();
+    assert_eq!(revs.len(), 2);
+    assert_eq!(revs[0]["action"], "edit");
+    assert_eq!(revs[1]["action"], "edit");
+
+    let rev_v1_id = revs[1]["id"].as_i64().unwrap();
+    let (det_st, det_body) = f
+        .call(
+            "GET",
+            &format!("/files/revisions/{rev_v1_id}"),
+            Some(&admin),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(det_st, StatusCode::OK);
+    assert_eq!(det_body["path"], "docs/app.conf");
+    assert_eq!(det_body["is_utf8"], true);
+    assert_eq!(det_body["content"], "v1\n");
+
+    // Non-existent revision returns 404.
+    assert_eq!(
+        f.call("GET", "/files/revisions/999999", Some(&admin), Value::Null)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+
+    // Restore requires confirmation (400) and checks expected_sha256 (409).
+    assert_eq!(
+        f.call(
+            "POST",
+            &format!("/files/revisions/{rev_v1_id}/restore"),
+            Some(&admin),
+            json!({ "confirmed": false })
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (conf_st, conf_body) = f
+        .call(
+            "POST",
+            &format!("/files/revisions/{rev_v1_id}/restore"),
+            Some(&admin),
+            json!({
+                "confirmed": true,
+                "expected_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+            }),
+        )
+        .await;
+    assert_eq!(conf_st, StatusCode::CONFLICT);
+    assert_eq!(conf_body["error"]["code"], "edit_conflict");
+
+    // Read current digest and restore v1 cleanly.
+    let (_, cur_file) = f
+        .call(
+            "GET",
+            "/files/content?path=docs/app.conf",
+            Some(&admin),
+            Value::Null,
+        )
+        .await;
+    let cur_sha = cur_file["sha256"].as_str().unwrap().to_string();
+    let (rst_st, rst_body) = f
+        .call(
+            "POST",
+            &format!("/files/revisions/{rev_v1_id}/restore"),
+            Some(&admin),
+            json!({
+                "confirmed": true,
+                "expected_sha256": cur_sha
+            }),
+        )
+        .await;
+    assert_eq!(rst_st, StatusCode::OK);
+    assert_eq!(rst_body["path"], "docs/app.conf");
+
+    let (_, restored_file) = f
+        .call(
+            "GET",
+            "/files/content?path=docs/app.conf",
+            Some(&admin),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(restored_file["content"], "v1\n");
+
+    // Restoring captured v3 as a "restore" revision.
+    let (_, after_restore_revs) = f
+        .call(
+            "GET",
+            "/files/revisions?path=docs/app.conf",
+            Some(&admin),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(after_restore_revs["revisions"][0]["action"], "restore");
+
+    // Deleting the file captures a "delete" revision discoverable via ?dir=docs.
+    assert_eq!(
+        f.call(
+            "POST",
+            "/files/delete",
+            Some(&admin),
+            json!({ "path": "docs/app.conf", "confirmed": true })
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (dir_st, dir_revs) = f
+        .call(
+            "GET",
+            "/files/revisions?dir=docs",
+            Some(&admin),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(dir_st, StatusCode::OK);
+    assert_eq!(dir_revs["dir"], "docs");
+    let latest_del = &dir_revs["revisions"].as_array().unwrap()[0];
+    assert_eq!(latest_del["path"], "docs/app.conf");
+    assert_eq!(latest_del["action"], "delete");
+
+    // Restore deleted file back onto disk.
+    let del_id = latest_del["id"].as_i64().unwrap();
+    assert_eq!(
+        f.call(
+            "POST",
+            &format!("/files/revisions/{del_id}/restore"),
+            Some(&admin),
+            json!({ "confirmed": true })
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        f.call(
+            "GET",
+            "/files/content?path=docs/app.conf",
+            Some(&admin),
+            Value::Null
+        )
+        .await
+        .1["content"],
+        "v1\n"
+    );
+
+    // Directory ACL inspection succeeds on managed directories when getfacl is installed.
+    if std::path::Path::new("/usr/bin/getfacl").is_file() {
+        let (acl_st, acl_body) = f
+            .call("GET", "/files/acl?path=docs", Some(&admin), Value::Null)
+            .await;
+        assert_eq!(acl_st, StatusCode::OK);
+        assert_eq!(acl_body["path"], "docs");
+        assert!(acl_body["entries"].is_array());
+    }
+}
+
+#[tokio::test]
+async fn recursive_permissions_and_new_operations_enforce_access_and_validation() {
+    let f = Fixture::new().await;
+    let viewer = f.session(Limited).await;
+    let admin = f.session(Administrative).await;
+
+    let valid_acl = json!([
+        { "subject_type": "user", "subject": null, "read": true, "write": true, "execute": false },
+        { "subject_type": "group", "subject": null, "read": true, "write": false, "execute": false },
+        { "subject_type": "other", "subject": null, "read": false, "write": false, "execute": false }
+    ]);
+
+    // Limited users get 403 on recursive chmod/chown/set_acl.
+    for op in [
+        json!({
+            "operation": { "operation": "chmod", "path": "docs", "mode": 0o640, "recursive": true },
+            "confirmed": true
+        }),
+        json!({
+            "operation": { "operation": "chown", "path": "docs", "uid": 1000, "gid": 1000, "recursive": true },
+            "confirmed": true
+        }),
+        json!({
+            "operation": { "operation": "set_acl", "path": "docs", "entries": valid_acl, "recursive": true },
+            "confirmed": true
+        }),
+    ] {
+        assert_eq!(
+            f.call("POST", "/operations", Some(&viewer), op).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    // Invalid inputs are rejected with 400.
+    for bad in [
+        json!({
+            "operation": { "operation": "chmod", "path": "docs", "mode": 0o777, "recursive": true },
+            "confirmed": true
+        }),
+        json!({
+            "operation": { "operation": "chmod", "path": "../etc", "mode": 0o640, "recursive": true },
+            "confirmed": true
+        }),
+        json!({
+            "operation": { "operation": "chown", "path": "docs", "uid": 0, "gid": 1000, "recursive": true },
+            "confirmed": true
+        }),
+        json!({
+            "operation": { "operation": "set_acl", "path": "docs", "entries": [], "recursive": true },
+            "confirmed": true
+        }),
+        json!({
+            "operation": { "operation": "chmod", "path": "docs", "mode": 0o640, "recursive": true },
+            "confirmed": false
+        }),
+    ] {
+        assert_eq!(
+            f.call("POST", "/operations", Some(&admin), bad).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    // Valid recursive operations (and backwards-compatible non-recursive omitting `recursive`) reach helper (503).
+    for valid in [
+        json!({
+            "operation": { "operation": "chmod", "path": "docs", "mode": 0o640, "recursive": true },
+            "confirmed": true
+        }),
+        json!({
+            "operation": { "operation": "chmod", "path": "docs/file.txt", "mode": 0o640 },
+            "confirmed": true
+        }),
+        json!({
+            "operation": { "operation": "chown", "path": "docs", "uid": 1000, "gid": 1000, "recursive": true },
+            "confirmed": true
+        }),
+        json!({
+            "operation": { "operation": "set_acl", "path": "docs", "entries": valid_acl, "recursive": true },
+            "confirmed": true
+        }),
+    ] {
+        assert_eq!(
+            f.call("POST", "/operations", Some(&admin), valid).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+}
+
+#[tokio::test]
+async fn openapi_spec_includes_new_routes_operations_and_version() {
+    let f = Fixture::new().await;
+    let viewer = f.session(Limited).await;
+
+    let (st, doc) = f
+        .call("GET", "/openapi.json", Some(&viewer), Value::Null)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(doc["info"]["version"], "0.14.0");
+
+    let paths = doc["paths"].as_object().unwrap();
+    for required in [
+        "/packages/holds",
+        "/packages/unattended-upgrades",
+        "/network/profiles",
+        "/network/profiles/preview",
+        "/files/revisions",
+        "/files/revisions/{id}",
+        "/files/revisions/{id}/restore",
+    ] {
+        assert!(paths.contains_key(required), "missing path {required}");
+    }
+
+    let op_props = &doc["components"]["schemas"]["Operation"]["properties"];
+    assert!(op_props["recursive"].is_object());
+    let op_enum = op_props["operation"]["enum"].as_array().unwrap();
+    for op_name in [
+        "set_package_hold",
+        "configure_unattended_upgrades",
+        "network_profile",
+    ] {
+        assert!(
+            op_enum.iter().any(|v| v == op_name),
+            "missing operation {op_name}"
+        );
+    }
 }
