@@ -284,12 +284,14 @@ test("Linux sign-in, limited and administrative access, and server administratio
     timeout: 15000,
   });
   await page.locator(".terminal-viewport").click();
-  await page.keyboard.type("echo LP_E2E_TERM && id -un && id -u\n");
+  await page.keyboard.type(
+    'printf "TERM_USER=%s UID=%s\\n" "$(id -un)" "$(id -u)"\n',
+  );
   await expect
     .poll(() => termOutput, { timeout: 10000 })
-    .toContain("LP_E2E_TERM");
-  expect(termOutput).toContain(admin.username);
-  expect(termOutput).not.toMatch(/\buid=0\b/);
+    .toContain(`TERM_USER=${admin.username} UID=`);
+  expect(termOutput).not.toContain(`TERM_USER=${admin.username} UID=0\r`);
+  expect(termOutput).not.toContain(`TERM_USER=${admin.username} UID=0\n`);
   await page.getByRole("button", { name: /Disconnect/ }).click();
   await expect(page.getByText("Disconnected.")).toBeVisible();
   page.off("websocket", onTermWs);
