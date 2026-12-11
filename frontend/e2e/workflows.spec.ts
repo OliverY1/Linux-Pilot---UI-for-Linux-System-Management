@@ -335,6 +335,27 @@ test("Linux sign-in, limited and administrative access, and server administratio
   await expect(
     page.getByRole("link", { name: "Export sanitized configuration" }),
   ).toHaveAttribute("href", "/api/v1/settings/export");
+  await expect(
+    page.getByRole("link", { name: "Download OpenAPI 3.1 schema" }),
+  ).toHaveAttribute("href", "/api/v1/openapi.json");
+  const openapi = await page.evaluate(async () =>
+    (await fetch("/api/v1/openapi.json")).json(),
+  );
+  expect(openapi.openapi).toBe("3.1.0");
+  await page.getByLabel("Backup JSON payload").fill(
+    JSON.stringify({
+      schema_version: 2,
+      preferences: { sample_seconds: 5, retention_days: 10 },
+    }),
+  );
+  await page.getByRole("button", { name: /Validate backup/ }).click();
+  await page.getByRole("button", { name: /Restore preferences…/ }).click();
+  await page.getByRole("button", { name: "Confirm restore" }).click();
+  await expect(
+    page
+      .getByRole("status")
+      .filter({ hasText: "Configuration preferences restored." }),
+  ).toBeVisible();
   await page
     .getByRole("spinbutton", { name: "Sampling interval (seconds)" })
     .fill("4");

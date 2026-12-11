@@ -577,3 +577,22 @@ export interface TerminalStatus {
   idle_seconds: number;
   helper_available: boolean;
 }
+export interface BackupChange {
+  key: string;
+  current: JsonValue;
+  incoming: JsonValue;
+  changed: boolean;
+}
+export interface BackupValidation {
+  valid: boolean;
+  changes: BackupChange[];
+  warnings: string[];
+  restorable_keys: string[];
+}
+export interface BackupRestoreResult {
+  ok: boolean;
+  applied: {
+    sample_seconds: number;
+    retention_days: number;
+  };
+}

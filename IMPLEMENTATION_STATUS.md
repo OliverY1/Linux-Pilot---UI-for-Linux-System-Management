@@ -1,7 +1,12 @@
 # Implementation status
 
-LinuxPilot 0.7.1 is an **incomplete, security-sensitive development release**.
+LinuxPilot 0.8.0 is an **incomplete, security-sensitive development release**.
 It does not yet satisfy the full product definition of done. Updated 2026-12-11.
+
+> **0.8.0 adds OpenAPI 3.1 Specification & Configuration Backup / Restore Validation**
+> via `GET /api/v1/openapi.json`, upgraded `schema_version: 2` configuration exports,
+> `POST /api/v1/settings/validate` (strict schema/secret rejection and diff preview),
+> and confirmed `POST /api/v1/settings/restore` on the Settings page.
 
 > **0.7.1 fixes CI E2E runner reliability, Overview filesystem filtering, and expands E2E coverage**
 > across Firewall, SSH, Docker, Scheduled Tasks, and live PTY Terminal sessions

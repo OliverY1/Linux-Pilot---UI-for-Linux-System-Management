@@ -62,6 +62,14 @@ class ContractParityTests(unittest.TestCase):
         missing = [r for r in sorted(routes) if r not in docs_api]
         self.assertEqual(missing, [], f'Undocumented routes in docs/api.md: {missing}')
 
+        openapi_rs = (ROOT / 'backend/src/modules/openapi.rs').read_text(encoding='utf-8')
+        missing_openapi = [r for r in sorted(routes) if f'"{r}"' not in openapi_rs]
+        self.assertEqual(
+            missing_openapi,
+            [],
+            f'Missing routes in backend/src/modules/openapi.rs: {missing_openapi}',
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

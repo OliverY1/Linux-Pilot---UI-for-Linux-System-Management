@@ -47,6 +47,15 @@ versioned migrations during startup. A migration failure prevents startup.
 Running services are restarted by package hooks; inspect journal errors after
 upgrade and review the helper policy's `services` list.
 
+### Upgrading from 0.7 to 0.8
+
+0.8 adds an OpenAPI 3.1.0 specification endpoint and validated configuration backup/restore:
+
+- No SQLite migration or helper policy changes are required (`0004` remains the latest schema).
+- `GET /api/v1/openapi.json` (`system.read`) exposes the OpenAPI 3.1.0 specification for all `/api/v1` routes.
+- `GET /api/v1/settings/export` adds `schema_version: 2`, `preferences`, and sanitized `helper_policy` metadata while remaining backwards-compatible with v1 exports.
+- `POST /api/v1/settings/validate` and `POST /api/v1/settings/restore` (`settings.manage`) validate exported JSON backups, reject unknown/secret keys and out-of-range values, warn when host-level TOML settings differ, and atomically restore monitoring preferences with audit logging.
+
 ### Upgrading from 0.7.0 to 0.7.1
 
 0.7.1 is a maintenance and verification release:

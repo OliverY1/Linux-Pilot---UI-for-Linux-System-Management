@@ -156,11 +156,20 @@ pub fn router(s: AppState) -> Router {
         .route("/operations", post(crate::api::operate))
         .route("/operations/async", post(crate::api::operate_async))
         .route("/capabilities", get(crate::api::capabilities))
+        .route("/openapi.json", get(crate::api::openapi_spec))
         .route(
             "/settings",
             get(crate::api::settings).put(crate::api::update_settings),
         )
         .route("/settings/export", get(crate::api::export_settings))
+        .route(
+            "/settings/validate",
+            post(crate::api::validate_settings_backup),
+        )
+        .route(
+            "/settings/restore",
+            post(crate::api::restore_settings_backup),
+        )
         .route(
             "/sessions",
             get(crate::api::sessions).delete(crate::api::revoke_sessions),

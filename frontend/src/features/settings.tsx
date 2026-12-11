@@ -1,10 +1,18 @@
-import { useState, type FormEvent } from "react";
+import { useId, useState, type ChangeEvent, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Download, Save } from "lucide-react";
+import {
+  CheckCircle2,
+  Download,
+  FileCode2,
+  RotateCcw,
+  Save,
+} from "lucide-react";
 import { api, mutate } from "../services/api";
 import type {
   Settings as AppSettings,
   Audit,
+  BackupRestoreResult,
+  BackupValidation,
   OperationJob,
   JsonValue,
   Capabilities,
@@ -32,7 +40,14 @@ export function Settings() {
     { notify } = useActions();
   const [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
-    [revoke, setRevoke] = useState(false);
+    [revoke, setRevoke] = useState(false),
+    [backupText, setBackupText] = useState(""),
+    [backupValidation, setBackupValidation] = useState<BackupValidation | null>(
+      null,
+    ),
+    [backupError, setBackupError] = useState(""),
+    [confirmRestore, setConfirmRestore] = useState(false);
+  const backupHelpId = useId();
   const canManage = useAllowed("settings.manage"),
     canExport = canManage && useAllowed("audit.read");
   const sessions = useQuery({
@@ -78,6 +93,54 @@ export function Settings() {
       refresh();
     } catch (e) {
       setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function handleBackupFile(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setBackupError("");
+    setBackupValidation(null);
+    setBackupText(await file.text());
+  }
+  function parseBackupPayload(): unknown {
+    try {
+      return JSON.parse(backupText);
+    } catch {
+      throw new Error("Backup input must be valid JSON.");
+    }
+  }
+  async function validateBackup() {
+    setBusy(true);
+    setBackupError("");
+    setBackupValidation(null);
+    try {
+      const payload = parseBackupPayload();
+      const res = await mutate<BackupValidation>("/settings/validate", payload);
+      setBackupValidation(res);
+    } catch (e) {
+      setBackupError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function restoreBackup() {
+    setBusy(true);
+    setBackupError("");
+    try {
+      const payload = parseBackupPayload();
+      await mutate<BackupRestoreResult>("/settings/restore", {
+        backup: payload,
+        confirmed: true,
+      });
+      setConfirmRestore(false);
+      setBackupValidation(null);
+      notify("Configuration preferences restored.");
+      await q.refetch();
+    } catch (e) {
+      setBackupError((e as Error).message);
+      setConfirmRestore(false);
     } finally {
       setBusy(false);
     }
@@ -142,18 +205,129 @@ export function Settings() {
             Binding and file roots are changed in the server's TOML
             configuration and require a restart.
           </p>
-          {canExport && (
+          <div className="row-actions">
+            {canExport && (
+              <a
+                className="btn btn-outline btn-sm"
+                href="/api/v1/settings/export"
+                download="linuxpilot-config-export.json"
+              >
+                <Download size={15} />
+                Export sanitized configuration
+              </a>
+            )}
             <a
               className="btn btn-outline btn-sm"
-              href="/api/v1/settings/export"
-              download="linuxpilot-config-export.json"
+              href="/api/v1/openapi.json"
+              download="linuxpilot-openapi.json"
             >
-              <Download size={15} />
-              Export sanitized configuration
+              <FileCode2 size={15} />
+              Download OpenAPI 3.1 schema
             </a>
-          )}
+          </div>
         </section>
       </div>
+      <section className="panel settings-panel">
+        <h3>Configuration backup &amp; restore</h3>
+        <p className="muted">
+          Validate an exported JSON configuration bundle and restore monitoring
+          preferences safely. Host-level TOML settings remain read-only.
+        </p>
+        {!canManage ? (
+          <Notice>
+            Turn on administrative access to validate or restore configuration
+            backups.
+          </Notice>
+        ) : (
+          <>
+            {backupError && <Notice kind="error">{backupError}</Notice>}
+            <label>
+              Load backup JSON file
+              <input
+                type="file"
+                accept="application/json,.json"
+                onChange={(e) => void handleBackupFile(e)}
+                disabled={busy}
+              />
+            </label>
+            <label>
+              Backup JSON payload
+              <textarea
+                rows={5}
+                value={backupText}
+                aria-describedby={backupHelpId}
+                placeholder='{"schema_version":2,"preferences":{"sample_seconds":3,"retention_days":7}}'
+                onChange={(e) => {
+                  setBackupText(e.target.value);
+                  setBackupValidation(null);
+                  setBackupError("");
+                }}
+                disabled={busy}
+              />
+            </label>
+            <p id={backupHelpId} className="muted">
+              Only monitoring preferences (sampling interval and retention days)
+              are modified; secrets and session tokens are rejected.
+            </p>
+            <div className="row-actions">
+              <Button
+                type="button"
+                variant="outline"
+                disabled={busy || !backupText.trim()}
+                onClick={() => void validateBackup()}
+              >
+                <CheckCircle2 size={15} />
+                Validate backup
+              </Button>
+              {backupValidation?.valid && (
+                <Button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setConfirmRestore(true)}
+                >
+                  <RotateCcw size={15} />
+                  Restore preferences…
+                </Button>
+              )}
+            </div>
+            {backupValidation && (
+              <div className="stack">
+                {backupValidation.warnings.map((w) => (
+                  <Notice key={w} kind="warning">
+                    {w}
+                  </Notice>
+                ))}
+                <DataTable
+                  rows={backupValidation.changes}
+                  label="backup changes"
+                  columns={[
+                    { key: "key", label: "Setting" },
+                    {
+                      key: "current",
+                      label: "Current",
+                      render: (c) => String(c.current),
+                    },
+                    {
+                      key: "incoming",
+                      label: "Incoming",
+                      render: (c) => String(c.incoming),
+                    },
+                    {
+                      key: "changed",
+                      label: "Status",
+                      render: (c) => (
+                        <Badge tone={c.changed ? "warn" : "neutral"}>
+                          {c.changed ? "Will update" : "Unchanged"}
+                        </Badge>
+                      ),
+                    },
+                  ]}
+                />
+              </div>
+            )}
+          </>
+        )}
+      </section>
       <section className="panel settings-panel">
         <h3>Your Linux account</h3>
         <p>
@@ -202,6 +376,26 @@ export function Settings() {
           </dl>
         )}
       </section>
+      <Modal
+        open={confirmRestore}
+        onOpenChange={setConfirmRestore}
+        title="Restore configuration preferences"
+        description="Apply the validated monitoring preferences from this backup bundle to the running server."
+      >
+        {backupValidation && (
+          <ul className="findings">
+            {backupValidation.changes.map((c) => (
+              <li key={c.key}>
+                <strong>{c.key}</strong>: {String(c.current)} →{" "}
+                {String(c.incoming)}
+              </li>
+            ))}
+          </ul>
+        )}
+        <Button disabled={busy} onClick={() => void restoreBackup()}>
+          Confirm restore
+        </Button>
+      </Modal>
       <Modal
         open={revoke}
         onOpenChange={setRevoke}

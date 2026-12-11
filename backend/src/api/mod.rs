@@ -544,20 +544,169 @@ pub async fn settings(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Valu
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    sample_seconds: u64,
-    retention_days: u64,
+    pub sample_seconds: u64,
+    pub retention_days: u64,
 }
-pub async fn update_settings(
-    State(s): State<AppState>,
-    a: Auth,
-    ApiJson(b): ApiJson<Settings>,
-) -> ApiResult<Json<Value>> {
-    a.require("settings.manage")?;
-    if !(2..=60).contains(&b.sample_seconds) || !(1..=30).contains(&b.retention_days) {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupBundle {
+    #[serde(default)]
+    schema_version: Option<u32>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    exported_at: Option<i64>,
+    #[serde(default)]
+    authentication: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    preferences: Option<Settings>,
+    #[serde(default)]
+    configuration: Option<Value>,
+    #[serde(default)]
+    helper_policy: Option<Value>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreRequest {
+    backup: BackupBundle,
+    confirmed: bool,
+}
+const FORBIDDEN_BACKUP_KEYS: &[&str] = &[
+    "password",
+    "token",
+    "session",
+    "admin_token",
+    "secret",
+    "secret_b32",
+    "private_key",
+];
+fn value_contains_forbidden_key(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            let lower = k.to_ascii_lowercase();
+            FORBIDDEN_BACKUP_KEYS.contains(&lower.as_str()) || value_contains_forbidden_key(v)
+        }),
+        Value::Array(items) => items.iter().any(value_contains_forbidden_key),
+        _ => false,
+    }
+}
+struct ValidatedBackup {
+    preferences: Settings,
+    changes: Vec<Value>,
+    warnings: Vec<String>,
+}
+fn validate_backup_bundle(s: &AppState, bundle: &BackupBundle) -> ApiResult<ValidatedBackup> {
+    if let Some(sv) = bundle.schema_version
+        && !matches!(sv, 1 | 2)
+    {
+        return Err(ApiError::bad("Unsupported backup schema_version"));
+    }
+    if let Some(auth_mode) = bundle.authentication.as_deref()
+        && auth_mode != "linux"
+    {
+        return Err(ApiError::bad(
+            "Backup authentication mode is incompatible with Linux accounts",
+        ));
+    }
+    if let Some(cfg) = &bundle.configuration
+        && value_contains_forbidden_key(cfg)
+    {
+        return Err(ApiError::bad(
+            "Backup must not contain credentials or session secrets",
+        ));
+    }
+    if let Some(policy) = &bundle.helper_policy
+        && value_contains_forbidden_key(policy)
+    {
+        return Err(ApiError::bad(
+            "Backup must not contain credentials or session secrets",
+        ));
+    }
+    let _ = (&bundle.version, bundle.exported_at, &bundle.note);
+
+    let prefs = if let Some(p) = &bundle.preferences {
+        Settings {
+            sample_seconds: p.sample_seconds,
+            retention_days: p.retention_days,
+        }
+    } else if let Some(cfg) = &bundle.configuration {
+        let sample_seconds = cfg["sample_seconds"]
+            .as_u64()
+            .ok_or_else(|| ApiError::bad("Backup is missing preferences.sample_seconds"))?;
+        let retention_days = cfg["retention_days"]
+            .as_u64()
+            .ok_or_else(|| ApiError::bad("Backup is missing preferences.retention_days"))?;
+        Settings {
+            sample_seconds,
+            retention_days,
+        }
+    } else {
+        return Err(ApiError::bad(
+            "Backup must contain preferences or configuration settings",
+        ));
+    };
+
+    if !(2..=60).contains(&prefs.sample_seconds) || !(1..=30).contains(&prefs.retention_days) {
         return Err(ApiError::bad(
             "Sampling must be 2–60 seconds and retention 1–30 days",
         ));
     }
+
+    let cur_sample = s.sample_seconds.load(Ordering::Relaxed);
+    let cur_retention = s.retention_days.load(Ordering::Relaxed);
+    let changes = vec![
+        json!({
+            "key": "sample_seconds",
+            "current": cur_sample,
+            "incoming": prefs.sample_seconds,
+            "changed": cur_sample != prefs.sample_seconds,
+        }),
+        json!({
+            "key": "retention_days",
+            "current": cur_retention,
+            "incoming": prefs.retention_days,
+            "changed": cur_retention != prefs.retention_days,
+        }),
+    ];
+
+    let mut warnings = Vec::new();
+    if let Some(cfg) = &bundle.configuration {
+        let host_diffs = [
+            cfg.get("bind")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v != s.config.bind.to_string()),
+            cfg.get("public_origin")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v != s.config.public_origin),
+            cfg.get("file_root")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v != s.config.file_root.to_string_lossy()),
+            cfg.get("secure_cookies")
+                .and_then(Value::as_bool)
+                .is_some_and(|v| v != s.config.secure_cookies),
+        ];
+        if host_diffs.into_iter().any(|d| d) {
+            warnings.push(
+                "Host-level settings (bind, public_origin, file_root, secure_cookies) differ from this server and are read-only; edit /etc/linuxpilot/linuxpilot.toml on disk to change them.".into(),
+            );
+        }
+    }
+    if bundle.helper_policy.as_ref().is_some_and(|v| !v.is_null()) {
+        warnings.push(
+            "Privileged helper policy in /etc/linuxpilot/helper.toml is not modified by browser restores."
+                .into(),
+        );
+    }
+
+    Ok(ValidatedBackup {
+        preferences: prefs,
+        changes,
+        warnings,
+    })
+}
+async fn apply_preferences(s: &AppState, b: &Settings) -> ApiResult<()> {
     let mut tx = s.db.begin().await?;
     for (k, v) in [
         ("sample_seconds", b.sample_seconds),
@@ -574,6 +723,24 @@ pub async fn update_settings(
     tx.commit().await?;
     s.sample_seconds.store(b.sample_seconds, Ordering::Relaxed);
     s.retention_days.store(b.retention_days, Ordering::Relaxed);
+    Ok(())
+}
+pub async fn openapi_spec(a: Auth) -> ApiResult<Json<Value>> {
+    a.require("system.read")?;
+    Ok(Json(crate::modules::openapi::document()))
+}
+pub async fn update_settings(
+    State(s): State<AppState>,
+    a: Auth,
+    ApiJson(b): ApiJson<Settings>,
+) -> ApiResult<Json<Value>> {
+    a.require("settings.manage")?;
+    if !(2..=60).contains(&b.sample_seconds) || !(1..=30).contains(&b.retention_days) {
+        return Err(ApiError::bad(
+            "Sampling must be 2–60 seconds and retention 1–30 days",
+        ));
+    }
+    apply_preferences(&s, &b).await?;
     database::audit(
         &s.db,
         Some(&a.username),
@@ -583,6 +750,49 @@ pub async fn update_settings(
     )
     .await?;
     Ok(Json(json!({"ok":true})))
+}
+pub async fn validate_settings_backup(
+    State(s): State<AppState>,
+    a: Auth,
+    ApiJson(bundle): ApiJson<BackupBundle>,
+) -> ApiResult<Json<Value>> {
+    a.require("settings.manage")?;
+    let validated = validate_backup_bundle(&s, &bundle)?;
+    Ok(Json(json!({
+        "valid": true,
+        "changes": validated.changes,
+        "warnings": validated.warnings,
+        "restorable_keys": ["sample_seconds", "retention_days"],
+    })))
+}
+pub async fn restore_settings_backup(
+    State(s): State<AppState>,
+    a: Auth,
+    ApiJson(req): ApiJson<RestoreRequest>,
+) -> ApiResult<Json<Value>> {
+    a.require("settings.manage")?;
+    if !req.confirmed {
+        return Err(ApiError::bad(
+            "Restoring configuration preferences requires explicit confirmation",
+        ));
+    }
+    let validated = validate_backup_bundle(&s, &req.backup)?;
+    apply_preferences(&s, &validated.preferences).await?;
+    database::audit(
+        &s.db,
+        Some(&a.username),
+        "settings.restore",
+        "preferences",
+        "success",
+    )
+    .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "applied": {
+            "sample_seconds": validated.preferences.sample_seconds,
+            "retention_days": validated.preferences.retention_days,
+        },
+    })))
 }
 pub async fn sessions(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
     let rows = sqlx::query(
@@ -698,18 +908,30 @@ pub async fn export_settings(
     use axum::{http::header, response::IntoResponse};
     a.require("settings.manage")?;
     a.require("audit.read")?;
+    let helper_policy = helper::call(&s, HelperRequest::Status)
+        .await
+        .ok()
+        .and_then(|r| r.data);
+    let sample_seconds = s.sample_seconds.load(Ordering::Relaxed);
+    let retention_days = s.retention_days.load(Ordering::Relaxed);
     let payload = json!({
+        "schema_version": 2,
         "exported_at": now(),
         "version": env!("CARGO_PKG_VERSION"),
         "authentication": "linux",
+        "preferences": {
+            "sample_seconds": sample_seconds,
+            "retention_days": retention_days,
+        },
         "configuration": {
             "bind": s.config.bind.to_string(),
             "public_origin": s.config.public_origin,
             "secure_cookies": s.config.secure_cookies,
             "file_root": s.config.file_root,
-            "sample_seconds": s.sample_seconds.load(Ordering::Relaxed),
-            "retention_days": s.retention_days.load(Ordering::Relaxed),
+            "sample_seconds": sample_seconds,
+            "retention_days": retention_days,
         },
+        "helper_policy": helper_policy,
         "note": "Sanitized export: sessions and administrator tokens are excluded. Accounts and administrator rights come from the operating system.",
     });
     database::audit(

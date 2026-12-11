@@ -391,6 +391,7 @@ async fn protects_every_inventory_route() {
         "/jobs",
         "/sessions",
         "/capabilities",
+        "/openapi.json",
         "/auth/me",
         "/ws/logs",
         "/ws/terminal",
@@ -1493,4 +1494,136 @@ async fn terminal_status_and_ws_require_auth_admin_and_origin() {
     let bad_origin_line = ws_upgrade_status(addr, &admin.0, "https://evil.example").await;
     assert!(bad_origin_line.contains("403"), "got: {bad_origin_line}");
     server.abort();
+}
+#[tokio::test]
+async fn openapi_and_settings_backup_restore_validation() {
+    let f = Fixture::new().await;
+    let viewer = f.session(Limited).await;
+    let admin = f.session(Administrative).await;
+
+    // OpenAPI 3.1.0 schema is available to any signed-in account.
+    let (status, spec) = f
+        .call("GET", "/openapi.json", Some(&viewer), Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(spec["openapi"], "3.1.0");
+    assert!(spec["paths"].get("/openapi.json").is_some());
+    assert!(spec["paths"].get("/settings/validate").is_some());
+    assert!(spec["paths"].get("/settings/restore").is_some());
+
+    // Limited sessions cannot export, validate, or restore configuration backups.
+    assert_eq!(
+        f.call("GET", "/settings/export", Some(&viewer), Value::Null)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        f.call(
+            "POST",
+            "/settings/validate",
+            Some(&viewer),
+            json!({"preferences": {"sample_seconds": 5, "retention_days": 10}})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Exported bundle validates cleanly against the live server.
+    let (exp_status, exported) = f
+        .call("GET", "/settings/export", Some(&admin), Value::Null)
+        .await;
+    assert_eq!(exp_status, StatusCode::OK);
+    assert_eq!(exported["schema_version"], 2);
+    let (val_status, val_res) = f
+        .call("POST", "/settings/validate", Some(&admin), exported.clone())
+        .await;
+    assert_eq!(val_status, StatusCode::OK);
+    assert_eq!(val_res["valid"], true);
+
+    // Out-of-bounds, unknown schema_version, secret keys, and unconfirmed restores are rejected.
+    assert_eq!(
+        f.call(
+            "POST",
+            "/settings/validate",
+            Some(&admin),
+            json!({"preferences": {"sample_seconds": 1, "retention_days": 7}})
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        f.call(
+            "POST",
+            "/settings/validate",
+            Some(&admin),
+            json!({"schema_version": 99, "preferences": {"sample_seconds": 5, "retention_days": 7}})
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        f.call(
+            "POST",
+            "/settings/validate",
+            Some(&admin),
+            json!({"preferences": {"sample_seconds": 5, "retention_days": 7}, "configuration": {"token": "secret"}})
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let incoming = json!({
+        "schema_version": 2,
+        "authentication": "linux",
+        "preferences": { "sample_seconds": 12, "retention_days": 14 },
+        "configuration": { "public_origin": "https://other.example" }
+    });
+    let (diff_status, diff) = f
+        .call("POST", "/settings/validate", Some(&admin), incoming.clone())
+        .await;
+    assert_eq!(diff_status, StatusCode::OK);
+    assert_eq!(diff["changes"][0]["changed"], true);
+    assert!(!diff["warnings"].as_array().unwrap().is_empty());
+
+    assert_eq!(
+        f.call(
+            "POST",
+            "/settings/restore",
+            Some(&admin),
+            json!({ "backup": incoming, "confirmed": false })
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let (res_status, applied) = f
+        .call(
+            "POST",
+            "/settings/restore",
+            Some(&admin),
+            json!({ "backup": incoming, "confirmed": true }),
+        )
+        .await;
+    assert_eq!(res_status, StatusCode::OK);
+    assert_eq!(applied["applied"]["sample_seconds"], 12);
+    assert_eq!(applied["applied"]["retention_days"], 14);
+
+    let (_, current) = f.call("GET", "/settings", Some(&admin), Value::Null).await;
+    assert_eq!(current["sample_seconds"], 12);
+    assert_eq!(current["retention_days"], 14);
+
+    let (_, audit) = f.call("GET", "/audit", Some(&admin), Value::Null).await;
+    assert!(
+        audit
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["action"] == "settings.restore" && row["outcome"] == "success")
+    );
 }

@@ -94,7 +94,8 @@ Permissions with limited access: `system.read`, `processes.read`, `users.read`,
 | /files/download?path=relative&scope=managed | files.read | Raw confined regular file download up to 4 MiB |
 | /files/acl?path=relative | files.read | Regular file POSIX ACL entries via getfacl |
 | /settings | system.read | Configuration and effective monitoring preferences |
-| /settings/export | settings.manage + audit.read | Sanitized configuration and monitoring settings |
+| /settings/export | settings.manage + audit.read | Sanitized configuration backup JSON bundle (`schema_version: 2`, preferences, configuration, helper policy) |
+| /openapi.json | system.read | OpenAPI 3.1.0 specification covering all `/api/v1` endpoints |
 | /sessions | authenticated | Own sessions with `current` and `administrative` flags |
 | /audit | audit.read | Latest 200 audit records |
 | /jobs | audit.read | Latest 100 durable privileged operation jobs |
@@ -111,6 +112,8 @@ return newest-first pages with `next_cursor` and `has_more` for older-entry pagi
 | Method/path | Permission | Body |
 | --- | --- | --- |
 | PUT /settings | settings.manage | sample_seconds (2..60), retention_days (1..30) |
+| POST /settings/validate | settings.manage | Exported JSON backup bundle; returns preference diff and read-only host warnings without mutating state |
+| POST /settings/restore | settings.manage | `backup` bundle and `confirmed: true`; restores validated monitoring preferences atomically and audits `settings.restore` |
 | DELETE /sessions | authenticated | None; end all own sessions and their administrative access |
 | POST /files/directory | files.write | path |
 | PUT /files/content | files.write | path, content, confirmed:true, expected_sha256?, create_only?. An existing file keeps its permission bits, owner, group and access ACL |
@@ -249,5 +252,6 @@ transaction progress.
 
 Shared helper contracts/validation live in `shared/src/lib.rs`; browser types are
 in `frontend/src/types/api.ts`. Metrics use byte counts, percentages and Unix
-seconds; journal source timestamps are microsecond strings. OpenAPI/type code
-generation is pending and should be added before a stable external API release.
+seconds; journal source timestamps are microsecond strings. `GET /api/v1/openapi.json`
+serves the OpenAPI 3.1.0 specification for all API v1 routes, checked against
+`backend/src/app.rs` in `tests/test_contracts.py`.

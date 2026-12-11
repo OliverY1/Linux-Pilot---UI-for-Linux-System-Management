@@ -21,9 +21,9 @@ limitations are in IMPLEMENTATION_STATUS.md.
 - [ ] Complete Linux account/key/group lifecycle and ACL/ownership operations (modify/expiry/delete/SSH keys, group rename/delete, and per-file `chown`/`set_acl` added; home-dir move and recursive ACLs pending).
 - [x] Durable operation job ledger, background worker recovery, live journal logs, cursor pagination, and APT simulation preview/classification.
 - [x] Privileged APT transactions (refresh, upgrade, install, remove, purge, dpkg repair) with re-planned removal checks, transient systemd units and job recovery (0.3.0; verified on Debian 12 arm64).
-- [ ] OpenAPI schema generation.
+- [x] OpenAPI schema generation (`0.8.0`: `GET /api/v1/openapi.json` OpenAPI 3.1.0 specification verified against router endpoints).
 - [ ] Rollback-based firewall, network and SSH configuration (0.4.0: rollback-guarded UFW firewall and OpenSSH drop-in configuration implemented; network interface/route rollback pending).
 - [x] Storage administration, complete Docker and typed scheduled jobs (0.5.0: Docker & systemd scheduled jobs; 0.6.0: SMART disk health, `/etc/fstab` & active mount inspection, and safe mount/unmount/remount-ro/TRIM actions).
 - [x] Restricted OS identity and PTY terminal lifecycle (0.7.0: native Rust POSIX PTY engine in `privileged-helper`, `/ws/terminal` WebSocket bridge with 5s session revalidation, configurable idle timeout, max 4 sessions, and lazy-loaded xterm.js UI).
-- [ ] Second-factor sign-in, backup/restore UI.
+- [ ] Second-factor sign-in; backup/restore UI (`0.8.0`: sanitized export, diff validation, and confirmed monitoring preference restore implemented in Settings; second-factor sign-in pending).
 - [ ] Independent security review, signed releases and final production validation.
