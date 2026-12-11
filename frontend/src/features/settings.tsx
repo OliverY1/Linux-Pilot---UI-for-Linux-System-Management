@@ -78,7 +78,8 @@ export function Settings() {
     [disableCode, setDisableCode] = useState("");
   const backupHelpId = useId();
   const canManage = useAllowed("settings.manage"),
-    canExport = canManage && useAllowed("audit.read");
+    canReadAudit = useAllowed("audit.read"),
+    canExport = canManage && canReadAudit;
   const totp = useQuery({
     queryKey: ["auth-2fa"],
     queryFn: () => api<TotpStatus>("/auth/2fa"),

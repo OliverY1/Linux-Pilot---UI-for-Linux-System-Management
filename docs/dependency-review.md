@@ -1,4 +1,4 @@
-# Dependency review (2026-12-07)
+# Dependency review (2026-12-07, updated 2026-12-11)
 
 `npm audit` reported vulnerable development-test dependencies in the initial
 Vitest 3 tree (`vitest` upgraded to `5.1.0`) and later `ws` (`GHSA-37g9-w4hg-h9qr`,
@@ -27,6 +27,29 @@ zero transitive dependencies, lazy-loaded only on `/terminal`) for the restricte
 browser PTY terminal; the Rust workspace added zero new crates (POSIX PTY syscalls
 use the existing `libc` and `tokio::io::unix::AsyncFd`). `npm audit --prefix frontend`
 reports zero known vulnerabilities.
+
+## 2026-12-11 review
+
+- `serde`, `serde_core` and `serde_derive` 1.0.229 had been yanked; `cargo update`
+  moved them to 1.0.230. `scripts/check-dependencies.sh` now runs
+  `cargo audit --deny yanked`, so a yanked crate fails the check.
+- The backend's `rand 0.8` was only used to fill token and TOTP secret bytes from
+  the operating system. It was replaced by a direct `getrandom 0.4` call, which
+  removed `rand`, `rand_chacha`, `rand_core 0.6` and `getrandom 0.2` from the tree.
+- `sha2` 0.10 -> 0.11 and `toml` 0.9 -> 1 in the backend and helper, which removed
+  the duplicate `sha2 0.10` and `winnow 0.7`. The remaining duplicate versions
+  (`cargo tree -d`) come from `axum`, `tungstenite`, `sqlx` and `zbus` and need
+  upstream releases to go away.
+- Frontend: `lucide-react` 0.468 -> 1.90, `vite` 7 -> 8, `@vitejs/plugin-react`
+  5 -> 6, `jsdom` 27 -> 31 and `@testing-library/jest-dom` 6 -> 8; ESLint 10 with
+  `typescript-eslint` 8 and `eslint-plugin-react-hooks` 7 was added. TypeScript
+  stays on 5.9 until `typescript-eslint` supports 7, and `@types/node` stays on
+  24 to match the Node 24 the project requires (`engines` in `package.json`).
+- `npm audit --prefix frontend`: zero known vulnerabilities. `cargo machete`: no
+  unused dependencies.
+- Package builds now ship `THIRD-PARTY-NOTICES` with the licence text of every
+  shipped crate and npm package (MIT and Apache-2.0 require it). The generator
+  refuses licences outside a reviewed allowlist; all shipped packages are on it.
 
 Primary references: [RustSec advisory database](https://rustsec.org/advisories/),
 [zbus 6 documentation](https://docs.rs/zbus/6.2.1/zbus/),

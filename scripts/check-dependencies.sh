@@ -8,4 +8,5 @@ if grep -qE '^(rsa|sqlx-mysql) v' <<<"$pilot_tree"; then
     echo 'RSA/MySQL became active in the dependency tree.' >&2
     exit 1
 fi
-cargo audit
+# Yanked crates are withdrawn by their authors, usually for a defect.
+cargo audit --deny yanked

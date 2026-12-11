@@ -1,6 +1,5 @@
 //! Native RFC 6238 TOTP (HMAC-SHA1, 30-second step, 6 digits) and single-use
 //! recovery code helpers implemented with zero additional Rust crates.
-use rand::RngCore;
 use subtle::ConstantTimeEq;
 
 const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -145,7 +144,7 @@ pub fn base32_decode(input: &str) -> Option<Vec<u8>> {
 /// Generate a fresh 160-bit Base32 TOTP secret using OS CSPRNG.
 pub fn generate_secret() -> String {
     let mut raw = [0u8; 20];
-    rand::rngs::OsRng.fill_bytes(&mut raw);
+    getrandom::fill(&mut raw).expect("the operating system random number generator failed");
     let encoded = base32_encode(&raw);
     linuxpilot_shared::secret::zeroize_bytes(&mut raw);
     encoded
@@ -225,7 +224,8 @@ pub fn generate_recovery_codes() -> Vec<String> {
     let mut codes = Vec::with_capacity(RECOVERY_CODE_COUNT);
     let mut rand_bytes = [0u8; 8];
     for _ in 0..RECOVERY_CODE_COUNT {
-        rand::rngs::OsRng.fill_bytes(&mut rand_bytes);
+        getrandom::fill(&mut rand_bytes)
+            .expect("the operating system random number generator failed");
         let mut s = String::with_capacity(9);
         for (i, &b) in rand_bytes.iter().enumerate() {
             if i == 4 {

@@ -3,6 +3,15 @@
 LinuxPilot 0.17.0 is an **incomplete, security-sensitive development release**.
 It does not yet satisfy the full product definition of done. Updated 2026-12-11.
 
+> **Unreleased (after 0.17.0):** the `.deb` now ships a DEP-5 copyright file, a
+> Debian changelog, `THIRD-PARTY-NOTICES` with every shipped licence text and a
+> `linuxpilot(8)` manual page, and no longer reports lintian errors. ESLint with
+> the React Hooks rules is part of `npm run lint`; it found a conditional hook
+> call in Settings and a race in the file editor where a slow earlier load could
+> overwrite the file just opened, both fixed. Mutex locks no longer panic after
+> another thread panicked while holding them. Dependencies were updated (see
+> `docs/dependency-review.md`).
+
 > **0.17.0 adds Consistent Backup/Restore CLI & Signed Multi-Distro Release Engineering**
 > via `backend/src/backup.rs` (`linuxpilot backup` online `VACUUM INTO` checksummed
 > `0600` bundles + `linuxpilot restore --verify-only|--apply` with `.linuxpilot.lock`
@@ -450,8 +459,10 @@ and purge.
 - Dependency review upgraded Vitest (`5.1`), `ws` (`npm audit fix`), zbus (`6.2`),
   `sqlx` (`0.9.1`, updating `libsqlite3-sys` to `0.40.0` and removing unused `rsa`),
   `url` (`2.5.9`), `serde_json` (`1.0.157`), and `pin-project-lite` (`0.2.19`).
-  Both `scripts/check-dependencies.sh` (unfiltered `cargo audit` + active-tree
-  check) and `npm audit --prefix frontend` pass with zero reported advisories at
+  On 2026-12-11 yanked `serde` 1.0.229 was replaced by 1.0.230, `rand` by
+  `getrandom`, and `sha2`/`toml` and several frontend packages were upgraded.
+  Both `scripts/check-dependencies.sh` (unfiltered `cargo audit --deny yanked` +
+  active-tree check) and `npm audit --prefix frontend` pass with zero reported advisories at
   check time; see `docs/dependency-review.md`.
 - No real host users/groups/firewall/SSH/disks/services were modified. Tests signal
   only a spawned owned sleep fixture and change modes only in temporary file roots.

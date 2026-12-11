@@ -1,0 +1,114 @@
+.TH LINUXPILOT 8 "December 2026" "LinuxPilot" "System Administration"
+.SH NAME
+linuxpilot \- web interface for administering a single Linux server
+.SH SYNOPSIS
+.B linuxpilot
+.RB [ \-\-config
+.IR FILE ]
+.br
+.B linuxpilot
+.BR \-\-version " | " \-\-print\-openapi
+.br
+.B linuxpilot \-\-check\-config
+.RB [ \-\-config
+.IR FILE ]
+.br
+.B linuxpilot backup
+.RB [ \-\-config
+.IR FILE ]
+.B \-\-output
+.I PATH
+.br
+.B linuxpilot restore
+.RB [ \-\-config
+.IR FILE ]
+.B \-\-input
+.I PATH
+.RB ( \-\-verify\-only " | " \-\-apply )
+.SH DESCRIPTION
+.B linuxpilot
+is the unprivileged web server of LinuxPilot. It serves the browser
+interface and its HTTP and WebSocket API, collects metrics and keeps
+sessions, history and the audit log in SQLite. People sign in with their
+Linux accounts. Everything that needs root is passed over a Unix socket to
+the separate helper,
+.IR /usr/libexec/linuxpilot/linuxpilot\-helper ,
+which runs only typed operations allowed by its policy.
+.PP
+The server refuses to start as root. The packaged
+.B linuxpilot.service
+runs it as the
+.B linuxpilot
+user with
+.BR "\-\-config /etc/linuxpilot/linuxpilot.toml" ,
+listening on 127.0.0.1:8080. Reach it through an SSH tunnel, a VPN or a
+TLS reverse proxy.
+.SH OPTIONS
+.TP
+.BI \-\-config " FILE"
+Read the configuration from
+.IR FILE .
+Without it, built-in defaults are used.
+.TP
+.BR \-V ", " \-\-version
+Print the version and exit.
+.TP
+.B \-\-check\-config
+Validate the configuration, print a short summary and exit.
+.TP
+.B \-\-print\-openapi
+Print the OpenAPI 3.1 description of the API as JSON and exit.
+.SH COMMANDS
+.TP
+.B backup
+Write a consistent copy of the database, taken with SQLite
+.B VACUUM INTO
+while the service keeps running, to a new file at
+.I PATH
+(mode 0600) with a SHA-256 manifest. The bundle contains session digests,
+two-factor secrets and the audit history: store it encrypted and readable
+by administrators only. Run it as the
+.B linuxpilot
+user and write to a directory that user can create files in.
+.TP
+.B restore
+Check a backup bundle. With
+.BR \-\-verify\-only ,
+verify its checksums, schema version and audit hash chain without changing
+anything. With
+.BR \-\-apply ,
+replace the database with the bundle and remove all stored sessions; stop
+.B linuxpilot.service
+first, because the command refuses to overwrite the database of a running
+server, and run it as the
+.B linuxpilot
+user.
+.SH FILES
+.TP
+.I /etc/linuxpilot/linuxpilot.toml
+Server configuration: listen address, public origin, data directory,
+managed file root, helper socket, trusted proxies and log format.
+.TP
+.I /etc/linuxpilot/helper.toml
+Root-owned policy of the privileged helper: who may sign in, which
+features may change the system, and which services may be controlled.
+.TP
+.I /var/lib/linuxpilot/
+Database and lock file, owned by
+.BR linuxpilot .
+.TP
+.I /srv/linuxpilot/files/
+Managed file area used by the file manager.
+.TP
+.I /usr/share/doc/linuxpilot/
+Documentation, including the security model, and the third-party licence
+notices in
+.IR THIRD\-PARTY\-NOTICES .
+.SH EXIT STATUS
+0 on success; a non-zero status and a message on standard error otherwise.
+.SH SEE ALSO
+.BR systemctl (1),
+.BR journalctl (1),
+.BR pam (8)
+.PP
+https://github.com/OliverY1/LinuxPilot

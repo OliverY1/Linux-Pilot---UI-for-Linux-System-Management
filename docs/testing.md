@@ -18,10 +18,16 @@ creates two test accounts and runs the helper as root (see below).
   helper policy/argument validation, and Unix socket IPC round-trips.
 - `python3 -m unittest discover -s tests -p 'test_*.py'`: contract checks between
   the Rust operations, OpenAPI `operation_names`, TypeScript types, the limited/administrative
-  permission split, and the documented API routes.
+  permission split, and the documented API routes; and the licence check of
+  `scripts/generate-third-party-notices.py` (SPDX `AND`/`OR`/`WITH` handling and
+  refusal of unreviewed licences).
+- `npm run lint --prefix frontend`: strict TypeScript (`tsc --noEmit`) and ESLint
+  with `typescript-eslint` and the React Hooks rules (`rules-of-hooks`,
+  `exhaustive-deps`) as errors, with `--max-warnings 0`.
 - `npm test --prefix frontend`: API error/security contract, navigation, table
   search/sort, form constraints, permission-aware rendering, and the file
-  manager: paths, kinds, sorting, copy names, fuzzy ranking, keyboard movement,
+  manager: paths, kinds, sorting, copy names, the editor showing the most recently
+  opened file when an earlier load finishes last, fuzzy ranking, keyboard movement,
   copy/paste, delete confirmation, context menus, revision history/restore,
   recursive mode/owner/ACL dialogs, and read-only mode; the Network page:
   runtime changes, persistent profile preview/authoring/deletion, and read-only mode;

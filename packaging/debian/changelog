@@ -1,0 +1,132 @@
+linuxpilot (0.17.0) unstable; urgency=medium
+
+  * Add `linuxpilot backup` (online SQLite VACUUM INTO, mode 0600, SHA-256
+    manifest) and `linuxpilot restore --verify-only | --apply` with schema,
+    checksum and audit-chain checks and session revocation.
+  * Build amd64 and arm64 packages in Ubuntu 22.04 (glibc 2.35); add a
+    CycloneDX SBOM, a static APT repository builder and a signed release
+    workflow.
+  * Enable root sign-in by default (`allow_root_login = false` turns it
+    off) and let root browse the whole filesystem in the file manager.
+
+ -- Oliver Youness <OliverY1@users.noreply.github.com>  Fri, 11 Dec 2026 21:06:11 +0100
+
+linuxpilot (0.16.0) unstable; urgency=medium
+
+  * Write persistent NetworkManager profiles.
+  * Generate TypeScript API contracts from the OpenAPI document.
+  * Add the `allow_root_login` and `allow_root_terminal` policy settings.
+
+ -- Oliver Youness <OliverY1@users.noreply.github.com>  Fri, 11 Dec 2026 21:00:43 +0100
+
+linuxpilot (0.15.0) unstable; urgency=medium
+
+  * Graceful SIGTERM shutdown with a SQLite WAL checkpoint and sd_notify.
+  * Scrub secrets from memory, add trusted_proxies, /healthz, JSON logging
+    and the --version, --check-config, --check-policy and --print-openapi
+    flags.
+
+ -- Oliver Youness <OliverY1@users.noreply.github.com>  Fri, 11 Dec 2026 12:35:33 +0100
+
+linuxpilot (0.14.0) unstable; urgency=medium
+
+  * Package holds and unattended-upgrades configuration.
+  * Rollback-guarded persistent network profiles for netplan,
+    systemd-networkd and ifupdown.
+  * File revision history, directory ACL inspection and bounded recursive
+    mode, owner and ACL changes.
+
+ -- Oliver Youness <OliverY1@users.noreply.github.com>  Fri, 11 Dec 2026 12:29:09 +0100
+
+linuxpilot (0.11.1) unstable; urgency=medium
+
+  * Fix an audit write race, QR code format bits, the 2FA rate limit and
+    cleanup, the audit sink display and job WebSocket authorization.
+
+ -- Oliver Youness <OliverY1@users.noreply.github.com>  Fri, 11 Dec 2026 11:01:06 +0100
+
+linuxpilot (0.11.0) unstable; urgency=medium
+
+  * Live job progress over WebSocket, a hash-chained audit log with
+    verification and export, and optional JSONL or syslog audit sinks.
+
+ -- Oliver Youness <OliverY1@users.noreply.github.com>  Fri, 11 Dec 2026 10:13:49 +0100
+
+linuxpilot (0.10.0) unstable; urgency=medium
+
+  * Rollback-guarded runtime network changes: interfaces, MTU, addresses
+    and static routes.
+
+ -- Oliver Youness <OliverY1@users.noreply.github.com>  Fri, 11 Dec 2026 10:03:48 +0100
+
+linuxpilot (0.9.0) unstable; urgency=medium
+
+  * TOTP two-factor authentication with recovery codes.
+
+ -- Oliver Youness <OliverY1@users.noreply.github.com>  Fri, 11 Dec 2026 06:45:28 +0100
+
+linuxpilot (0.8.0) unstable; urgency=medium
+
+  * Serve an OpenAPI 3.1 document and validate configuration backups.
+
+ -- Oliver Youness <OliverY1@users.noreply.github.com>  Fri, 11 Dec 2026 06:28:34 +0100
+
+linuxpilot (0.7.1) unstable; urgency=medium
+
+  * Fix the browser tests in CI, extend terminal tests and remove duplicate
+    disks from the overview.
+
+ -- Oliver Youness <OliverY1@users.noreply.github.com>  Fri, 11 Dec 2026 06:01:19 +0100
+
+linuxpilot (0.7.0) unstable; urgency=medium
+
+  * Restricted browser terminal for administrators.
+
+ -- Oliver Youness <OliverY1@users.noreply.github.com>  Thu, 10 Dec 2026 20:37:03 +0100
+
+linuxpilot (0.6.0) unstable; urgency=medium
+
+  * SMART disk health, fstab and mount administration, and APT repository
+    management.
+
+ -- Oliver Youness <OliverY1@users.noreply.github.com>  Thu, 10 Dec 2026 20:22:53 +0100
+
+linuxpilot (0.5.0) unstable; urgency=medium
+
+  * Optional Docker management and scheduled tasks as systemd timers.
+
+ -- Oliver Youness <OliverY1@users.noreply.github.com>  Thu, 10 Dec 2026 19:30:12 +0100
+
+linuxpilot (0.4.0) unstable; urgency=medium
+
+  * Rollback-guarded UFW firewall and OpenSSH management; separate Overview
+    and Monitoring pages.
+
+ -- Oliver Youness <OliverY1@users.noreply.github.com>  Thu, 10 Dec 2026 19:17:09 +0100
+
+linuxpilot (0.3.0) unstable; urgency=medium
+
+  * APT package transactions with previews, live output and restart
+    recovery.
+
+ -- Oliver Youness <OliverY1@users.noreply.github.com>  Thu, 10 Dec 2026 17:10:13 +0100
+
+linuxpilot (0.2.0) unstable; urgency=medium
+
+  * Sign in with Linux accounts through PAM and switch on administrative
+    access as a member of the sudo group.
+  * Keyboard-driven file manager.
+
+ -- Oliver Youness <OliverY1@users.noreply.github.com>  Thu, 10 Dec 2026 14:39:56 +0100
+
+linuxpilot (0.1.1) unstable; urgency=medium
+
+  * Run privileged work in a separate root helper.
+
+ -- Oliver Youness <OliverY1@users.noreply.github.com>  Wed, 04 Nov 2026 14:03:54 +0100
+
+linuxpilot (0.1.0) unstable; urgency=medium
+
+  * Initial release: live metrics, system inventory and a managed file area.
+
+ -- Oliver Youness <OliverY1@users.noreply.github.com>  Wed, 04 Nov 2026 12:31:10 +0100

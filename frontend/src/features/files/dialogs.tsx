@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Download,
@@ -63,23 +70,31 @@ export function EditorDialog({
   const area = useRef<HTMLTextAreaElement>(null);
   const dirty = content !== original;
 
-  async function load(path: string) {
-    setLoading(true);
-    setError("");
-    setConflict(false);
-    try {
-      const data = await api<{ content: string; sha256: string }>(
-        `/files/content?path=${encodeURIComponent(path)}&scope=${encodeURIComponent(scope)}`,
-      );
-      setContent(data.content);
-      setOriginal(data.content);
-      setSha256(data.sha256);
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setLoading(false);
-    }
-  }
+  // Each load gets a number; only the newest may update the editor, so a slow
+  // response for a file opened earlier cannot replace the current one.
+  const loadSeq = useRef(0);
+  const load = useCallback(
+    async (path: string) => {
+      const seq = ++loadSeq.current;
+      setLoading(true);
+      setError("");
+      setConflict(false);
+      try {
+        const data = await api<{ content: string; sha256: string }>(
+          `/files/content?path=${encodeURIComponent(path)}&scope=${encodeURIComponent(scope)}`,
+        );
+        if (seq !== loadSeq.current) return;
+        setContent(data.content);
+        setOriginal(data.content);
+        setSha256(data.sha256);
+      } catch (e) {
+        if (seq === loadSeq.current) setError((e as Error).message);
+      } finally {
+        if (seq === loadSeq.current) setLoading(false);
+      }
+    },
+    [scope],
+  );
   useEffect(() => {
     if (!target) return;
     setContent("");
@@ -87,10 +102,12 @@ export function EditorDialog({
     setSha256(undefined);
     setCursor({ line: 1, column: 1 });
     if (target.isNew) {
+      loadSeq.current++;
+      setLoading(false);
       setError("");
       setConflict(false);
     } else void load(target.path);
-  }, [target, reloadKey]);
+  }, [target, reloadKey, load]);
 
   async function save(e?: FormEvent) {
     e?.preventDefault();
@@ -510,7 +527,10 @@ export function RevisionDialog({
     retry: false,
   });
 
-  const revisions: FileRevisionMeta[] = listQuery.data?.revisions ?? [];
+  const revisions = useMemo<FileRevisionMeta[]>(
+    () => listQuery.data?.revisions ?? [],
+    [listQuery.data],
+  );
 
   useEffect(() => {
     setSelectedId(null);

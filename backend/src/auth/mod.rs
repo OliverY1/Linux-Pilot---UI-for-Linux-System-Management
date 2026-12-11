@@ -19,10 +19,10 @@ use axum::{
     http::{HeaderMap, StatusCode, request::Parts},
     response::{IntoResponse, Response},
 };
+use linuxpilot_shared::sync::LockExt;
 use linuxpilot_shared::{
     AuthenticationResult, HelperRequest, HelperResponse, valid_login_password, valid_name,
 };
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -87,7 +87,7 @@ impl Drop for AdminSession {
 
 pub fn random_token() -> String {
     let mut b = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut b);
+    getrandom::fill(&mut b).expect("the operating system random number generator failed");
     hex::encode(b)
 }
 pub fn digest(token: &str) -> String {
@@ -153,8 +153,7 @@ impl Auth {
 /// End this process's record of a session's administrative access.
 pub fn forget_admin(s: &AppState, session_hash: &str) -> Option<String> {
     s.admin_sessions
-        .lock()
-        .unwrap()
+        .lock_unpoisoned()
         .remove(session_hash)
         .map(|a| a.token.clone())
 }
@@ -192,7 +191,7 @@ pub async fn revoke_admin(s: &AppState, session_hash: &str) {
 /// every 30 seconds so that removal from `sudo` ends access promptly.
 async fn live_admin_token(s: &AppState, session_hash: &str) -> Option<String> {
     let (token, fresh) = {
-        let sessions = s.admin_sessions.lock().unwrap();
+        let sessions = s.admin_sessions.lock_unpoisoned();
         let admin = sessions.get(session_hash)?;
         (
             admin.token.clone(),
@@ -211,7 +210,7 @@ async fn live_admin_token(s: &AppState, session_hash: &str) -> Option<String> {
     .await
     {
         Ok(_) => {
-            if let Some(admin) = s.admin_sessions.lock().unwrap().get_mut(session_hash) {
+            if let Some(admin) = s.admin_sessions.lock_unpoisoned().get_mut(session_hash) {
                 admin.validated = Instant::now();
             }
             Some(token)
@@ -477,7 +476,7 @@ pub async fn login(
         .await?;
     let administrator = result.admin_token.is_some();
     if let Some(admin_token) = result.admin_token {
-        s.admin_sessions.lock().unwrap().insert(
+        s.admin_sessions.lock_unpoisoned().insert(
             hash,
             AdminSession {
                 token: admin_token,
@@ -544,7 +543,7 @@ pub async fn enable_administrative(
         .bind(&auth.session_hash)
         .execute(&s.db)
         .await?;
-    s.admin_sessions.lock().unwrap().insert(
+    s.admin_sessions.lock_unpoisoned().insert(
         auth.session_hash.clone(),
         AdminSession {
             token,

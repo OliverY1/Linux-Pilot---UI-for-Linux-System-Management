@@ -17,11 +17,11 @@ tower-http = { version = "0.6", features = ["fs", "trace", "limit"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "migrate"] }
 sysinfo = "0.37"
 zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "tracing"] }
-rand = "0.8"
-sha2 = "0.10"
+getrandom = "0.4"
+sha2 = "0.11"
 hex = "0.4"
 uuid = { version = "1", features = ["v4", "serde"] }
-toml = "0.9"
+toml = "1"
 libc = "0.2"
 cap-std = "3"
 subtle = "2"

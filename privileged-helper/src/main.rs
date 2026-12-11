@@ -16,6 +16,7 @@ mod storage;
 mod terminal;
 mod userfs;
 use authorization::Policy;
+use linuxpilot_shared::sync::LockExt;
 use linuxpilot_shared::{
     AuthenticationResult, HelperRequest, HelperResponse, Identity, Operation, codes,
     valid_admin_token, valid_login_password,
@@ -85,7 +86,7 @@ async fn authenticate(
         tokio::time::sleep(DENIAL_DELAY).await;
         return Err(authentication_failed());
     }
-    if !state.throttle.lock().unwrap().allowed(username) {
+    if !state.throttle.lock_unpoisoned().allowed(username) {
         return Err(denied(
             codes::TOO_MANY_ATTEMPTS,
             "Too many failed sign-in attempts for this account. Try again in a few minutes.",
@@ -100,7 +101,7 @@ async fn authenticate(
                 user = ?username,
                 "sign-in refused: no such account, or root, a system account or no login shell"
             );
-            state.throttle.lock().unwrap().failed(username);
+            state.throttle.lock_unpoisoned().failed(username);
             tokio::time::sleep(DENIAL_DELAY).await;
             return Err(authentication_failed());
         }
@@ -115,11 +116,11 @@ async fn authenticate(
     })?;
     match outcome {
         pam::Outcome::Success => {
-            state.throttle.lock().unwrap().succeeded(username);
+            state.throttle.lock_unpoisoned().succeeded(username);
             Ok(identity)
         }
         pam::Outcome::Denied => {
-            state.throttle.lock().unwrap().failed(username);
+            state.throttle.lock_unpoisoned().failed(username);
             Err(authentication_failed())
         }
         pam::Outcome::PasswordExpired => Err(denied(
@@ -143,8 +144,7 @@ async fn authenticate(
 fn issue_token(state: &State, identity: &Identity) -> Result<String, HelperResponse> {
     state
         .sessions
-        .lock()
-        .unwrap()
+        .lock_unpoisoned()
         .issue(&identity.username, identity.uid)
         .map_err(|e| {
             tracing::error!(error = %e, "administrator token generation failed");
@@ -182,8 +182,7 @@ fn administrator(
     }
     let grant = state
         .sessions
-        .lock()
-        .unwrap()
+        .lock_unpoisoned()
         .get(token)
         .ok_or_else(invalid)?;
     match nss::login_identity(policy, &grant.username) {
@@ -191,7 +190,10 @@ fn administrator(
             Ok((identity.username, identity.uid))
         }
         Ok(_) => {
-            state.sessions.lock().unwrap().revoke_user(&grant.username);
+            state
+                .sessions
+                .lock_unpoisoned()
+                .revoke_user(&grant.username);
             Err(invalid())
         }
         Err(e) => {
@@ -274,7 +276,7 @@ async fn dispatch(policy: &Policy, state: &State, request: HelperRequest) -> Hel
             "terminal_idle_seconds": policy.terminal_idle_seconds,
         }))),
         HelperRequest::Revoke { token } => {
-            state.sessions.lock().unwrap().revoke(&token);
+            state.sessions.lock_unpoisoned().revoke(&token);
             completed(None)
         }
         HelperRequest::PackageTransaction { id, release } => {
@@ -361,7 +363,7 @@ async fn dispatch(policy: &Policy, state: &State, request: HelperRequest) -> Hel
             let response = match operations::execute(operation, policy, &actor).await {
                 Ok(data) => {
                     if let Some(user) = removes_admin {
-                        state.sessions.lock().unwrap().revoke_user(&user);
+                        state.sessions.lock_unpoisoned().revoke_user(&user);
                     }
                     completed(data)
                 }
@@ -582,7 +584,7 @@ async fn async_main(args: Vec<String>) -> anyhow::Result<()> {
     }
     // Let any in-flight serialized root mutation finish before exiting.
     let _ = tokio::time::timeout(Duration::from_secs(15), state.mutations.lock()).await;
-    state.sessions.lock().unwrap().revoke_all();
+    state.sessions.lock_unpoisoned().revoke_all();
     drop(listener);
     let _ = std::fs::remove_file(&socket);
     Ok(())

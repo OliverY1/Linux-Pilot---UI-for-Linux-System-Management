@@ -158,6 +158,8 @@ npm run build --prefix frontend
 LINUXPILOT_E2E_SYSTEM=1 npm run test:e2e --prefix frontend
 ```
 
+`npm run lint` runs the strict TypeScript check and ESLint (including the React Hooks rules) with zero warnings allowed; `scripts/check-dependencies.sh` runs `cargo audit --deny yanked`.
+
 Unit, API, contract parity, and Vitest suites run against isolated temporary SQLite databases and file roots without modifying the host. See [docs/development.md](docs/development.md) and [docs/testing.md](docs/testing.md).
 
 ---

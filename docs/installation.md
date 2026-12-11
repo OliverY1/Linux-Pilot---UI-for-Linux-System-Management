@@ -131,6 +131,14 @@ need `AF_INET AF_INET6` added to the helper's `RestrictAddressFamilies` through 
 systemd drop-in. Sign-ins that ask for a second factor are refused with
 `authentication_unsupported`; one-time codes are not supported yet.
 
+## Manual page and licences
+
+`man linuxpilot` documents the command-line options, the `backup` and `restore`
+commands and the installed files. `/usr/share/doc/linuxpilot/copyright` holds
+LinuxPilot's own licence, and `/usr/share/doc/linuxpilot/THIRD-PARTY-NOTICES`
+lists every third-party Rust crate and npm package shipped in the package with
+its licence text.
+
 ## Uninstall
 
 Package removal stops/disables both services. State, managed files, the generated

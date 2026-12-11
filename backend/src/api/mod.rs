@@ -13,6 +13,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
+use linuxpilot_shared::sync::LockExt;
 use linuxpilot_shared::{HelperRequest, HelperResponse, Operation};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1224,7 +1225,7 @@ pub async fn sessions(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Valu
                 "created_at": r.get::<i64, _>(1),
                 "expires_at": r.get::<i64, _>(2),
                 "current": auth::constant_eq(r.get::<String, _>(0).as_str(), &a.session_hash),
-                "administrative": s.admin_sessions.lock().unwrap().contains_key(r.get::<String, _>(0).as_str())
+                "administrative": s.admin_sessions.lock_unpoisoned().contains_key(r.get::<String, _>(0).as_str())
             }))
             .collect::<Vec<_>>()
     )))

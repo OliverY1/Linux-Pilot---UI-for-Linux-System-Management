@@ -1,3 +1,4 @@
+use linuxpilot_shared::sync::LockExt;
 use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -123,13 +124,13 @@ impl AuditSink {
             "file_path": self.file_path.as_ref().map(|p| p.display().to_string()),
             "syslog_enabled": self.syslog_enabled,
             "errors": self.errors.load(Ordering::Relaxed),
-            "last_error": self.last_error.lock().unwrap().clone(),
+            "last_error": self.last_error.lock_unpoisoned().clone(),
         })
     }
 
     fn record_error(&self, msg: String) {
         self.errors.fetch_add(1, Ordering::Relaxed);
-        *self.last_error.lock().unwrap() = Some(msg);
+        *self.last_error.lock_unpoisoned() = Some(msg);
     }
 
     pub fn emit(&self, event: &AuditEvent) {
@@ -149,7 +150,7 @@ impl AuditSink {
     }
 
     fn append_jsonl(&self, path: &Path, event: &AuditEvent) -> std::io::Result<()> {
-        let _guard = self.write_lock.lock().unwrap();
+        let _guard = self.write_lock.lock_unpoisoned();
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
