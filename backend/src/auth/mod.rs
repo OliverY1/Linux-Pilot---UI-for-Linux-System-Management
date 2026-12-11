@@ -9,7 +9,7 @@ pub mod totp;
 use crate::error::ApiJson;
 use crate::{
     app::AppState,
-    database::{audit, now},
+    database::now,
     error::{ApiError, ApiResult},
     helper,
 };
@@ -352,7 +352,7 @@ pub async fn login(
     ApiJson(c): ApiJson<Credentials>,
 ) -> ApiResult<Response> {
     if !valid_name(&c.username) || !valid_login_password(&c.password) {
-        audit(&s.db, None, "auth.login", "", "denied").await?;
+        s.audit(None, "auth.login", "", "denied").await?;
         return Err(authentication_failed());
     }
     let username = c.username;
@@ -368,7 +368,7 @@ pub async fn login(
     let response = match response {
         Ok(r) => r,
         Err(e) => {
-            audit(&s.db, None, "auth.login", &username, e.1).await?;
+            s.audit(None, "auth.login", &username, e.1).await?;
             return Err(e);
         }
     };
@@ -401,7 +401,8 @@ pub async fn login(
             .filter(|v| !v.is_empty())
         else {
             revoke_admin_token(result.admin_token).await;
-            audit(&s.db, Some(&username), "auth.login", "", "totp_required").await?;
+            s.audit(Some(&username), "auth.login", "", "totp_required")
+                .await?;
             return Err(ApiError(
                 StatusCode::UNAUTHORIZED,
                 "totp_required",
@@ -412,7 +413,8 @@ pub async fn login(
         let last_used_step: Option<i64> = row.get("last_used_step");
         if !verify_second_factor(&s.db, &username, &secret_b32, last_used_step, raw_code).await? {
             revoke_admin_token(result.admin_token).await;
-            audit(&s.db, Some(&username), "auth.login", "", "invalid_totp").await?;
+            s.audit(Some(&username), "auth.login", "", "invalid_totp")
+                .await?;
             return Err(ApiError(
                 StatusCode::UNAUTHORIZED,
                 "invalid_totp",
@@ -430,7 +432,7 @@ pub async fn login(
         (true, false) => "success_administrative",
         (false, false) => "success",
     };
-    audit(&s.db, Some(&username), "auth.login", "", outcome).await?;
+    s.audit(Some(&username), "auth.login", "", outcome).await?;
     let token = random_token();
     let csrf = random_token();
     let hash = digest(&token);
@@ -499,14 +501,8 @@ pub async fn enable_administrative(
                     .execute(&s.db)
                     .await?;
             }
-            audit(
-                &s.db,
-                Some(&auth.username),
-                "auth.administrative",
-                "on",
-                e.1,
-            )
-            .await?;
+            s.audit(Some(&auth.username), "auth.administrative", "on", e.1)
+                .await?;
             return Err(e);
         }
     };
@@ -526,14 +522,8 @@ pub async fn enable_administrative(
             validated: Instant::now(),
         },
     );
-    audit(
-        &s.db,
-        Some(&auth.username),
-        "auth.administrative",
-        "on",
-        "success",
-    )
-    .await?;
+    s.audit(Some(&auth.username), "auth.administrative", "on", "success")
+        .await?;
     Ok(Json(json!({"administrator":true})))
 }
 /// Return to limited access.
@@ -542,8 +532,7 @@ pub async fn disable_administrative(
     auth: Auth,
 ) -> ApiResult<Json<serde_json::Value>> {
     revoke_admin(&s, &auth.session_hash).await;
-    audit(
-        &s.db,
+    s.audit(
         Some(&auth.username),
         "auth.administrative",
         "off",
@@ -558,7 +547,8 @@ pub async fn logout(State(s): State<AppState>, auth: Auth) -> ApiResult<Response
         .bind(&auth.session_hash)
         .execute(&s.db)
         .await?;
-    audit(&s.db, Some(&auth.username), "auth.logout", "", "success").await?;
+    s.audit(Some(&auth.username), "auth.logout", "", "success")
+        .await?;
     let mut r = Json(json!({"ok":true})).into_response();
     r.headers_mut().insert(
         "set-cookie",
@@ -668,14 +658,8 @@ pub async fn totp_confirm(
         .await?;
     let recovery_codes = replace_recovery_codes(&mut tx, &auth.username).await?;
     tx.commit().await?;
-    audit(
-        &s.db,
-        Some(&auth.username),
-        "auth.2fa.enable",
-        "",
-        "success",
-    )
-    .await?;
+    s.audit(Some(&auth.username), "auth.2fa.enable", "", "success")
+        .await?;
     Ok(Json(json!({
         "enabled": true,
         "recovery_codes": recovery_codes,
@@ -706,7 +690,8 @@ pub async fn totp_disable(
     )
     .await;
     if let Err(e) = response {
-        audit(&s.db, Some(&auth.username), "auth.2fa.disable", "", e.1).await?;
+        s.audit(Some(&auth.username), "auth.2fa.disable", "", e.1)
+            .await?;
         return Err(e);
     }
     let secret_b32: String = row.get("secret_b32");
@@ -720,14 +705,8 @@ pub async fn totp_disable(
     )
     .await?
     {
-        audit(
-            &s.db,
-            Some(&auth.username),
-            "auth.2fa.disable",
-            "",
-            "invalid_totp",
-        )
-        .await?;
+        s.audit(Some(&auth.username), "auth.2fa.disable", "", "invalid_totp")
+            .await?;
         return Err(ApiError(
             StatusCode::UNAUTHORIZED,
             "invalid_totp",
@@ -738,14 +717,8 @@ pub async fn totp_disable(
         .bind(&auth.username)
         .execute(&s.db)
         .await?;
-    audit(
-        &s.db,
-        Some(&auth.username),
-        "auth.2fa.disable",
-        "",
-        "success",
-    )
-    .await?;
+    s.audit(Some(&auth.username), "auth.2fa.disable", "", "success")
+        .await?;
     Ok(Json(json!({ "enabled": false })))
 }
 pub async fn totp_regenerate_recovery(
@@ -785,8 +758,7 @@ pub async fn totp_regenerate_recovery(
     }
     let recovery_codes = replace_recovery_codes(&mut tx, &auth.username).await?;
     tx.commit().await?;
-    audit(
-        &s.db,
+    s.audit(
         Some(&auth.username),
         "auth.2fa.recovery_regen",
         "",

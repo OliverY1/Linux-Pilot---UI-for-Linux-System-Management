@@ -1,7 +1,7 @@
 use crate::{
+    api,
     app::AppState,
     auth::{self, Auth},
-    database,
     error::{ApiError, ApiQuery, ApiResult},
     modules::inventory,
 };
@@ -168,6 +168,128 @@ pub async fn logs(
         }))
 }
 #[derive(Deserialize)]
+pub struct JobStreamQuery {
+    pub job_id: Option<String>,
+}
+pub async fn jobs(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    auth: Auth,
+    ApiQuery(q): ApiQuery<JobStreamQuery>,
+    ws: WebSocketUpgrade,
+) -> ApiResult<Response> {
+    check_origin(&s, &headers)?;
+    let filter_job_id = match q.job_id {
+        Some(ref id) => {
+            if id.is_empty()
+                || id.len() > 64
+                || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err(ApiError::bad("Invalid job identifier"));
+            }
+            let job = api::load_job_snapshot(&s.db, id).await?.ok_or_else(|| {
+                ApiError(
+                    axum::http::StatusCode::NOT_FOUND,
+                    "not_found",
+                    "Operation job not found".into(),
+                )
+            })?;
+            if job.actor != auth.username {
+                auth.require("audit.read")?;
+            }
+            Some((id.clone(), job))
+        }
+        None => {
+            auth.require("audit.read")?;
+            None
+        }
+    };
+    let permit = s
+        .job_websocket_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ApiError(
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "websocket_limit",
+                "Live job stream limit reached; use polling".into(),
+            )
+        })?;
+    let initial_jobs = if filter_job_id.is_none() {
+        api::load_recent_jobs(&s.db).await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut rx = s.jobs_tx.subscribe();
+    Ok(ws
+        .max_message_size(4096)
+        .max_frame_size(4096)
+        .on_upgrade(move |mut socket| async move {
+            let _permit = permit;
+            let initial_frame = match &filter_job_id {
+                Some((_, job)) => json!({ "type": "job", "job": job }),
+                None => json!({ "type": "snapshot", "jobs": initial_jobs }),
+            };
+            if tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                socket.send(Message::Text(initial_frame.to_string().into())),
+            )
+            .await
+            .map_or(true, |r| r.is_err())
+            {
+                return;
+            }
+            let target_id = filter_job_id.map(|(id, _)| id);
+            let require_audit = target_id.is_none();
+            let mut validation = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                tokio::select! {
+                    _ = validation.tick() => {
+                        let valid = auth::from_hash(&s, &auth.session_hash).await.and_then(|a| {
+                            if require_audit {
+                                a.require("audit.read")
+                            } else {
+                                Ok(())
+                            }
+                        });
+                        if valid.is_err() {
+                            let _ = socket.send(Message::Close(None)).await;
+                            break;
+                        }
+                    }
+                    msg = rx.recv() => match msg {
+                        Ok(job) => {
+                            if let Some(ref want) = target_id
+                                && job.id != *want
+                            {
+                                continue;
+                            }
+                            let frame = json!({ "type": "job", "job": job }).to_string();
+                            if tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                socket.send(Message::Text(frame.into())),
+                            )
+                            .await
+                            .map_or(true, |r| r.is_err())
+                            {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    },
+                    incoming = socket.recv() => match incoming {
+                        Some(Ok(Message::Ping(data))) => {
+                            let _ = socket.send(Message::Pong(data)).await;
+                        }
+                        Some(Ok(Message::Pong(_))) => {}
+                        _ => break,
+                    }
+                }
+            }
+        }))
+}
+#[derive(Deserialize)]
 pub struct TerminalQuery {
     #[serde(default = "default_cols")]
     pub cols: u16,
@@ -278,14 +400,9 @@ pub async fn terminal(
                 return;
             }
 
-            let _ = database::audit(
-                &s.db,
-                Some(&auth.username),
-                "terminal.open",
-                &auth.username,
-                "ok",
-            )
-            .await;
+            let _ = s
+                .audit(Some(&auth.username), "terminal.open", &auth.username, "ok")
+                .await;
 
             let mut validation = tokio::time::interval(std::time::Duration::from_secs(5));
             loop {
@@ -339,13 +456,8 @@ pub async fn terminal(
             }
 
             let _ = socket.send(Message::Close(None)).await;
-            let _ = database::audit(
-                &s.db,
-                Some(&auth.username),
-                "terminal.close",
-                &auth.username,
-                "ok",
-            )
-            .await;
+            let _ = s
+                .audit(Some(&auth.username), "terminal.close", &auth.username, "ok")
+                .await;
         }))
 }

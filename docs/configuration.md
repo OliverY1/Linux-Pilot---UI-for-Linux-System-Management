@@ -15,6 +15,8 @@ Installed defaults are in `packaging/linuxpilot.toml`.
 | helper_socket | /run/linuxpilot/helper.sock | Helper socket; sign-in needs the helper |
 | sample_seconds | 3 | Shared sampling interval, 2–60 seconds |
 | retention_days | 7 | Metrics retention, 1–30 days |
+| audit_sink_path | unset | Optional absolute regular-file path (never a symlink) to mirror hash-chained audit events as append-only JSON Lines; under `ProtectSystem=strict`, `/var/lib/linuxpilot/audit.jsonl` works without unit changes (other directories require a `ReadWritePaths` systemd drop-in) |
+| audit_syslog | false | When `true`, mirror chained audit events to `/dev/log` (`AUTHPRIV\|INFO`, non-blocking best-effort) |
 
 Sampling and retention saved in Settings persist in SQLite and override TOML on
 subsequent starts. Audit retention is currently fixed at 90 days. Cleanup runs

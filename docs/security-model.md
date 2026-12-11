@@ -189,8 +189,15 @@ recorded in SQLite, with the Linux account name as the actor. The helper also lo
 sign-ins and operations to journald, and PAM modules log as they normally do.
 Passwords, tokens and file contents are excluded. The database holds session
 digests and audit history and is sensitive. Backups require
-the same protection. SQLite audit is not append-only or tamper-proof; a separate
-remote/append-only audit sink is future work.
+the same protection. Starting in 0.11.0, each new audit row stores a
+canonical SHA-256 hash (`entry_hash`) chained to the previous row's hash
+(`prev_hash`, anchored across 90-day prefix retention pruning) verifiable via
+`GET /api/v1/audit/verify`, and can optionally be mirrored in real time to an
+append-only JSON Lines file (`audit_sink_path`, opened with `O_NOFOLLOW | O_APPEND`)
+and/or local `/dev/log` syslog (`audit_syslog = true`) for remote log
+forwarding. An attacker with full API/SQLite write access can still rewrite
+local SQLite state, so pair the hash chain with an external sink or remote
+syslog collector for tamper-resistant audit retention.
 
 ## Unresolved work
 

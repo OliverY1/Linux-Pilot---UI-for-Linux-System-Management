@@ -39,9 +39,35 @@ pub struct AppState {
     pub privileged_lock: Arc<Mutex<()>>,
     pub websocket_slots: Arc<tokio::sync::Semaphore>,
     pub log_websocket_slots: Arc<tokio::sync::Semaphore>,
+    pub job_websocket_slots: Arc<tokio::sync::Semaphore>,
+    pub jobs_tx: broadcast::Sender<crate::api::JobSnapshot>,
+    pub audit_sink: Arc<database::AuditSink>,
     pub job_tx: tokio::sync::mpsc::Sender<crate::api::QueuedJob>,
 }
 impl AppState {
+    pub async fn audit(
+        &self,
+        actor: Option<&str>,
+        action: &str,
+        target: &str,
+        outcome: &str,
+    ) -> Result<(), sqlx::Error> {
+        database::audit_with_sink(
+            &self.db,
+            Some(&self.audit_sink),
+            actor,
+            action,
+            target,
+            outcome,
+        )
+        .await
+        .map(|_| ())
+    }
+    pub async fn publish_job(&self, job_id: &str) {
+        if let Ok(Some(snapshot)) = crate::api::load_job_snapshot(&self.db, job_id).await {
+            let _ = self.jobs_tx.send(snapshot);
+        }
+    }
     pub async fn initialize(config: Config) -> anyhow::Result<Self> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(&config.data_dir)?;
@@ -79,6 +105,10 @@ impl AppState {
         .execute(&db)
         .await;
         let (job_tx, job_rx) = tokio::sync::mpsc::channel(32);
+        let audit_sink = Arc::new(database::AuditSink::new(
+            config.audit_sink_path.clone(),
+            config.audit_syslog,
+        ));
         let state = Self {
             db,
             config: Arc::new(config),
@@ -93,6 +123,9 @@ impl AppState {
             privileged_lock: Arc::new(Mutex::new(())),
             websocket_slots: Arc::new(tokio::sync::Semaphore::new(32)),
             log_websocket_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            job_websocket_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            jobs_tx: broadcast::channel(64).0,
+            audit_sink,
             job_tx,
         };
         tokio::spawn(crate::api::run_job_worker(state.clone(), job_rx));
@@ -183,10 +216,13 @@ pub fn router(s: AppState) -> Router {
             get(crate::api::sessions).delete(crate::api::revoke_sessions),
         )
         .route("/audit", get(crate::api::audit_log))
+        .route("/audit/verify", get(crate::api::audit_verify))
+        .route("/audit/export", get(crate::api::audit_export))
         .route("/jobs", get(crate::api::jobs))
         .route("/jobs/{id}", get(crate::api::job_detail))
         .route("/ws/metrics", get(crate::websocket::metrics))
         .route("/ws/logs", get(crate::websocket::logs))
+        .route("/ws/jobs", get(crate::websocket::jobs))
         .route("/ws/terminal", get(crate::websocket::terminal))
         .fallback(|| async {
             ApiError(

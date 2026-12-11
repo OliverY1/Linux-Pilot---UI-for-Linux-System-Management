@@ -1,19 +1,23 @@
 import {
+  useEffect,
   useId,
   useMemo,
   useState,
   type ChangeEvent,
   type FormEvent,
 } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
   Copy,
   Download,
   FileCode2,
   KeyRound,
+  RefreshCw,
   RotateCcw,
   Save,
+  ShieldAlert,
+  ShieldCheck,
   ShieldOff,
 } from "lucide-react";
 import { api, mutate } from "../services/api";
@@ -21,6 +25,8 @@ import { encodeQr, qrSvgPath } from "../lib/qr";
 import type {
   Settings as AppSettings,
   Audit,
+  AuditSinkStatus,
+  AuditVerification,
   BackupRestoreResult,
   BackupValidation,
   OperationJob,
@@ -755,6 +761,7 @@ export function Settings() {
   );
 }
 export function Security() {
+  const client = useQueryClient();
   const q = useQuery({
     queryKey: ["security"],
     queryFn: () =>
@@ -763,13 +770,21 @@ export function Security() {
         uid_zero_accounts: JsonValue[];
         secure_cookies: boolean;
         public_origin: string;
+        audit_integrity?: AuditVerification | null;
+        audit_sink?: AuditSinkStatus | null;
       }>("/security/overview"),
   });
   const showAudit = useAllowed("audit.read");
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [jobsWsLive, setJobsWsLive] = useState(false);
   const audit = useQuery({
     queryKey: ["audit"],
     queryFn: () => api<Audit[]>("/audit"),
+    enabled: showAudit,
+  });
+  const auditVerify = useQuery({
+    queryKey: ["audit-verify"],
+    queryFn: () => api<AuditVerification>("/audit/verify"),
     enabled: showAudit,
   });
   const jobs = useQuery({
@@ -777,6 +792,7 @@ export function Security() {
     queryFn: () => api<OperationJob[]>("/jobs"),
     enabled: showAudit,
     refetchInterval: (query) =>
+      !jobsWsLive &&
       query.state.data?.some(
         (j) => j.status === "queued" || j.status === "running",
       )
@@ -789,8 +805,59 @@ export function Security() {
       api<OperationJob>(`/jobs/${encodeURIComponent(selectedJobId!)}`),
     enabled: !!selectedJobId,
   });
+  useEffect(() => {
+    if (!showAudit || typeof WebSocket === "undefined") {
+      setJobsWsLive(false);
+      return;
+    }
+    let stopped = false;
+    let socket: WebSocket | undefined;
+    let timer: ReturnType<typeof setTimeout>;
+    function connect() {
+      if (stopped) return;
+      socket = new WebSocket(
+        `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/api/v1/ws/jobs`,
+      );
+      socket.onopen = () => setJobsWsLive(true);
+      socket.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(String(event.data)) as
+            | { type: "snapshot"; jobs: OperationJob[] }
+            | { type: "job"; job: OperationJob };
+          if (msg.type === "snapshot" && Array.isArray(msg.jobs)) {
+            client.setQueryData<OperationJob[]>(["jobs"], msg.jobs);
+          } else if (msg.type === "job" && msg.job) {
+            client.setQueryData<OperationJob[]>(["jobs"], (prev = []) => {
+              const filtered = prev.filter((item) => item.id !== msg.job.id);
+              return [msg.job, ...filtered].slice(0, 100);
+            });
+            client.setQueryData<OperationJob>(
+              ["job-detail", msg.job.id],
+              (prev) => (prev ? { ...prev, ...msg.job } : msg.job),
+            );
+          }
+        } catch {
+          /* Ignore malformed job stream frames. */
+        }
+      };
+      socket.onclose = () => {
+        setJobsWsLive(false);
+        if (!stopped) timer = setTimeout(connect, 5000);
+      };
+      socket.onerror = () => socket?.close();
+    }
+    connect();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      socket?.close();
+      setJobsWsLive(false);
+    };
+  }, [showAudit, client]);
   if (q.isPending) return <Loading />;
   if (q.error) return <Failure error={q.error} />;
+  const verify = auditVerify.data ?? q.data.audit_integrity ?? null;
+  const sink = verify?.sink ?? q.data.audit_sink ?? null;
   return (
     <>
       <Notice>
@@ -831,7 +898,97 @@ export function Security() {
       </section>
       {showAudit && (
         <>
-          <h3>Privileged operation jobs</h3>
+          <section className="panel settings-panel">
+            <div className="section-toolbar">
+              <h3>
+                {verify?.valid === false ? (
+                  <ShieldAlert size={16} aria-hidden="true" />
+                ) : (
+                  <ShieldCheck size={16} aria-hidden="true" />
+                )}{" "}
+                Audit chain integrity &amp; external sink
+              </h3>
+              <div className="row-actions">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={auditVerify.isFetching}
+                  onClick={() => void auditVerify.refetch()}
+                >
+                  <RefreshCw size={14} aria-hidden="true" />
+                  Verify chain
+                </Button>
+                <a
+                  className="btn btn-outline btn-sm"
+                  href="/api/v1/audit/export"
+                  download="linuxpilot-audit-export.jsonl"
+                >
+                  <Download size={14} aria-hidden="true" />
+                  Export JSONL
+                </a>
+              </div>
+            </div>
+            {auditVerify.isPending && !verify ? (
+              <Loading />
+            ) : auditVerify.error ? (
+              <Failure error={auditVerify.error} />
+            ) : (
+              verify && (
+                <div className="stack">
+                  <div
+                    className="row-actions"
+                    role={verify.valid ? "status" : "alert"}
+                  >
+                    <Badge tone={verify.valid ? "good" : "warn"}>
+                      {verify.valid ? "Chain verified" : "Integrity broken"}
+                    </Badge>
+                    <span className="muted">
+                      {verify.chained_entries} chained · {verify.legacy_entries}{" "}
+                      legacy entries
+                    </span>
+                    {verify.head_hash && (
+                      <span className="muted">
+                        Head: <code>{verify.head_hash.slice(0, 16)}…</code>
+                      </span>
+                    )}
+                  </div>
+                  {!verify.valid && (
+                    <Notice kind="error">
+                      Audit chain mismatch at entry #{verify.broken_at_id}:{" "}
+                      {verify.reason ?? "unexpected digest"}.
+                    </Notice>
+                  )}
+                  {sink && (
+                    <div className="row-actions">
+                      <Badge tone={sink.file_configured ? "good" : "neutral"}>
+                        JSONL sink:{" "}
+                        {sink.file_configured
+                          ? (sink.file_path ?? "enabled")
+                          : "not configured"}
+                      </Badge>
+                      <Badge tone={sink.syslog_enabled ? "good" : "neutral"}>
+                        Syslog (/dev/log):{" "}
+                        {sink.syslog_enabled ? "enabled" : "off"}
+                      </Badge>
+                      {sink.errors > 0 && (
+                        <Badge tone="warn">
+                          {sink.errors} sink{" "}
+                          {sink.errors === 1 ? "error" : "errors"}
+                        </Badge>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            )}
+          </section>
+          <div className="section-toolbar">
+            <h3>Privileged operation jobs</h3>
+            <Badge tone={jobsWsLive ? "good" : "neutral"}>
+              {jobsWsLive ? "Live (WebSocket)" : "Polling"}
+            </Badge>
+          </div>
           {jobs.isPending ? (
             <Loading />
           ) : jobs.error ? (
@@ -921,6 +1078,16 @@ export function Security() {
                       {a.outcome}
                     </Badge>
                   ),
+                },
+                {
+                  key: "entry_hash",
+                  label: "Integrity",
+                  render: (a) =>
+                    a.entry_hash ? (
+                      <code>{a.entry_hash.slice(0, 10)}</code>
+                    ) : (
+                      <Badge tone="neutral">Legacy</Badge>
+                    ),
                 },
               ]}
             />

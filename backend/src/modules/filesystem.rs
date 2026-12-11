@@ -2,7 +2,6 @@ use crate::error::{ApiJson, ApiQuery};
 use crate::{
     app::AppState,
     auth::{self, Auth},
-    database,
     error::{ApiError, ApiResult},
     helper,
 };
@@ -333,8 +332,7 @@ pub async fn write(
             },
         )
         .await?;
-        database::audit(
-            &s.db,
+        s.audit(
             Some(&a.username),
             "files.write",
             &format!("home:{}", body.path),
@@ -365,14 +363,8 @@ pub async fn write(
         }
     }
     write_preserving(&parent, name, body.content.as_bytes())?;
-    database::audit(
-        &s.db,
-        Some(&a.username),
-        "files.write",
-        &body.path,
-        "success",
-    )
-    .await?;
+    s.audit(Some(&a.username), "files.write", &body.path, "success")
+        .await?;
     Ok(Json(
         json!({"ok":true,"sha256":sha256_hex(body.content.as_bytes())}),
     ))
@@ -400,8 +392,7 @@ pub async fn mkdir(
             },
         )
         .await?;
-        database::audit(
-            &s.db,
+        s.audit(
             Some(&a.username),
             "files.mkdir",
             &format!("home:{}", body.path),
@@ -411,14 +402,8 @@ pub async fn mkdir(
         return Ok(Json(res));
     }
     s.files.create_dir(&body.path)?;
-    database::audit(
-        &s.db,
-        Some(&a.username),
-        "files.mkdir",
-        &body.path,
-        "success",
-    )
-    .await?;
+    s.audit(Some(&a.username), "files.mkdir", &body.path, "success")
+        .await?;
     Ok(Json(json!({"ok":true})))
 }
 #[derive(Deserialize)]
@@ -453,8 +438,7 @@ pub async fn rename_entry(
             },
         )
         .await?;
-        database::audit(
-            &s.db,
+        s.audit(
             Some(&a.username),
             "files.rename",
             &format!("home:{} -> {}", body.from, body.to),
@@ -473,8 +457,7 @@ pub async fn rename_entry(
         ));
     }
     from_parent.rename(from_name, &to_parent, to_name)?;
-    database::audit(
-        &s.db,
+    s.audit(
         Some(&a.username),
         "files.rename",
         &format!("{} -> {}", body.from, body.to),
@@ -506,8 +489,7 @@ pub async fn copy_entry(
             },
         )
         .await?;
-        database::audit(
-            &s.db,
+        s.audit(
             Some(&a.username),
             "files.copy",
             &format!("home:{} -> {}", body.from, body.to),
@@ -526,8 +508,7 @@ pub async fn copy_entry(
     }
     let data = open_regular_bytes(&from_parent, from_name, MAX_BINARY_BYTES, true)?;
     atomic_write_bytes(&to_parent, to_name, &data)?;
-    database::audit(
-        &s.db,
+    s.audit(
         Some(&a.username),
         "files.copy",
         &format!("{} -> {}", body.from, body.to),
@@ -563,8 +544,7 @@ pub async fn delete_entry(
             },
         )
         .await?;
-        database::audit(
-            &s.db,
+        s.audit(
             Some(&a.username),
             "files.delete",
             &format!("home:{}", body.path),
@@ -580,14 +560,8 @@ pub async fn delete_entry(
     } else {
         parent.remove_file(name)?;
     }
-    database::audit(
-        &s.db,
-        Some(&a.username),
-        "files.delete",
-        &body.path,
-        "success",
-    )
-    .await?;
+    s.audit(Some(&a.username), "files.delete", &body.path, "success")
+        .await?;
     Ok(Json(json!({"ok":true})))
 }
 pub async fn download(
@@ -671,8 +645,7 @@ pub async fn upload(
             },
         )
         .await?;
-        database::audit(
-            &s.db,
+        s.audit(
             Some(&a.username),
             "files.upload",
             &format!("home:{}", q.path),
@@ -689,7 +662,8 @@ pub async fn upload(
         ));
     }
     write_preserving(&parent, name, &body)?;
-    database::audit(&s.db, Some(&a.username), "files.upload", &q.path, "success").await?;
+    s.audit(Some(&a.username), "files.upload", &q.path, "success")
+        .await?;
     Ok(Json(
         json!({"ok":true,"size":body.len(),"sha256":sha256_hex(&body)}),
     ))

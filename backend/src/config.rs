@@ -12,6 +12,8 @@ pub struct Config {
     pub helper_socket: PathBuf,
     pub sample_seconds: u64,
     pub retention_days: u64,
+    pub audit_sink_path: Option<PathBuf>,
+    pub audit_syslog: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -25,6 +27,8 @@ impl Default for Config {
             helper_socket: "/run/linuxpilot/helper.sock".into(),
             sample_seconds: 3,
             retention_days: 7,
+            audit_sink_path: None,
+            audit_syslog: false,
         }
     }
 }
@@ -71,6 +75,22 @@ impl Config {
             !self.secure_cookies || uri.scheme_str() == Some("https"),
             "secure cookies require HTTPS public_origin"
         );
+        if let Some(sink) = &self.audit_sink_path {
+            anyhow::ensure!(
+                sink.is_absolute()
+                    && sink.file_name().is_some()
+                    && !sink
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir)),
+                "audit_sink_path must be a clean absolute file path"
+            );
+            if let Ok(meta) = std::fs::symlink_metadata(sink) {
+                anyhow::ensure!(
+                    !meta.file_type().is_symlink() && meta.is_file(),
+                    "audit_sink_path must be a regular file, not a symlink or directory"
+                );
+            }
+        }
         Ok(())
     }
 }

@@ -265,6 +265,10 @@ test("Linux sign-in, limited and administrative access, and server administratio
     page.getByRole("heading", { name: "Routing table" }),
   ).toBeVisible();
   await expect(page.getByRole("button", { name: /Add route/ })).toBeVisible();
+  // Security page displays verified SHA-256 audit hash chain and JSONL export.
+  await nav.getByRole("link", { name: "Security", exact: true }).click();
+  await expect(page.getByText("Chain verified")).toBeVisible();
+  await expect(page.getByRole("link", { name: /Export JSONL/ })).toBeVisible();
   // Restricted non-root browser PTY terminal connects, executes a command as
   // the signed-in Linux user (never root), and disconnects cleanly.
   let termOutput = "";

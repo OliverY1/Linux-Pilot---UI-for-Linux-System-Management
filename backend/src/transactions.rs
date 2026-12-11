@@ -45,6 +45,7 @@ pub async fn track(s: &AppState, job: Tracked) {
     .bind(&job.job_id)
     .execute(&s.db)
     .await;
+    s.publish_job(&job.job_id).await;
     tokio::spawn(follow(s.clone(), job));
 }
 
@@ -114,23 +115,25 @@ async fn finish(s: &AppState, job: &Tracked, status: &str, code: &str, message: 
             .bind(&job.job_id)
             .execute(&s.db)
             .await;
-    let _ = database::audit(
-        &s.db,
-        Some(&job.actor),
-        &job.permission,
-        &job.target,
-        if status == "succeeded" {
-            "success"
-        } else {
-            "denied_or_failed"
-        },
-    )
-    .await;
+    let _ = s
+        .audit(
+            Some(&job.actor),
+            &job.permission,
+            &job.target,
+            if status == "succeeded" {
+                "success"
+            } else {
+                "denied_or_failed"
+            },
+        )
+        .await;
+    s.publish_job(&job.job_id).await;
 }
 
 async fn follow(s: AppState, job: Tracked) {
     let mut unreachable_since: Option<tokio::time::Instant> = None;
     let mut unknown = 0;
+    let mut last_output = String::new();
     loop {
         tokio::time::sleep(POLL).await;
         let Some(status) = query(&s, &job.transaction, false).await else {
@@ -149,11 +152,15 @@ async fn follow(s: AppState, job: Tracked) {
             continue;
         };
         unreachable_since = None;
-        let _ = sqlx::query("UPDATE operation_jobs SET output=? WHERE id=?")
-            .bind(&status.output)
-            .bind(&job.job_id)
-            .execute(&s.db)
-            .await;
+        if status.output != last_output {
+            last_output = status.output.clone();
+            let _ = sqlx::query("UPDATE operation_jobs SET output=? WHERE id=?")
+                .bind(&status.output)
+                .bind(&job.job_id)
+                .execute(&s.db)
+                .await;
+            s.publish_job(&job.job_id).await;
+        }
         if let Some((state, code, message)) = outcome(&status) {
             finish(&s, &job, state, code, &message).await;
             // Unload the finished unit only after its result is stored.

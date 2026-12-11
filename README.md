@@ -8,7 +8,7 @@ runtime, AI, or language model.
 APT package and repository management, rollback-guarded UFW firewall, OpenSSH server, and runtime
 network configuration, opt-in Docker inspection/control, typed systemd scheduled
 user jobs, SMART storage/mount administration, and a restricted non-root browser PTY terminal work today. People sign in with Linux accounts, as in cockpit.
-0.10.0 adds rollback-guarded runtime network configuration (interfaces, MTU, IPv4/IPv6 addresses, and static routes with loopback protection and automatic dead-man's-switch rollback); 0.9.0 adds TOTP two-factor sign-in with QR provisioning and single-use recovery codes; 0.8.0 adds OpenAPI 3.1 schema generation and configuration backup/restore validation; 0.7.0 adds the restricted browser PTY terminal (native Rust POSIX PTY, OS identity mapping, idle timeouts, xterm.js UI); 0.6.0 adds SMART disk health telemetry, `/etc/fstab` & mount administration, and APT repository diagnostics/toggling; 0.5.0 adds helper-backed Docker inspection/control and typed non-root systemd
+0.11.0 adds real-time job progress WebSocket streaming (`/ws/jobs`), SHA-256 hash-chained audit integrity verification (`/audit/verify`), NDJSON audit exports, and optional append-only JSONL / `/dev/log` syslog audit sinks; 0.10.0 adds rollback-guarded runtime network configuration (interfaces, MTU, IPv4/IPv6 addresses, and static routes with loopback protection and automatic dead-man's-switch rollback); 0.9.0 adds TOTP two-factor sign-in with QR provisioning and single-use recovery codes; 0.8.0 adds OpenAPI 3.1 schema generation and configuration backup/restore validation; 0.7.0 adds the restricted browser PTY terminal (native Rust POSIX PTY, OS identity mapping, idle timeouts, xterm.js UI); 0.6.0 adds SMART disk health telemetry, `/etc/fstab` & mount administration, and APT repository diagnostics/toggling; 0.5.0 adds helper-backed Docker inspection/control and typed non-root systemd
 scheduled tasks; 0.3.0 was verified in the browser (including real package
 installs and removals) on Debian 12 (arm64), and sign-in was also verified on
 Debian 13 (amd64).
@@ -24,7 +24,10 @@ and the [checkable plan](IMPLEMENTATION_PLAN.md) before installation.
 - Sign in with your Linux account through PAM. Everyone gets limited, read-only
   access; members of `sudo` can turn on administrative access with their
   password, as in cockpit.
-- Revocable sessions, CSRF and Origin checks, permission enforcement and audit.
+- Revocable sessions, CSRF and Origin checks, permission enforcement, real-time
+  job progress WebSocket streaming (`/ws/jobs`), SHA-256 hash-chained audit
+  integrity verification (`/audit/verify`, `/audit/export`), and optional
+  append-only JSONL / `/dev/log` syslog external audit sinks.
 - Live CPU, per-core usage, memory, swap, disk, throughput, uptime and sensors;
   one collector, authenticated WebSocket updates, SQLite history and charts.
 - Real local Linux account/group inventory, process details, D-Bus systemd units

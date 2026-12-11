@@ -7,3 +7,9 @@ file_root = "/srv/linuxpilot/files"
 helper_socket = "/run/linuxpilot/helper.sock"
 sample_seconds = 3
 retention_days = 7
+# Optional external append-only JSONL audit sink (regular file, never a symlink).
+# Under linuxpilot.service ProtectSystem=strict, /var/lib/linuxpilot/audit.jsonl
+# works without changes; other directories need a ReadWritePaths drop-in.
+# audit_sink_path = "/var/lib/linuxpilot/audit.jsonl"
+# Set to true to mirror chained audit events to /dev/log (AUTHPRIV|INFO).
+# audit_syslog = false

@@ -300,7 +300,15 @@ pub fn document() -> Value {
     );
     paths.insert(
         "/audit".into(),
-        json!({ "get": op("Latest 200 application audit log events", Some("audit.read"), true) }),
+        json!({ "get": op("Latest 200 hash-chained application audit log events", Some("audit.read"), true) }),
+    );
+    paths.insert(
+        "/audit/verify".into(),
+        json!({ "get": op("Verify SHA-256 audit hash-chain integrity and external sink status", Some("audit.read"), true) }),
+    );
+    paths.insert(
+        "/audit/export".into(),
+        json!({ "get": op("Download up to 10,000 chronological hash-chained audit events as JSON Lines", Some("audit.read"), true) }),
     );
     paths.insert(
         "/jobs".into(),
@@ -317,6 +325,10 @@ pub fn document() -> Value {
     paths.insert(
         "/ws/logs".into(),
         json!({ "get": op("WebSocket stream of filtered journalctl entries", Some("logs.read"), true) }),
+    );
+    paths.insert(
+        "/ws/jobs".into(),
+        json!({ "get": op("WebSocket stream of live privileged operation job updates and package transaction output", None, true) }),
     );
     paths.insert(
         "/ws/terminal".into(),

@@ -14,10 +14,79 @@ use axum::{
     http::StatusCode,
 };
 use linuxpilot_shared::{HelperRequest, HelperResponse, Operation};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::Row;
+use sqlx::{Row, SqlitePool};
 use std::sync::atomic::Ordering;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct JobSnapshot {
+    pub id: String,
+    pub actor: String,
+    pub permission: String,
+    pub operation: String,
+    pub target: String,
+    pub status: String,
+    pub code: Option<String>,
+    pub message: Option<String>,
+    pub created_at: i64,
+    pub finished_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transaction: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+}
+
+pub async fn load_job_snapshot(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<Option<JobSnapshot>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT id,actor,permission,operation,target,status,code,message,created_at,finished_at,transaction_id,output FROM operation_jobs WHERE id=?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|r| JobSnapshot {
+        id: r.get("id"),
+        actor: r.get("actor"),
+        permission: r.get("permission"),
+        operation: r.get("operation"),
+        target: r.get("target"),
+        status: r.get("status"),
+        code: r.get("code"),
+        message: r.get("message"),
+        created_at: r.get("created_at"),
+        finished_at: r.get("finished_at"),
+        transaction: r.get("transaction_id"),
+        output: r.get("output"),
+    }))
+}
+
+pub async fn load_recent_jobs(pool: &SqlitePool) -> Result<Vec<JobSnapshot>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT id,actor,permission,operation,target,status,code,message,created_at,finished_at,transaction_id FROM operation_jobs ORDER BY created_at DESC, rowid DESC LIMIT 100",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| JobSnapshot {
+            id: r.get("id"),
+            actor: r.get("actor"),
+            permission: r.get("permission"),
+            operation: r.get("operation"),
+            target: r.get("target"),
+            status: r.get("status"),
+            code: r.get("code"),
+            message: r.get("message"),
+            created_at: r.get("created_at"),
+            finished_at: r.get("finished_at"),
+            transaction: r.get("transaction_id"),
+            output: None,
+        })
+        .collect())
+}
 
 pub async fn system(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
     a.require("system.read")?;
@@ -305,9 +374,27 @@ pub async fn security(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Valu
         json!({"title":"Administrators are sudo members","reason":"Members of the administrator group (sudo on Debian) can turn on administrative access with their password. Review who belongs to it; LinuxPilot administrators are root-equivalent.","level":"guidance"}),
         json!({"title":"Journal scope is limited","reason":"Failed login counts are not reported when the OS identity cannot read the authentication journal.","level":"information"}),
     ];
-    Ok(Json(
-        json!({"findings":findings,"uid_zero_accounts":accounts,"secure_cookies":s.config.secure_cookies,"public_origin":s.config.public_origin,"audit_visible":a.permissions.iter().any(|p|p=="audit.read"),"vulnerability_scan":false}),
-    ))
+    let audit_visible = a.permissions.iter().any(|p| p == "audit.read");
+    let audit_integrity = if audit_visible {
+        database::verify_audit_chain(&s.db).await.ok()
+    } else {
+        None
+    };
+    let audit_sink = if audit_visible {
+        Some(s.audit_sink.status())
+    } else {
+        None
+    };
+    Ok(Json(json!({
+        "findings": findings,
+        "uid_zero_accounts": accounts,
+        "secure_cookies": s.config.secure_cookies,
+        "public_origin": s.config.public_origin,
+        "audit_visible": audit_visible,
+        "audit_integrity": audit_integrity,
+        "audit_sink": audit_sink,
+        "vulnerability_scan": false
+    })))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -348,19 +435,15 @@ pub async fn run_job_worker(s: AppState, mut rx: tokio::sync::mpsc::Receiver<Que
             .bind(&job.job_id)
             .execute(&s.db)
             .await;
+        s.publish_job(&job.job_id).await;
         let _lock = s.privileged_lock.lock().await;
         // The helper checks the token when the job runs, not when it was queued:
         // signing out or losing administrator rights cancels queued work.
         let result = run_privileged(&s, &job.session_hash, job.token, job.operation).await;
         if let Some(transaction) = result.as_ref().ok().and_then(transactions::started) {
-            let _ = database::audit(
-                &s.db,
-                Some(&job.actor),
-                job.permission,
-                &job.target,
-                "started",
-            )
-            .await;
+            let _ = s
+                .audit(Some(&job.actor), job.permission, &job.target, "started")
+                .await;
             transactions::track(
                 &s,
                 transactions::Tracked {
@@ -388,18 +471,19 @@ pub async fn run_job_worker(s: AppState, mut rx: tokio::sync::mpsc::Receiver<Que
         .bind(&job.job_id)
         .execute(&s.db)
         .await;
-        let _ = database::audit(
-            &s.db,
-            Some(&job.actor),
-            job.permission,
-            &job.target,
-            if result.is_ok() {
-                "success"
-            } else {
-                "denied_or_failed"
-            },
-        )
-        .await;
+        let _ = s
+            .audit(
+                Some(&job.actor),
+                job.permission,
+                &job.target,
+                if result.is_ok() {
+                    "success"
+                } else {
+                    "denied_or_failed"
+                },
+            )
+            .await;
+        s.publish_job(&job.job_id).await;
     }
 }
 pub async fn operate(
@@ -432,10 +516,13 @@ pub async fn operate(
     .bind(started)
     .execute(&s.db)
     .await?;
-    database::audit(&s.db, Some(&a.username), permission, &target, "requested").await?;
+    s.publish_job(&job_id).await;
+    s.audit(Some(&a.username), permission, &target, "requested")
+        .await?;
     let result = run_privileged(&s, &a.session_hash, token, body.operation).await;
     if let Some(transaction) = result.as_ref().ok().and_then(transactions::started) {
-        database::audit(&s.db, Some(&a.username), permission, &target, "started").await?;
+        s.audit(Some(&a.username), permission, &target, "started")
+            .await?;
         transactions::track(
             &s,
             transactions::Tracked {
@@ -461,8 +548,7 @@ pub async fn operate(
         .bind(&job_id)
         .execute(&s.db)
         .await?;
-    database::audit(
-        &s.db,
+    s.audit(
         Some(&a.username),
         permission,
         &target,
@@ -473,6 +559,7 @@ pub async fn operate(
         },
     )
     .await?;
+    s.publish_job(&job_id).await;
     Ok(Json(json!({"job_id":job_id,"result":result?})))
 }
 pub async fn operate_async(
@@ -502,7 +589,9 @@ pub async fn operate_async(
     .bind(now())
     .execute(&s.db)
     .await?;
-    database::audit(&s.db, Some(&a.username), permission, &target, "requested").await?;
+    s.publish_job(&job_id).await;
+    s.audit(Some(&a.username), permission, &target, "requested")
+        .await?;
     if s.job_tx
         .try_send(QueuedJob {
             job_id: job_id.clone(),
@@ -523,6 +612,7 @@ pub async fn operate_async(
         .bind(&job_id)
         .execute(&s.db)
         .await;
+        s.publish_job(&job_id).await;
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
             "queue_full",
@@ -541,9 +631,16 @@ pub async fn capabilities(a: Auth) -> Json<Value> {
 }
 pub async fn settings(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
     a.require("system.read")?;
-    Ok(Json(
-        json!({"sample_seconds":s.sample_seconds.load(Ordering::Relaxed),"retention_days":s.retention_days.load(Ordering::Relaxed),"version":env!("CARGO_PKG_VERSION"),"bind":s.config.bind.to_string(),"public_origin":s.config.public_origin,"file_root":s.config.file_root,"secure_cookies":s.config.secure_cookies}),
-    ))
+    Ok(Json(json!({
+        "sample_seconds": s.sample_seconds.load(Ordering::Relaxed),
+        "retention_days": s.retention_days.load(Ordering::Relaxed),
+        "version": env!("CARGO_PKG_VERSION"),
+        "bind": s.config.bind.to_string(),
+        "public_origin": s.config.public_origin,
+        "file_root": s.config.file_root,
+        "secure_cookies": s.config.secure_cookies,
+        "audit_sink": s.audit_sink.status(),
+    })))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -745,8 +842,7 @@ pub async fn update_settings(
         ));
     }
     apply_preferences(&s, &b).await?;
-    database::audit(
-        &s.db,
+    s.audit(
         Some(&a.username),
         "settings.update",
         "monitoring",
@@ -782,8 +878,7 @@ pub async fn restore_settings_backup(
     }
     let validated = validate_backup_bundle(&s, &req.backup)?;
     apply_preferences(&s, &validated.preferences).await?;
-    database::audit(
-        &s.db,
+    s.audit(
         Some(&a.username),
         "settings.restore",
         "preferences",
@@ -831,79 +926,111 @@ pub async fn revoke_sessions(State(s): State<AppState>, a: Auth) -> ApiResult<Js
         .bind(&a.username)
         .execute(&s.db)
         .await?;
-    database::audit(
-        &s.db,
-        Some(&a.username),
-        "sessions.revoke",
-        "all",
-        "success",
-    )
-    .await?;
+    s.audit(Some(&a.username), "sessions.revoke", "all", "success")
+        .await?;
     Ok(Json(json!({"ok":true})))
 }
 pub async fn audit_log(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
     a.require("audit.read")?;
     let rows = sqlx::query(
-        "SELECT id,timestamp,actor,action,target,outcome FROM audit ORDER BY id DESC LIMIT 200",
-    )
-    .fetch_all(&s.db)
-    .await?;
-    Ok(Json(json!(rows.iter().map(|r|json!({"id":r.get::<i64,_>("id"),"timestamp":r.get::<i64,_>("timestamp"),"actor":r.get::<Option<String>,_>("actor"),"action":r.get::<String,_>("action"),"target":r.get::<Option<String>,_>("target"),"outcome":r.get::<String,_>("outcome")})).collect::<Vec<_>>())))
-}
-pub async fn jobs(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
-    a.require("audit.read")?;
-    let rows = sqlx::query(
-        "SELECT id,actor,permission,operation,target,status,code,message,created_at,finished_at FROM operation_jobs ORDER BY created_at DESC, rowid DESC LIMIT 100",
+        "SELECT id,timestamp,actor,action,target,outcome,prev_hash,entry_hash FROM audit ORDER BY id DESC LIMIT 200",
     )
     .fetch_all(&s.db)
     .await?;
     Ok(Json(json!(
         rows.iter()
             .map(|r| json!({
-                "id": r.get::<String, _>("id"),
-                "actor": r.get::<String, _>("actor"),
-                "permission": r.get::<String, _>("permission"),
-                "operation": r.get::<String, _>("operation"),
-                "target": r.get::<String, _>("target"),
-                "status": r.get::<String, _>("status"),
-                "code": r.get::<Option<String>, _>("code"),
-                "message": r.get::<Option<String>, _>("message"),
-                "created_at": r.get::<i64, _>("created_at"),
-                "finished_at": r.get::<Option<i64>, _>("finished_at"),
+                "id": r.get::<i64, _>("id"),
+                "timestamp": r.get::<i64, _>("timestamp"),
+                "actor": r.get::<Option<String>, _>("actor"),
+                "action": r.get::<String, _>("action"),
+                "target": r.get::<Option<String>, _>("target"),
+                "outcome": r.get::<String, _>("outcome"),
+                "prev_hash": r.get::<Option<String>, _>("prev_hash"),
+                "entry_hash": r.get::<Option<String>, _>("entry_hash"),
             }))
             .collect::<Vec<_>>()
     )))
+}
+pub async fn audit_verify(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
+    a.require("audit.read")?;
+    let verification = database::verify_audit_chain(&s.db).await?;
+    Ok(Json(json!({
+        "valid": verification.valid,
+        "total_entries": verification.total_entries,
+        "chained_entries": verification.chained_entries,
+        "legacy_entries": verification.legacy_entries,
+        "head_hash": verification.head_hash,
+        "pruned_anchor": verification.pruned_anchor,
+        "broken_at_id": verification.broken_at_id,
+        "reason": verification.reason,
+        "sink": s.audit_sink.status(),
+    })))
+}
+pub async fn audit_export(
+    State(s): State<AppState>,
+    a: Auth,
+) -> ApiResult<axum::response::Response> {
+    use axum::{http::header, response::IntoResponse};
+    a.require("audit.read")?;
+    s.audit(Some(&a.username), "audit.export", "jsonl", "success")
+        .await?;
+    let rows = sqlx::query(
+        "SELECT id,timestamp,actor,action,target,outcome,prev_hash,entry_hash FROM (SELECT id,timestamp,actor,action,target,outcome,prev_hash,entry_hash FROM audit ORDER BY id DESC LIMIT 10000) ORDER BY id ASC",
+    )
+    .fetch_all(&s.db)
+    .await?;
+    let mut body = String::new();
+    for r in rows {
+        let line = serde_json::to_string(&json!({
+            "id": r.get::<i64, _>("id"),
+            "timestamp": r.get::<i64, _>("timestamp"),
+            "actor": r.get::<Option<String>, _>("actor"),
+            "action": r.get::<String, _>("action"),
+            "target": r.get::<Option<String>, _>("target"),
+            "outcome": r.get::<String, _>("outcome"),
+            "prev_hash": r.get::<Option<String>, _>("prev_hash"),
+            "entry_hash": r.get::<Option<String>, _>("entry_hash"),
+        }))
+        .map_err(|_| ApiError::bad("Audit export serialization failed"))?;
+        body.push_str(&line);
+        body.push('\n');
+    }
+    let mut response = body.into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        "application/x-ndjson; charset=utf-8".parse().unwrap(),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        "attachment; filename=\"linuxpilot-audit-export.jsonl\""
+            .parse()
+            .unwrap(),
+    );
+    Ok(response)
+}
+pub async fn jobs(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Value>> {
+    a.require("audit.read")?;
+    let list = load_recent_jobs(&s.db).await?;
+    Ok(Json(json!(list)))
 }
 pub async fn job_detail(
     State(s): State<AppState>,
     a: Auth,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let row = sqlx::query(
-        "SELECT id,actor,permission,operation,target,status,code,message,created_at,finished_at,transaction_id,output FROM operation_jobs WHERE id=?",
-    )
-    .bind(&id)
-    .fetch_optional(&s.db)
-    .await?
-    .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "Operation job not found".into()))?;
-    let actor: String = row.get("actor");
-    if actor != a.username {
+    let job = load_job_snapshot(&s.db, &id).await?.ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Operation job not found".into(),
+        )
+    })?;
+    if job.actor != a.username {
         a.require("audit.read")?;
     }
-    Ok(Json(json!({
-        "id": row.get::<String, _>("id"),
-        "actor": actor,
-        "permission": row.get::<String, _>("permission"),
-        "operation": row.get::<String, _>("operation"),
-        "target": row.get::<String, _>("target"),
-        "status": row.get::<String, _>("status"),
-        "code": row.get::<Option<String>, _>("code"),
-        "message": row.get::<Option<String>, _>("message"),
-        "created_at": row.get::<i64, _>("created_at"),
-        "finished_at": row.get::<Option<i64>, _>("finished_at"),
-        "transaction": row.get::<Option<String>, _>("transaction_id"),
-        "output": row.get::<Option<String>, _>("output"),
-    })))
+    Ok(Json(json!(job)))
 }
 pub async fn export_settings(
     State(s): State<AppState>,
@@ -934,12 +1061,12 @@ pub async fn export_settings(
             "file_root": s.config.file_root,
             "sample_seconds": sample_seconds,
             "retention_days": retention_days,
+            "audit_sink": s.audit_sink.status(),
         },
         "helper_policy": helper_policy,
         "note": "Sanitized export: sessions and administrator tokens are excluded. Accounts and administrator rights come from the operating system.",
     });
-    database::audit(
-        &s.db,
+    s.audit(
         Some(&a.username),
         "settings.export",
         "sanitized_config",

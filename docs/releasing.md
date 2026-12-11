@@ -47,6 +47,14 @@ versioned migrations during startup. A migration failure prevents startup.
 Running services are restarted by package hooks; inspect journal errors after
 upgrade and review the helper policy's `services` list.
 
+### Upgrading from 0.10 to 0.11
+
+0.11 adds real-time job progress WebSocket streaming, tamper-evident SHA-256 hash-chained audit logging, and an optional external audit sink:
+
+- Applies embedded SQLite migration `0006_audit_chain.sql` (`prev_hash` and `entry_hash` nullable columns on `audit`) automatically on startup. Existing pre-0.11 audit entries remain readable and are counted as `legacy_entries` during verification.
+- Adds `GET /api/v1/ws/jobs` (live job and APT package transaction output streaming, with automatic polling fallback), `GET /api/v1/audit/verify` (hash-chain verification and sink telemetry), and `GET /api/v1/audit/export` (chronological NDJSON export).
+- Adds optional `audit_sink_path` (append-only JSONL file, `O_NOFOLLOW`) and `audit_syslog` (`/dev/log` `AUTHPRIV|INFO`) settings in `/etc/linuxpilot/linuxpilot.toml` (both disabled by default).
+
 ### Upgrading from 0.9 to 0.10
 
 0.10 adds rollback-guarded runtime network administration on the Network page:

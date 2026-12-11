@@ -104,6 +104,24 @@ export interface FileList {
   entries: FileEntry[];
   truncated: boolean;
 }
+export interface AuditSinkStatus {
+  file_configured: boolean;
+  file_path: string | null;
+  syslog_enabled: boolean;
+  errors: number;
+  last_error: string | null;
+}
+export interface AuditVerification {
+  valid: boolean;
+  total_entries: number;
+  chained_entries: number;
+  legacy_entries: number;
+  head_hash: string | null;
+  pruned_anchor: string | null;
+  broken_at_id: number | null;
+  reason: string | null;
+  sink?: AuditSinkStatus;
+}
 export interface Settings {
   sample_seconds: number;
   retention_days: number;
@@ -112,6 +130,7 @@ export interface Settings {
   public_origin: string;
   file_root: string;
   secure_cookies: boolean;
+  audit_sink?: AuditSinkStatus;
 }
 export interface Audit {
   id: number;
@@ -120,6 +139,8 @@ export interface Audit {
   action: string;
   target: string | null;
   outcome: string;
+  prev_hash?: string | null;
+  entry_hash?: string | null;
 }
 export interface OperationJob {
   id: string;

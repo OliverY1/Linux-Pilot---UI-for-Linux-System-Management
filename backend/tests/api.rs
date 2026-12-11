@@ -1862,3 +1862,190 @@ async fn network_status_and_rollback_guarded_operations_enforce_policy_and_valid
         StatusCode::SERVICE_UNAVAILABLE
     );
 }
+#[tokio::test]
+async fn audit_hash_chain_verify_export_external_sink_and_ws_jobs_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let sink_path = dir.path().join("external-audit.jsonl");
+    let cfg = Config {
+        data_dir: dir.path().join("data"),
+        file_root: dir.path().join("files"),
+        helper_socket: dir.path().join("missing-helper.sock"),
+        audit_sink_path: Some(sink_path.clone()),
+        audit_syslog: false,
+        ..Config::default()
+    };
+    cfg.validate().unwrap();
+
+    // Symlink audit_sink_path is rejected by config validation.
+    let link_path = dir.path().join("symlink.jsonl");
+    std::os::unix::fs::symlink(dir.path().join("target.jsonl"), &link_path).unwrap();
+    let bad_cfg = Config {
+        audit_sink_path: Some(link_path),
+        ..cfg.clone()
+    };
+    assert!(bad_cfg.validate().is_err());
+
+    let state = AppState::initialize(cfg).await.unwrap();
+    let app = router(state.clone());
+    let f = Fixture {
+        _dir: dir,
+        state,
+        app,
+    };
+    let viewer = f.session(Limited).await;
+    let admin = f.session(Administrative).await;
+
+    // Limited users cannot verify or export audit logs.
+    assert_eq!(
+        f.call("GET", "/audit/verify", Some(&viewer), Value::Null)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        f.call("GET", "/audit/export", Some(&viewer), Value::Null)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Real WebSocket handshake checks on /api/v1/ws/jobs (auth, origin, and 101 upgrade).
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_app = f.app.clone();
+    let ws_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, ws_app).await;
+    });
+    async fn ws_jobs_status(addr: std::net::SocketAddr, cookie: &str, origin: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let raw = format!(
+            "GET /api/v1/ws/jobs HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Cookie: {cookie}\r\n\
+             Origin: {origin}\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        conn.write_all(raw.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = conn.read(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf[..n])
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string()
+    }
+    assert!(
+        ws_jobs_status(addr, &viewer.0, "http://127.0.0.1:8080")
+            .await
+            .contains("403")
+    );
+    assert!(
+        ws_jobs_status(addr, &admin.0, "https://evil.example")
+            .await
+            .contains("403")
+    );
+    assert!(
+        ws_jobs_status(addr, &admin.0, "http://127.0.0.1:8080")
+            .await
+            .contains("101")
+    );
+    ws_server.abort();
+
+    // Subscribe to the live jobs broadcast before queuing an async job.
+    let mut rx = f.state.jobs_tx.subscribe();
+    let op = json!({
+        "operation": {"operation": "set_password", "username": "alice", "password": "stream-secret-password"},
+        "confirmed": true
+    });
+    let (q_st, queued) = f.call("POST", "/operations/async", Some(&admin), op).await;
+    assert_eq!(q_st, StatusCode::ACCEPTED);
+    let job_id = queued["job_id"].as_str().unwrap().to_string();
+
+    // Live broadcast receives queued -> running -> failed transitions.
+    let mut statuses = Vec::new();
+    for _ in 0..10 {
+        let Ok(Ok(snap)) = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await
+        else {
+            break;
+        };
+        if snap.id == job_id {
+            statuses.push(snap.status.clone());
+            if snap.status == "failed" {
+                break;
+            }
+        }
+    }
+    assert!(statuses.contains(&"queued".to_string()));
+    assert!(statuses.contains(&"failed".to_string()));
+
+    // Verify audit chain and external JSONL sink via /audit/verify.
+    let (v_st, verify) = f
+        .call("GET", "/audit/verify", Some(&admin), Value::Null)
+        .await;
+    assert_eq!(v_st, StatusCode::OK);
+    assert_eq!(verify["valid"], true);
+    assert!(verify["chained_entries"].as_u64().unwrap() >= 2);
+    assert_eq!(verify["sink"]["file_configured"], true);
+    assert_eq!(verify["sink"]["errors"], 0);
+
+    // External JSONL sink file contains valid chained JSON lines.
+    let sink_text = std::fs::read_to_string(&sink_path).unwrap();
+    let sink_lines: Vec<Value> = sink_text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(sink_lines.len() >= 2);
+    assert_eq!(sink_lines[1]["prev_hash"], sink_lines[0]["entry_hash"]);
+
+    // Export audit trail as chronological JSONL.
+    let exp_req = Request::builder()
+        .method("GET")
+        .uri("/api/v1/audit/export")
+        .header("cookie", &admin.0)
+        .body(Body::empty())
+        .unwrap();
+    let exp_resp = f.app.clone().oneshot(exp_req).await.unwrap();
+    assert_eq!(exp_resp.status(), StatusCode::OK);
+    assert!(
+        exp_resp.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("application/x-ndjson")
+    );
+    let exp_bytes = exp_resp.into_body().collect().await.unwrap().to_bytes();
+    let exp_lines: Vec<Value> = std::str::from_utf8(&exp_bytes)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(exp_lines.len() >= 3); // includes audit.export itself
+    assert!(
+        exp_lines
+            .windows(2)
+            .all(|w| w[0]["id"].as_i64().unwrap() < w[1]["id"].as_i64().unwrap())
+    );
+
+    // Security overview exposes audit_integrity and audit_sink to administrators.
+    let (sec_st, sec) = f
+        .call("GET", "/security/overview", Some(&admin), Value::Null)
+        .await;
+    assert_eq!(sec_st, StatusCode::OK);
+    assert_eq!(sec["audit_integrity"]["valid"], true);
+    assert_eq!(sec["audit_sink"]["file_configured"], true);
+
+    // Tampering with SQLite audit row is immediately caught by /audit/verify.
+    sqlx::query("UPDATE audit SET outcome='forged' WHERE id=(SELECT MAX(id) FROM audit)")
+        .execute(&f.state.db)
+        .await
+        .unwrap();
+    let (bad_st, bad_verify) = f
+        .call("GET", "/audit/verify", Some(&admin), Value::Null)
+        .await;
+    assert_eq!(bad_st, StatusCode::OK);
+    assert_eq!(bad_verify["valid"], false);
+    assert!(bad_verify["broken_at_id"].is_i64());
+}

@@ -102,7 +102,9 @@ Permissions with limited access: `system.read`, `processes.read`, `users.read`,
 | /settings/export | settings.manage + audit.read | Sanitized configuration backup JSON bundle (`schema_version: 2`, preferences, configuration, helper policy) |
 | /openapi.json | system.read | OpenAPI 3.1.0 specification covering all `/api/v1` endpoints |
 | /sessions | authenticated | Own sessions with `current` and `administrative` flags |
-| /audit | audit.read | Latest 200 audit records |
+| /audit | audit.read | Latest 200 hash-chained audit records (including `prev_hash` and `entry_hash`) |
+| /audit/verify | audit.read | Verify SHA-256 audit hash-chain continuity across all retained entries and report external sink status |
+| /audit/export | audit.read | Download up to 10,000 chronological hash-chained audit events as JSON Lines (`application/x-ndjson`) |
 | /jobs | audit.read | Latest 100 durable privileged operation jobs |
 | /jobs/{id} | owner or audit.read | Status and result metadata for one job; package transactions add `transaction` (its systemd unit) and `output` (the last 16 KiB) |
 | /capabilities | authenticated | Permissions, username, administrator flags, disabled capabilities |
@@ -259,8 +261,13 @@ sessions and a configurable idle timeout (default 15 minutes), revalidates sessi
 and administrative access every five seconds, and bridges framed JSON
 `input`/`resize`/`output`/`exit` messages. Session open and close are audited
 without logging keystrokes or terminal output.
-Job-progress WebSockets are not implemented; poll `/jobs/{id}` for package
-transaction progress.
+`/ws/jobs` requires a valid session cookie and exact browser Origin, with an
+optional `job_id` query parameter. Without `job_id` it requires `audit.read`
+and pushes an initial `snapshot` frame followed by real-time `job` frames on
+every privileged operation state change. With `job_id`, the job owner or an
+administrator with `audit.read` receives live status transitions and streaming
+package transaction output. Enforces 16 live slots and five-second session
+revalidation; clients fall back to polling `/jobs` or `/jobs/{id}` if closed.
 
 ## Contracts
 

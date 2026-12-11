@@ -253,10 +253,7 @@ pub fn start(s: AppState) {
                     .bind(now())
                     .execute(&s.db)
                     .await;
-                let _ = sqlx::query("DELETE FROM audit WHERE timestamp<?")
-                    .bind(now() - 90 * 86400)
-                    .execute(&s.db)
-                    .await;
+                let _ = crate::database::prune_audit(&s.db, now() - 90 * 86400).await;
                 let _ = sqlx::query("DELETE FROM operation_jobs WHERE created_at<?")
                     .bind(now() - 90 * 86400)
                     .execute(&s.db)

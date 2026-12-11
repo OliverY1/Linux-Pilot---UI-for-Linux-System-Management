@@ -711,14 +711,55 @@ export function TransactionDialog({
     retry: false,
     gcTime: 0,
   });
+  const [wsLive, setWsLive] = useState(false);
   const job = useQuery({
     queryKey: ["job", jobId],
     queryFn: () => api<OperationJob>(`/jobs/${encodeURIComponent(jobId!)}`),
     enabled: !!jobId,
     refetchInterval: (q) =>
-      FINISHED.includes(q.state.data?.status ?? "") ? false : 1500,
+      wsLive || FINISHED.includes(q.state.data?.status ?? "") ? false : 1500,
   });
   const finished = FINISHED.includes(job.data?.status ?? "");
+  useEffect(() => {
+    if (!jobId || finished || typeof WebSocket === "undefined") {
+      setWsLive(false);
+      return;
+    }
+    let stopped = false;
+    let socket: WebSocket | undefined;
+    try {
+      socket = new WebSocket(
+        `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/api/v1/ws/jobs?job_id=${encodeURIComponent(jobId)}`,
+      );
+      socket.onopen = () => {
+        if (!stopped) setWsLive(true);
+      };
+      socket.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(String(event.data)) as {
+            type?: string;
+            job?: OperationJob;
+          };
+          if (msg.type === "job" && msg.job) {
+            client.setQueryData<OperationJob>(["job", jobId], msg.job);
+          }
+        } catch {
+          /* Ignore malformed frames and keep polling fallback. */
+        }
+      };
+      socket.onclose = () => {
+        if (!stopped) setWsLive(false);
+      };
+      socket.onerror = () => socket?.close();
+    } catch {
+      setWsLive(false);
+    }
+    return () => {
+      stopped = true;
+      socket?.close();
+      setWsLive(false);
+    };
+  }, [jobId, finished, client]);
   useEffect(() => {
     if (!request) {
       setJobId(null);

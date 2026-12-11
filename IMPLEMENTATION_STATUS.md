@@ -1,7 +1,16 @@
 # Implementation status
 
-LinuxPilot 0.10.0 is an **incomplete, security-sensitive development release**.
+LinuxPilot 0.11.0 is an **incomplete, security-sensitive development release**.
 It does not yet satisfy the full product definition of done. Updated 2026-12-11.
+
+> **0.11.0 adds Real-Time Job WebSocket Streaming, Tamper-Evident SHA-256 Hash-Chained Audit Logging & External Audit Sinks**
+> via `GET /api/v1/ws/jobs` (live operation job transitions and streaming APT
+> transaction output with automatic polling fallback), SQLite migration
+> `0006_audit_chain.sql` (canonical SHA-256 hash chain anchored across 90-day
+> prefix retention pruning), `GET /api/v1/audit/verify`, chronological NDJSON
+> `GET /api/v1/audit/export`, and optional external append-only JSONL
+> (`audit_sink_path`, `O_NOFOLLOW`) and `/dev/log` syslog (`audit_syslog`) sinks
+> — all implemented with zero new Rust crates or npm packages.
 
 > **0.10.0 adds Rollback-Guarded Runtime Network Configuration**
 > implemented in Rust (`privileged-helper/src/network.rs`, zero new crates) on
@@ -314,7 +323,8 @@ and purge.
 - OS user home-directory migration; second factors and one-time codes at sign-in.
 - Recursive file/permission/ACL changes, validated sudo policies, and file
   revision history.
-- Job-progress WebSocket streaming (queued jobs use polling via `/jobs/{id}`).
+- Remote signed/immutable WORM audit collectors beyond local JSONL/syslog forwarding
+  (0.11.0 adds SHA-256 hash-chained SQLite audit verification, JSONL file sink, and `/dev/log` syslog sink).
 - Persistent netplan/NetworkManager/ifupdown profile authoring (0.10.0 provides
   rollback-guarded runtime `iproute2` interface/address/MTU/route management).
 - Package rollback (Debian archives rarely keep older versions), held packages,
