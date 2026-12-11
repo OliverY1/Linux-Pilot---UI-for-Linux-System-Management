@@ -143,14 +143,16 @@ pub fn login_identity(policy: &Policy, username: &str) -> anyhow::Result<Option<
     };
     // The installed API runs as a system account, which the UID range already
     // excludes. In a source checkout it runs as the developer, who may sign in.
+    // `root` (UID 0) is permitted only when `allow_root_login = true` in policy.
+    let is_allowed_root = policy.allow_root_login && account.name == "root" && account.uid == 0;
     if account.name != username
-        || !REGULAR_UIDS.contains(&account.uid)
+        || (!is_allowed_root && !REGULAR_UIDS.contains(&account.uid))
         || !login_shell_allowed(&account.shell)
     {
         return Ok(None);
     }
     let groups = group_names(&account)?;
-    let can_administer = groups.iter().any(|g| policy.is_admin_group(g));
+    let can_administer = is_allowed_root || groups.iter().any(|g| policy.is_admin_group(g));
     Ok(Some(Identity {
         username: account.name,
         uid: account.uid,
@@ -185,5 +187,15 @@ mod tests {
         assert!(login_identity(&policy, "Bad;Name").unwrap().is_none());
         assert!(!login_shell_allowed("/usr/sbin/nologin"));
         assert!(!login_shell_allowed(""));
+
+        let mut root_policy = crate::authorization::test_policy(991, "/srv".into());
+        root_policy.allow_root_login = true;
+        let root_id = login_identity(&root_policy, "root").unwrap().unwrap();
+        assert_eq!(root_id.username, "root");
+        assert_eq!(root_id.uid, 0);
+        assert!(root_id.can_administer);
+        // Non-root system accounts remain strictly refused even when allow_root_login = true.
+        assert!(login_identity(&root_policy, "daemon").unwrap().is_none());
+        assert!(login_identity(&root_policy, "nobody").unwrap().is_none());
     }
 }

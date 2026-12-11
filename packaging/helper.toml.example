@@ -14,9 +14,18 @@ services = []
 # as with sudo and cockpit. Debian's default is "sudo".
 # admin_groups = ["sudo"]
 
-# Accounts that may never sign in, in addition to root and system accounts
+# Accounts that may never sign in, in addition to non-root system accounts
 # (UID below 1000) which are always refused.
 # disallowed_users = ["root"]
+
+# Direct root sign-in (UID 0). Disabled by default; set allow_root_login = true
+# only on hosts that do not use a regular sudo account (pair with TOTP 2FA and
+# keep access behind a private tunnel or TLS reverse proxy).
+# allow_root_login = false
+
+# Independent opt-in for root interactive browser terminal sessions (/ws/terminal).
+# Requires both allow_root_login = true and terminal_enabled = true.
+# allow_root_terminal = false
 
 # Package management on the Packages page: refresh, upgrade, install, remove,
 # purge and finishing an interrupted dpkg run. Set to false to turn it off.

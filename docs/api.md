@@ -13,6 +13,12 @@ adapter/tool. Internal database/OS details are logged server-side, not returned.
 Malformed JSON and queries are normalized into the error envelope. Framework
 method/upgrade errors may still use framework responses.
 
+## API v1 stability and contract generation
+
+- The canonical OpenAPI 3.1.0 specification is served at `GET /api/v1/openapi.json`, emitted by `linuxpilot --print-openapi`, and committed at `docs/openapi.json`.
+- Frontend contract types (`frontend/src/types/generated.ts`, re-exported by `frontend/src/types/api.ts`) are generated deterministically by `python3 scripts/generate-contracts.py` and verified for zero drift in CI (`python3 scripts/generate-contracts.py --check`) and `tests/test_contracts.py`.
+- Within the `v1` API surface, additive response fields and new optional request fields are backwards-compatible; breaking endpoint or payload changes require a new API version prefix.
+
 ## Health probe
 
 | Method/path | Auth | Result |

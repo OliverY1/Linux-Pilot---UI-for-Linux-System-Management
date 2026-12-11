@@ -229,9 +229,13 @@ export function Terminal() {
   if (!status.data.enabled) {
     return (
       <Notice>
-        Browser terminal access is disabled on this server (
-        <code>terminal_enabled = false</code> in{" "}
-        <code>/etc/linuxpilot/helper.toml</code>).
+        {status.data.reason ?? (
+          <>
+            Browser terminal access is disabled on this server (
+            <code>terminal_enabled = false</code> in{" "}
+            <code>/etc/linuxpilot/helper.toml</code>).
+          </>
+        )}
       </Notice>
     );
   }

@@ -899,8 +899,88 @@ pub fn network_profile_path(
                 format!("99-linuxpilot-{interface}"),
             ))
         }
-        PersistentNetworkBackend::NetworkManager | PersistentNetworkBackend::Unknown => None,
+        PersistentNetworkBackend::NetworkManager => Some((
+            "/etc/NetworkManager/system-connections",
+            format!("99-linuxpilot-{interface}.nmconnection"),
+        )),
+        PersistentNetworkBackend::Unknown => None,
     }
+}
+/// Deterministic RFC 4122 UUIDv5 for a LinuxPilot-managed NetworkManager profile.
+pub fn nm_connection_uuid(interface: &str) -> String {
+    const NS: [u8; 16] = [
+        0x7a, 0x4d, 0x3b, 0x2e, 0x19, 0x5c, 0x4f, 0x81, 0xa2, 0x64, 0x90, 0x11, 0x5e, 0x3a, 0x7c,
+        0x01,
+    ];
+    let mut data = Vec::with_capacity(NS.len() + interface.len());
+    data.extend_from_slice(&NS);
+    data.extend_from_slice(interface.as_bytes());
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    data.push(0x80);
+    while data.len() % 64 != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in data.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let t = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = t;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut b = [0u8; 16];
+    for i in 0..4 {
+        b[i * 4..i * 4 + 4].copy_from_slice(&h[i].to_be_bytes());
+    }
+    b[6] = (b[6] & 0x0f) | 0x50;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    )
 }
 pub fn expected_dropin_path(backend: PersistentNetworkBackend, interface: &str) -> Option<String> {
     let (dir, file) = network_profile_path(backend, interface)?;
@@ -1082,7 +1162,94 @@ pub fn render_network_profile(
             }
             Ok(out)
         }
-        PersistentNetworkBackend::NetworkManager | PersistentNetworkBackend::Unknown => {
+        PersistentNetworkBackend::NetworkManager => {
+            let mut v4_addrs = Vec::new();
+            let mut v6_addrs = Vec::new();
+            for addr in &spec.addresses {
+                if let Some((ip, _)) = parse_cidr(addr) {
+                    if ip.is_ipv4() {
+                        v4_addrs.push(addr.as_str());
+                    } else {
+                        v6_addrs.push(addr.as_str());
+                    }
+                }
+            }
+            let mut v4_dns = Vec::new();
+            let mut v6_dns = Vec::new();
+            for ns in &spec.nameservers {
+                if let Ok(ip) = ns.parse::<std::net::IpAddr>() {
+                    if ip.is_ipv4() {
+                        v4_dns.push(ns.as_str());
+                    } else {
+                        v6_dns.push(ns.as_str());
+                    }
+                }
+            }
+            let v4_method = if spec.dhcp4 {
+                "auto"
+            } else if !v4_addrs.is_empty() {
+                "manual"
+            } else {
+                "disabled"
+            };
+            let v6_method = if spec.dhcp6 {
+                "auto"
+            } else if !v6_addrs.is_empty() {
+                "manual"
+            } else {
+                "disabled"
+            };
+            let uuid = nm_connection_uuid(&spec.interface);
+            let mut out = String::from("# Managed by LinuxPilot — do not edit manually\n");
+            out.push_str("[connection]\n");
+            out.push_str(&format!("id=99-linuxpilot-{}\n", spec.interface));
+            out.push_str(&format!("uuid={uuid}\n"));
+            out.push_str("type=ethernet\n");
+            out.push_str(&format!("interface-name={}\n", spec.interface));
+            out.push_str("autoconnect=true\n");
+            out.push_str("autoconnect-priority=99\n");
+            if let Some(mtu) = spec.mtu {
+                out.push_str("\n[ethernet]\n");
+                out.push_str(&format!("mtu={mtu}\n"));
+            }
+            out.push_str("\n[ipv4]\n");
+            out.push_str(&format!("method={v4_method}\n"));
+            for (i, addr) in v4_addrs.iter().enumerate() {
+                if i == 0
+                    && let Some(gw4) = &spec.gateway4
+                {
+                    out.push_str(&format!("address1={addr},{gw4}\n"));
+                } else {
+                    out.push_str(&format!("address{}={addr}\n", i + 1));
+                }
+            }
+            if !v4_dns.is_empty() {
+                out.push_str(&format!("dns={};\n", v4_dns.join(";")));
+            }
+            let search_on_v4 = v4_method != "disabled";
+            if search_on_v4 && !spec.search_domains.is_empty() {
+                out.push_str(&format!("dns-search={};\n", spec.search_domains.join(";")));
+            }
+            out.push_str("\n[ipv6]\n");
+            out.push_str(&format!("method={v6_method}\n"));
+            for (i, addr) in v6_addrs.iter().enumerate() {
+                if i == 0
+                    && let Some(gw6) = &spec.gateway6
+                {
+                    out.push_str(&format!("address1={addr},{gw6}\n"));
+                } else {
+                    out.push_str(&format!("address{}={addr}\n", i + 1));
+                }
+            }
+            if !v6_dns.is_empty() {
+                out.push_str(&format!("dns={};\n", v6_dns.join(";")));
+            }
+            if !search_on_v4 && !spec.search_domains.is_empty() {
+                out.push_str(&format!("dns-search={};\n", spec.search_domains.join(";")));
+            }
+            Ok(out)
+        }
+        PersistentNetworkBackend::Unknown => {
             Err("Persistent profile authoring is not supported for this network backend")
         }
     }
@@ -1369,7 +1536,87 @@ pub fn parse_managed_network_profile(
             }
             spec.validate(false).ok().map(|()| spec)
         }
-        PersistentNetworkBackend::NetworkManager | PersistentNetworkBackend::Unknown => None,
+        PersistentNetworkBackend::NetworkManager => {
+            let mut section = String::new();
+            let mut matched_iface = false;
+            for raw_line in content.lines() {
+                let line = raw_line.split('#').next().unwrap_or("").trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if line.starts_with('[') && line.ends_with(']') {
+                    section = line[1..line.len() - 1].trim().to_string();
+                    continue;
+                }
+                let Some((k, v)) = line.split_once('=') else {
+                    continue;
+                };
+                let k = k.trim();
+                let v = v.trim();
+                match (section.as_str(), k) {
+                    ("connection", "interface-name") => {
+                        if v == interface {
+                            matched_iface = true;
+                        }
+                    }
+                    ("ethernet", "mtu") => {
+                        spec.mtu = v.parse::<u32>().ok();
+                    }
+                    ("ipv4", "method") => {
+                        spec.dhcp4 = v.eq_ignore_ascii_case("auto");
+                    }
+                    ("ipv6", "method") => {
+                        spec.dhcp6 = v.eq_ignore_ascii_case("auto");
+                    }
+                    ("ipv4", key) if key.starts_with("address") => {
+                        let (addr, gw) = match v.split_once(',') {
+                            Some((a, g)) => (a.trim(), Some(g.trim())),
+                            None => (v, None),
+                        };
+                        if !addr.is_empty() {
+                            spec.addresses.push(addr.to_string());
+                        }
+                        if let Some(g) = gw
+                            && !g.is_empty()
+                        {
+                            spec.gateway4 = Some(g.to_string());
+                        }
+                    }
+                    ("ipv6", key) if key.starts_with("address") => {
+                        let (addr, gw) = match v.split_once(',') {
+                            Some((a, g)) => (a.trim(), Some(g.trim())),
+                            None => (v, None),
+                        };
+                        if !addr.is_empty() {
+                            spec.addresses.push(addr.to_string());
+                        }
+                        if let Some(g) = gw
+                            && !g.is_empty()
+                        {
+                            spec.gateway6 = Some(g.to_string());
+                        }
+                    }
+                    ("ipv4" | "ipv6", "dns") => {
+                        for item in v.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                            spec.nameservers.push(item.to_string());
+                        }
+                    }
+                    ("ipv4" | "ipv6", "dns-search") => {
+                        for item in v.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                            if !spec.search_domains.iter().any(|d| d == item) {
+                                spec.search_domains.push(item.to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !matched_iface {
+                return None;
+            }
+            spec.validate(false).ok().map(|()| spec)
+        }
+        PersistentNetworkBackend::Unknown => None,
     }
 }
 /// Parse a strict `<ip>/<prefix>` CIDR block.
@@ -3634,7 +3881,14 @@ mod tests {
             Some("/etc/network/interfaces.d/99-linuxpilot-eth0")
         );
         assert!(expected_dropin_path(PersistentNetworkBackend::Ifupdown, "eth0.10").is_none());
-        assert!(expected_dropin_path(PersistentNetworkBackend::NetworkManager, "eth0").is_none());
+        assert_eq!(
+            expected_dropin_path(PersistentNetworkBackend::NetworkManager, "eth0").as_deref(),
+            Some("/etc/NetworkManager/system-connections/99-linuxpilot-eth0.nmconnection")
+        );
+        assert!(expected_dropin_path(PersistentNetworkBackend::Unknown, "eth0").is_none());
+        assert_eq!(nm_connection_uuid("eth0").len(), 36);
+        assert_eq!(nm_connection_uuid("eth0"), nm_connection_uuid("eth0"));
+        assert_ne!(nm_connection_uuid("eth0"), nm_connection_uuid("eth1"));
 
         let dual_stack = NetworkProfileSpec {
             interface: "eth0".into(),
@@ -3651,6 +3905,7 @@ mod tests {
             PersistentNetworkBackend::Netplan,
             PersistentNetworkBackend::SystemdNetworkd,
             PersistentNetworkBackend::Ifupdown,
+            PersistentNetworkBackend::NetworkManager,
         ] {
             let rendered = render_network_profile(backend, &dual_stack).unwrap();
             let parsed = parse_managed_network_profile(backend, "eth0", &rendered).unwrap();

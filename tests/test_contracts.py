@@ -1,6 +1,9 @@
-"""Contract parity checks between the Rust backend, helper protocol, TypeScript types and docs."""
+"""Contract parity checks between the Rust backend, helper protocol, OpenAPI, TypeScript types and docs."""
+import json
 from pathlib import Path
 import re
+import subprocess
+import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,7 +24,10 @@ class ContractParityTests(unittest.TestCase):
         }
 
         ts_api = (ROOT / 'frontend/src/types/api.ts').read_text(encoding='utf-8')
-        ts_match = re.search(r'export type Operation =([\s\S]*?)(?:\nexport |\Z)', ts_api)
+        self.assertIn('export * from "./generated";', ts_api)
+
+        ts_gen = (ROOT / 'frontend/src/types/generated.ts').read_text(encoding='utf-8')
+        ts_match = re.search(r'export type Operation =([\s\S]*?)(?:\nexport |\Z)', ts_gen)
         self.assertIsNotNone(ts_match)
         ts_ops = set(re.findall(r'operation:\s*"([a-z0-9_]+)"', ts_match.group(1)))
 
@@ -32,6 +38,12 @@ class ContractParityTests(unittest.TestCase):
         self.assertIsNotNone(op_list_match)
         openapi_ops = set(re.findall(r'"([a-z0-9_]+)"', op_list_match.group(1)))
         self.assertEqual(rust_ops, openapi_ops)
+
+        openapi_json = json.loads((ROOT / 'docs/openapi.json').read_text(encoding='utf-8'))
+        json_ops = set(
+            openapi_json['components']['schemas']['Operation']['properties']['operation']['enum']
+        )
+        self.assertEqual(rust_ops, json_ops)
 
     @staticmethod
     def _permission_list(source: str, name: str) -> set:
@@ -75,6 +87,31 @@ class ContractParityTests(unittest.TestCase):
             [],
             f'Missing routes in backend/src/modules/openapi.rs: {missing_openapi}',
         )
+
+        openapi_json = json.loads((ROOT / 'docs/openapi.json').read_text(encoding='utf-8'))
+        missing_json = [r for r in sorted(routes) if r not in openapi_json['paths']]
+        self.assertEqual(
+            missing_json,
+            [],
+            f'Missing routes in docs/openapi.json: {missing_json}',
+        )
+
+    def test_generated_contracts_are_in_sync_and_match_workspace_version(self):
+        cargo_toml = (ROOT / 'Cargo.toml').read_text(encoding='utf-8')
+        version_match = re.search(r'^version = "([^"]+)"', cargo_toml, re.MULTILINE)
+        self.assertIsNotNone(version_match)
+        workspace_version = version_match.group(1)
+
+        openapi_json = json.loads((ROOT / 'docs/openapi.json').read_text(encoding='utf-8'))
+        self.assertEqual(openapi_json['info']['version'], workspace_version)
+
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / 'scripts/generate-contracts.py'), '--check', '--skip-cargo'],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
 
 if __name__ == '__main__':

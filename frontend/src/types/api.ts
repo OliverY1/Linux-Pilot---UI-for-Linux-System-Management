@@ -1,18 +1,12 @@
-/** The signed-in Linux account and its access in this session. */
-export interface Auth {
-  username: string;
-  uid: number;
-  /** Member of an administrator group (sudo) when it signed in. */
-  can_administer: boolean;
-  /** Administrative access is on for this session. */
-  administrator: boolean;
-  permissions: string[];
-  csrf: string;
-}
-export interface AuthStatus {
-  authentication: "linux";
-  helper_available: boolean;
-}
+// Canonical API contract types (Operations, enums, core request/response DTOs)
+// are generated from `docs/openapi.json` via `scripts/generate-contracts.py`.
+export * from "./generated";
+import type {
+  PendingRollback,
+  ScheduledJobSpec,
+  SshConfigUpdate,
+} from "./generated";
+
 export interface Metrics {
   timestamp: number;
   hostname: string;
@@ -104,36 +98,6 @@ export interface FileList {
   entries: FileEntry[];
   truncated: boolean;
 }
-export interface AuditSinkStatus {
-  file_configured: boolean;
-  file_path: string | null;
-  syslog_enabled: boolean;
-  errors: number;
-  last_error: string | null;
-}
-export interface AuditVerification {
-  valid: boolean;
-  total_entries: number;
-  chained_entries: number;
-  legacy_entries: number;
-  head_hash: string | null;
-  pruned_anchor: string | null;
-  broken_at_id: number | null;
-  reason: string | null;
-  sink?: AuditSinkStatus;
-}
-export interface Settings {
-  sample_seconds: number;
-  retention_days: number;
-  version: string;
-  bind: string;
-  public_origin: string;
-  file_root: string;
-  secure_cookies: boolean;
-  trusted_proxies?: string[];
-  log_format?: "text" | "json";
-  audit_sink?: AuditSinkStatus;
-}
 export interface Audit {
   id: number;
   timestamp: number;
@@ -143,21 +107,6 @@ export interface Audit {
   outcome: string;
   prev_hash?: string | null;
   entry_hash?: string | null;
-}
-export interface OperationJob {
-  id: string;
-  actor: string;
-  permission: string;
-  operation: string;
-  target: string;
-  status: string;
-  code: string | null;
-  message: string | null;
-  created_at: number;
-  finished_at: number | null;
-  /** Package transactions: the transient systemd unit and its output. */
-  transaction?: string | null;
-  output?: string | null;
 }
 export interface LogEntry {
   timestamp: string;
@@ -185,143 +134,12 @@ export interface Capabilities {
 export type RecordValue = Record<string, JsonValue>;
 export type JsonValue =
   string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
-export type AclSubjectType = "user" | "group" | "mask" | "other";
-export interface AclEntry {
-  subject_type: AclSubjectType;
-  subject?: string | null;
-  read: boolean;
-  write: boolean;
-  execute: boolean;
-}
 export interface SshKeyEntry {
   key_type: string;
   preview: string;
   comment: string | null;
   line: string;
 }
-export type Operation =
-  | { operation: "create_user"; username: string }
-  | { operation: "lock_user"; username: string; locked: boolean }
-  | {
-      operation: "modify_user";
-      username: string;
-      shell?: string;
-      comment?: string;
-    }
-  | { operation: "set_user_expiry"; username: string; expire_date?: string }
-  | { operation: "delete_user"; username: string; remove_home: boolean }
-  | { operation: "set_password"; username: string; password: string }
-  | { operation: "list_ssh_keys"; username: string }
-  | { operation: "add_ssh_key"; username: string; public_key: string }
-  | { operation: "remove_ssh_key"; username: string; public_key: string }
-  | { operation: "set_administrator"; username: string; enabled: boolean }
-  | { operation: "create_group"; name: string }
-  | { operation: "rename_group"; name: string; new_name: string }
-  | { operation: "delete_group"; name: string }
-  | { operation: "group_member"; group: string; username: string; add: boolean }
-  | {
-      operation: "service";
-      name: string;
-      action: "start" | "stop" | "restart" | "reload" | "enable" | "disable";
-    }
-  | {
-      operation: "signal";
-      pid: number;
-      start_time: number;
-      signal: "terminate" | "kill" | "hangup";
-    }
-  | { operation: "chmod"; path: string; mode: number; recursive?: boolean }
-  | {
-      operation: "chown";
-      path: string;
-      uid: number;
-      gid: number;
-      recursive?: boolean;
-    }
-  | {
-      operation: "set_acl";
-      path: string;
-      entries: AclEntry[];
-      recursive?: boolean;
-    }
-  | {
-      operation: "packages";
-      action: PackageAction;
-      packages: string[];
-      /** Removals the administrator saw in the preview; nothing else may go. */
-      allow_removals: string[];
-    }
-  | {
-      operation: "set_package_hold";
-      package: string;
-      hold: boolean;
-    }
-  | {
-      operation: "configure_unattended_upgrades";
-      config: UnattendedUpgradesConfig;
-    }
-  | {
-      operation: "set_apt_source";
-      file: string;
-      enabled: boolean;
-    }
-  | {
-      operation: "storage_mount";
-      target: string;
-      action: StorageMountAction;
-    }
-  | {
-      operation: "firewall";
-      change: FirewallChange;
-      rollback_seconds?: number;
-    }
-  | {
-      operation: "ssh_config";
-      settings: SshConfigUpdate;
-      rollback_seconds?: number;
-    }
-  | {
-      operation: "network";
-      change: NetworkChange;
-      rollback_seconds?: number;
-    }
-  | {
-      operation: "network_profile";
-      profile: NetworkProfileSpec;
-      delete?: boolean;
-      rollback_seconds?: number;
-    }
-  | {
-      operation: "confirm_rollback";
-      domain: RollbackDomain;
-      id: string;
-    }
-  | {
-      operation: "revert_rollback";
-      domain: RollbackDomain;
-      id: string;
-    }
-  | {
-      operation: "docker_container";
-      container: string;
-      action: DockerAction;
-    }
-  | {
-      operation: "docker_logs";
-      container: string;
-      tail: number;
-    }
-  | {
-      operation: "scheduler_upsert";
-      job: ScheduledJobSpec;
-    }
-  | {
-      operation: "scheduler_action";
-      name: string;
-      action: SchedulerJobAction;
-    };
-export type DockerAction =
-  "start" | "stop" | "restart" | "pause" | "unpause" | "remove";
 export interface DockerContainer {
   id: string;
   short_id: string;
@@ -369,18 +187,6 @@ export interface DockerLogsResponse {
   output: string;
   truncated: boolean;
 }
-export type SchedulerJobAction = "enable" | "disable" | "run_now" | "delete";
-export interface ScheduledJobSpec {
-  name: string;
-  description: string;
-  user: string;
-  on_calendar: string;
-  command: string;
-  args: string[];
-  working_dir?: string | null;
-  persistent: boolean;
-  enabled: boolean;
-}
 export interface TimerEntry {
   name: string;
   description: string;
@@ -401,92 +207,6 @@ export interface SchedulerStatus {
   management: boolean;
   helper_available?: boolean;
 }
-export interface FileRevisionMeta {
-  id: number;
-  path: string;
-  sha256: string;
-  size: number;
-  actor: string;
-  action: string;
-  created_at: number;
-}
-export interface FileRevisionDetail extends FileRevisionMeta {
-  is_utf8: boolean;
-  content?: string | null;
-}
-export interface FileRevisionsResponse {
-  path?: string | null;
-  dir?: string | null;
-  revisions: FileRevisionMeta[];
-}
-export type RollbackDomain = "firewall" | "ssh" | "network" | "network_profile";
-export type PersistentNetworkBackend =
-  "netplan" | "systemd_networkd" | "ifupdown" | "network_manager" | "unknown";
-export interface NetworkProfileSpec {
-  interface: string;
-  dhcp4: boolean;
-  dhcp6: boolean;
-  addresses: string[];
-  gateway4?: string | null;
-  gateway6?: string | null;
-  nameservers: string[];
-  search_domains: string[];
-  mtu?: number | null;
-}
-export interface ManagedNetworkProfile {
-  interface: string;
-  backend: PersistentNetworkBackend;
-  file_path: string;
-  content: string;
-  spec?: NetworkProfileSpec | null;
-}
-export interface NetworkProfilesResponse {
-  backend: PersistentNetworkBackend;
-  writable_persistence: boolean;
-  unsupported_reason?: string | null;
-  managed_dir?: string | null;
-  profiles: ManagedNetworkProfile[];
-  management: boolean;
-  helper_available?: boolean;
-  reason?: string | null;
-  pending_rollback: PendingRollback | null;
-}
-export interface NetworkProfilePreview {
-  backend: PersistentNetworkBackend;
-  file_path: string;
-  rendered?: string | null;
-  previous?: string | null;
-  changed: boolean;
-  warnings: string[];
-  helper_available?: boolean;
-}
-export interface PendingRollback {
-  id: string;
-  domain: RollbackDomain;
-  summary: string;
-  created_at: number;
-  deadline: number;
-  timeout_seconds: number;
-}
-export type NetworkChange =
-  | { action: "set_link_state"; interface: string; up: boolean }
-  | { action: "set_mtu"; interface: string; mtu: number }
-  | { action: "add_address"; interface: string; cidr: string }
-  | { action: "delete_address"; interface: string; cidr: string }
-  | {
-      action: "add_route";
-      destination: string;
-      gateway?: string;
-      interface: string;
-      metric?: number;
-    }
-  | {
-      action: "delete_route";
-      destination: string;
-      gateway?: string;
-      interface: string;
-      metric?: number;
-    };
 export interface NetworkAddress {
   family: string;
   local: string;
@@ -539,30 +259,6 @@ export interface NetworkStatus {
   dns: NetworkDns;
   listeners: string;
 }
-export type FirewallRuleAction = "allow" | "deny" | "reject" | "limit";
-export type FirewallDirection = "in" | "out";
-export type FirewallProtocol = "any" | "tcp" | "udp";
-export type FirewallDefaultPolicy = "allow" | "deny" | "reject";
-export type FirewallLogging = "off" | "low" | "medium" | "high" | "full";
-export type FirewallChange =
-  | { action: "enable" }
-  | { action: "disable" }
-  | {
-      action: "set_defaults";
-      incoming: FirewallDefaultPolicy;
-      outgoing: FirewallDefaultPolicy;
-    }
-  | { action: "set_logging"; level: FirewallLogging }
-  | {
-      action: "add_rule";
-      rule_action: FirewallRuleAction;
-      direction: FirewallDirection;
-      port: string;
-      protocol: FirewallProtocol;
-      from?: string;
-      comment?: string;
-    }
-  | { action: "delete_rule"; number: number };
 export interface FirewallRule {
   number: number;
   to: string;
@@ -591,20 +287,6 @@ export interface FirewallStatus {
   helper_available?: boolean;
   reason?: string;
   pending_rollback: PendingRollback | null;
-}
-export type PermitRootLogin =
-  "yes" | "no" | "prohibit_password" | "forced_commands_only";
-export interface SshConfigUpdate {
-  port?: number | null;
-  permit_root_login?: PermitRootLogin | null;
-  password_authentication?: boolean | null;
-  pubkey_authentication?: boolean | null;
-  permit_empty_passwords?: boolean | null;
-  max_auth_tries?: number | null;
-  login_grace_time?: number | null;
-  x11_forwarding?: boolean | null;
-  allow_users?: string[] | null;
-  allow_groups?: string[] | null;
 }
 export interface EffectiveSshConfig {
   ports: number[];
@@ -639,8 +321,6 @@ export interface SshStatus {
   helper_available?: boolean;
   pending_rollback: PendingRollback | null;
 }
-export type PackageAction =
-  "refresh" | "upgrade" | "install" | "remove" | "purge" | "repair";
 export interface PackageUpdate {
   name: string;
   current: string;
@@ -691,33 +371,6 @@ export interface AptSourcesResponse {
   sources: AptSource[];
   management: boolean;
 }
-export type UnattendedOriginsMode = "security_only" | "all_updates";
-export interface UnattendedUpgradesConfig {
-  enabled: boolean;
-  origins_mode: UnattendedOriginsMode;
-  auto_reboot: boolean;
-  auto_reboot_time?: string | null;
-  remove_unused_dependencies: boolean;
-  remove_unused_kernel_packages: boolean;
-  autoclean_interval_days: number;
-}
-export interface PackageHoldsResponse {
-  holds: string[];
-  installed: boolean;
-  management: boolean;
-}
-export interface UnattendedUpgradesStatus {
-  installed: boolean;
-  enabled: boolean;
-  managed_file: string;
-  managed_exists: boolean;
-  config: UnattendedUpgradesConfig;
-  timer_active: boolean;
-  management: boolean;
-  reason?: string | null;
-  effective_summary?: string[];
-}
-export type StorageMountAction = "mount" | "unmount" | "remount_ro" | "fstrim";
 export interface BlockDevice {
   name: string;
   kname?: string;
@@ -780,11 +433,6 @@ export interface StorageStatus {
   smart: SmartHealth[];
   management: boolean;
   helper_available?: boolean;
-}
-export interface TerminalStatus {
-  enabled: boolean;
-  idle_seconds: number;
-  helper_available: boolean;
 }
 export interface BackupChange {
   key: string;

@@ -167,8 +167,15 @@ fn denied(code: &str, message: impl Into<String>) -> HelperResponse {
     }
 }
 
-fn validate_shell_and_home(account: &nss::Account) -> Result<(), &'static str> {
-    if !nss::REGULAR_UIDS.contains(&account.uid) || account.gid == 0 {
+fn validate_shell_and_home(account: &nss::Account, allow_root: bool) -> Result<(), &'static str> {
+    let is_root = account.uid == 0 && account.name == "root";
+    if is_root {
+        if !allow_root {
+            return Err(
+                "Root browser terminal is disabled in /etc/linuxpilot/helper.toml (set allow_root_terminal = true to opt in)",
+            );
+        }
+    } else if !nss::REGULAR_UIDS.contains(&account.uid) || account.gid == 0 {
         return Err("Terminal access is only permitted for regular non-root Linux accounts");
     }
     if account.shell.is_empty()
@@ -181,7 +188,7 @@ fn validate_shell_and_home(account: &nss::Account) -> Result<(), &'static str> {
     if account.home.is_empty()
         || !account.home.starts_with('/')
         || account.home == "/"
-        || account.home == "/root"
+        || (!is_root && account.home == "/root")
         || !Path::new(&account.home).is_dir()
     {
         return Err("Account does not have a valid home directory");
@@ -278,7 +285,10 @@ pub async fn serve(
             return;
         }
     };
-    if let Err(msg) = validate_shell_and_home(&account) {
+    if let Err(msg) = validate_shell_and_home(
+        &account,
+        policy.allow_root_login && policy.allow_root_terminal,
+    ) {
         write_response_and_close(stream, denied(codes::OPERATION_REJECTED, msg)).await;
         return;
     }
@@ -320,6 +330,11 @@ pub async fn serve(
     let slave_raw = slave_fd.as_raw_fd();
     let master_raw = master_fd.as_raw_fd();
 
+    let term_path = if uid == 0 {
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    } else {
+        "/usr/local/bin:/usr/bin:/bin"
+    };
     let mut cmd = Command::new(&account.shell);
     cmd.arg("-l")
         .current_dir(&account.home)
@@ -329,7 +344,7 @@ pub async fn serve(
         .env("USER", &account.name)
         .env("LOGNAME", &account.name)
         .env("SHELL", &account.shell)
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("PATH", term_path)
         .env("LANG", "C.UTF-8")
         .kill_on_drop(true);
 
@@ -595,7 +610,10 @@ mod tests {
             home: "/root".into(),
             shell: "/bin/bash".into(),
         };
-        assert!(validate_shell_and_home(&root_acc).is_err());
+        assert!(validate_shell_and_home(&root_acc, false).is_err());
+        if Path::new("/root").is_dir() && Path::new("/bin/bash").is_file() {
+            assert!(validate_shell_and_home(&root_acc, true).is_ok());
+        }
 
         let sys_acc = nss::Account {
             name: "daemon".into(),
@@ -604,7 +622,8 @@ mod tests {
             home: "/usr/sbin".into(),
             shell: "/bin/sh".into(),
         };
-        assert!(validate_shell_and_home(&sys_acc).is_err());
+        assert!(validate_shell_and_home(&sys_acc, false).is_err());
+        assert!(validate_shell_and_home(&sys_acc, true).is_err());
 
         let bad_shell = nss::Account {
             name: "alice".into(),
@@ -613,7 +632,7 @@ mod tests {
             home: "/tmp".into(),
             shell: "/nonexistent/shell".into(),
         };
-        assert!(validate_shell_and_home(&bad_shell).is_err());
+        assert!(validate_shell_and_home(&bad_shell, false).is_err());
 
         let nologin = nss::Account {
             name: "alice".into(),
@@ -622,7 +641,7 @@ mod tests {
             home: "/tmp".into(),
             shell: "/usr/sbin/nologin".into(),
         };
-        assert!(validate_shell_and_home(&nologin).is_err());
+        assert!(validate_shell_and_home(&nologin, false).is_err());
     }
 
     #[test]

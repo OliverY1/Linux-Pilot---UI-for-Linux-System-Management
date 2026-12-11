@@ -133,9 +133,11 @@ const VIEWS: [ViewMode, string, typeof List][] = [
  * relative to the configured file root and confined by the server.
  */
 export function Files({ permissions = false }: { permissions?: boolean }) {
+  const { auth } = useSession();
+  const isRoot = auth.uid === 0;
   const [prefs, setPrefs] = usePreferences();
   const [scope, setScope] = useState<FileScope>(
-    permissions ? "managed" : "home",
+    permissions || isRoot ? "managed" : "home",
   );
   const [dir, setDir] = useState(ROOT),
     [back, setBack] = useState<string[]>([]),
@@ -184,7 +186,6 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
     typeahead = useRef({ text: "", at: 0 }),
     dragDepth = useRef(0);
   const client = useQueryClient(),
-    { auth } = useSession(),
     { notify } = useActions(),
     owners = useOwners(),
     canWrite = useAllowed("files.write"),
@@ -1362,6 +1363,12 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
           <h3>Places</h3>
           <button
             type="button"
+            disabled={isRoot}
+            title={
+              isRoot
+                ? "Home folder browsing is restricted to regular non-root accounts; use Managed files when signed in as root."
+                : undefined
+            }
             aria-current={
               scope === "home" && dir === ROOT ? "location" : undefined
             }

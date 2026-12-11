@@ -14,7 +14,9 @@ People sign in with Linux accounts, as with cockpit. The API never reads
 `/etc/shadow` and never checks a password itself: it passes the name and password
 to the privileged helper, which first checks that the account may use LinuxPilot
 (a local or NSS account with UID 1000–65533, a login shell listed in `/etc/shells`
-that is not `nologin` or `false`, not root and not in `disallowed_users`) and
+that is not `nologin` or `false`, not in `disallowed_users`, and not `root`
+unless `allow_root_login = true` is explicitly configured in `/etc/linuxpilot/helper.toml`
+for root-only hosts; non-root system accounts UID 1–999 are always refused) and
 then runs the `linuxpilot` PAM service (`auth` and
 `account`) in a short-lived child process, like cockpit-session. The child has a
 20-second deadline and answers exactly one hidden prompt with the password.
@@ -159,22 +161,25 @@ rollback so an administrator cannot permanently lock themselves out:
 - Persistent network profile authoring (`network_profile`, `network.manage`,
   gated by `network_management = true`) writes or deletes **only**
   LinuxPilot-owned drop-ins (`99-linuxpilot-<iface>.*`) under `/etc/netplan`
-  (`0600`), `/etc/systemd/network` (`0644`), or `/etc/network/interfaces.d`
-  (`0644`) using `O_NOFOLLOW` atomic writes, never modifying existing vendor or
-  cloud-init files or `/etc/network/interfaces`. Interface names reject `lo`,
-  `all`, `default`, and `..` (and `ifupdown` rejects `.` in interface names
-  because `run-parts` ignores dotted filenames, as well as interfaces already
-  defined in `/etc/network/interfaces`). Because `linuxpilot-helper.service` runs
-  under `NoNewPrivileges=true` and `RestrictAddressFamilies=AF_UNIX AF_NETLINK`,
-  live validation (`netplan generate`) and apply/restore commands (`netplan apply`,
-  `networkctl reload`/`reconfigure`, `ifreload -a`/`ifdown`+`ifup`) execute in
-  short-lived transient root units via `/usr/bin/systemd-run --wait --pipe --quiet`
-  in both `apply()` and `restore()`. Failed validation or apply immediately
-  restores the previous drop-in without arming a timer; successful apply arms
+  (`0600`), `/etc/systemd/network` (`0644`), `/etc/network/interfaces.d`
+  (`0644`), or `/etc/NetworkManager/system-connections` (`0600`, deterministic
+  RFC 4122 UUIDv5, `autoconnect-priority=99`) using `O_NOFOLLOW` atomic writes,
+  never modifying existing vendor or cloud-init files or
+  `/etc/network/interfaces`. Interface names reject `lo`, `all`, `default`, and
+  `..` (and `ifupdown` rejects `.` in interface names because `run-parts`
+  ignores dotted filenames, as well as interfaces already defined in
+  `/etc/network/interfaces`). Because `linuxpilot-helper.service` runs under
+  `NoNewPrivileges=true` and `RestrictAddressFamilies=AF_UNIX AF_NETLINK`, live
+  validation (`netplan generate`) and apply/restore commands (`netplan apply`,
+  `networkctl reload`/`reconfigure`, `ifreload -a`/`ifdown`+`ifup`,
+  `nmcli connection load`/`up`/`down`/`reload`) execute in short-lived transient
+  root units via `/usr/bin/systemd-run --wait --pipe --quiet` in both `apply()`
+  and `restore()`. Failed validation or apply immediately restores the previous
+  drop-in without arming a timer; successful apply arms
   `RollbackDomain::NetworkProfile` (`linuxpilot-rollback-network-profile.timer`),
   whose `restore()` re-validates `valid_network_interface` and enforces exact
-  equality with `expected_dropin_path(backend, interface)`. NetworkManager and
-  unknown backends remain read-only.
+  equality with `expected_dropin_path(backend, interface)`. Unknown backends
+  remain read-only.
 - The helper unit includes `CAP_NET_ADMIN` and `CAP_NET_RAW` for UFW netfilter
   inspection and rule changes over `AF_NETLINK` (`iptables-nft`, default on
   Debian 12/13 and Ubuntu 22.04/24.04). Servers switched to `iptables-legacy`
@@ -331,7 +336,9 @@ verification remain outstanding.
 - The helper allocates a native POSIX PTY and permanently drops privileges
   pre-exec (`setgroups` + `setgid` + `setuid` + `setsid` + `TIOCSCTTY`) strictly
   to the signed-in regular Linux account (UID 1000–65533, valid `/etc/shells`
-  login shell, valid non-root home directory; never `root`).
+  login shell, valid non-root home directory). `root` browser terminal sessions
+  are disabled by default and require both `allow_root_login = true` and the
+  separate `allow_root_terminal = true` opt-in in `/etc/linuxpilot/helper.toml`.
 - Sessions inherit `linuxpilot-helper.service` sandboxing (`NoNewPrivileges=true`
   prevents `sudo`/setuid escalation from the browser shell, and
   `RestrictAddressFamilies=AF_UNIX AF_NETLINK` blocks outbound IP sockets unless

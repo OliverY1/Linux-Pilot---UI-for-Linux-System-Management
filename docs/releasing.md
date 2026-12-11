@@ -47,6 +47,15 @@ versioned migrations during startup. A migration failure prevents startup.
 Running services are restarted by package hooks; inspect journal errors after
 upgrade and review the helper policy's `services` list.
 
+### Upgrading from 0.15.0 to 0.16.0
+
+0.16.0 completes persistent NetworkManager profile authoring, adds deterministic OpenAPI/TypeScript contract generation, and introduces opt-in root sign-in for root-only hosts:
+
+- No SQLite migration is required (`0007` remains the latest schema).
+- Persistent network profiles now support **NetworkManager** (`/etc/NetworkManager/system-connections/99-linuxpilot-<iface>.nmconnection`, mode `0600`, deterministic RFC 4122 UUIDv5, `autoconnect-priority=99`, applied/rolled back via `systemd-run` + `nmcli`), giving full persistent networking across `netplan`, `systemd-networkd`, `ifupdown`, and `NetworkManager` (including Raspberry Pi OS Bookworm+).
+- `backend/src/modules/openapi.rs` now publishes complete component schemas (`oneOf` typed `Operation` union and core DTOs) exported to `docs/openapi.json` and compiled to `frontend/src/types/generated.ts` by `scripts/generate-contracts.py` (drift-checked in CI and `tests/test_contracts.py`).
+- Adds opt-in `allow_root_login = false` and independent `allow_root_terminal = false` flags in `/etc/linuxpilot/helper.toml` (both disabled by default). Enabling `allow_root_login = true` permits PAM sign-in as `root` with administrative access on root-only hosts while keeping `home`-scope File Manager restricted, root browser terminal off unless `allow_root_terminal = true`, and displaying a Security-page warning.
+
 ### Upgrading from 0.14.0 to 0.15.0
 
 0.15.0 hardens daemon lifecycle, memory hygiene, and reverse-proxy readiness:

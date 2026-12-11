@@ -265,16 +265,13 @@ fn offline_network_profiles() -> Value {
         PersistentNetworkBackend::Netplan => (Some("/etc/netplan"), None),
         PersistentNetworkBackend::SystemdNetworkd => (Some("/etc/systemd/network"), None),
         PersistentNetworkBackend::Ifupdown => (Some("/etc/network/interfaces.d"), None),
-        PersistentNetworkBackend::NetworkManager => (
-            None,
-            Some(
-                "Persistent drop-in authoring currently supports netplan, systemd-networkd, and ifupdown; NetworkManager hosts are read-only for persistent profiles.",
-            ),
-        ),
+        PersistentNetworkBackend::NetworkManager => {
+            (Some("/etc/NetworkManager/system-connections"), None)
+        }
         PersistentNetworkBackend::Unknown => (
             None,
             Some(
-                "No supported persistent network backend (netplan, systemd-networkd, or ifupdown) was detected on this host.",
+                "No supported persistent network backend (netplan, systemd-networkd, ifupdown, or NetworkManager) was detected on this host.",
             ),
         ),
     };
@@ -291,6 +288,7 @@ fn offline_network_profiles() -> Value {
                 PersistentNetworkBackend::Netplan => rest.strip_suffix(".yaml"),
                 PersistentNetworkBackend::SystemdNetworkd => rest.strip_suffix(".network"),
                 PersistentNetworkBackend::Ifupdown if !rest.contains('.') => Some(rest),
+                PersistentNetworkBackend::NetworkManager => rest.strip_suffix(".nmconnection"),
                 _ => None,
             };
             let Some(iface) = iface.filter(|i| valid_network_interface(i)) else {
@@ -459,16 +457,40 @@ pub async fn terminal_status(State(s): State<AppState>, a: Auth) -> ApiResult<Js
     match helper::call(&s, HelperRequest::Status).await {
         Ok(resp) => {
             let d = resp.data.unwrap_or_else(|| json!({}));
+            let terminal_enabled = d["terminal_enabled"].as_bool().unwrap_or(false);
+            let allow_root_terminal = d["allow_root_login"].as_bool().unwrap_or(false)
+                && d["allow_root_terminal"].as_bool().unwrap_or(false);
+            let (enabled, reason) = if !terminal_enabled {
+                (
+                    false,
+                    Some(
+                        "Browser terminal access is disabled on this server (terminal_enabled = false in /etc/linuxpilot/helper.toml).",
+                    ),
+                )
+            } else if a.uid == 0 && !allow_root_terminal {
+                (
+                    false,
+                    Some(
+                        "Root browser terminal is disabled by default. Set allow_root_terminal = true in /etc/linuxpilot/helper.toml to opt in, or sign in as a regular sudo user.",
+                    ),
+                )
+            } else {
+                (true, None)
+            };
             Ok(Json(json!({
-                "enabled": d["terminal_enabled"].as_bool().unwrap_or(false),
+                "enabled": enabled,
                 "idle_seconds": d["terminal_idle_seconds"].as_u64().unwrap_or(900),
                 "helper_available": true,
+                "allow_root_terminal": allow_root_terminal,
+                "reason": reason,
             })))
         }
         Err(e) if e.1 == "helper_unavailable" => Ok(Json(json!({
             "enabled": false,
             "idle_seconds": 900,
             "helper_available": false,
+            "allow_root_terminal": false,
+            "reason": Value::Null,
         }))),
         Err(e) => Err(e),
     }
@@ -603,11 +625,44 @@ pub async fn security(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Valu
         .flatten()
         .filter(|u| u["uid"] == 0)
         .collect::<Vec<_>>();
-    let findings = vec![
+    let helper_status = helper::call(&s, HelperRequest::Status)
+        .await
+        .ok()
+        .and_then(|r| r.data);
+    let allow_root_login = helper_status
+        .as_ref()
+        .and_then(|d| d["allow_root_login"].as_bool())
+        .unwrap_or(false);
+    let allow_root_terminal = allow_root_login
+        && helper_status
+            .as_ref()
+            .and_then(|d| d["allow_root_terminal"].as_bool())
+            .unwrap_or(false);
+    let mut findings = vec![
         json!({"title":"Keep access private","reason":"LinuxPilot manages host resources. Use loopback binding with a TLS reverse proxy or VPN.","level":"guidance"}),
         json!({"title":"Administrators are sudo members","reason":"Members of the administrator group (sudo on Debian) can turn on administrative access with their password. Review who belongs to it; LinuxPilot administrators are root-equivalent.","level":"guidance"}),
         json!({"title":"Journal scope is limited","reason":"Failed login counts are not reported when the OS identity cannot read the authentication journal.","level":"information"}),
     ];
+    if allow_root_login {
+        findings.insert(
+            0,
+            json!({
+                "title": "Direct root sign-in is enabled",
+                "reason": "allow_root_login = true is set in /etc/linuxpilot/helper.toml. Protect root with TOTP two-factor authentication, keep LinuxPilot on a private tunnel or TLS reverse proxy, and prefer a regular sudo user for routine administration.",
+                "level": "warning"
+            }),
+        );
+    }
+    if allow_root_terminal {
+        findings.insert(
+            1,
+            json!({
+                "title": "Root browser terminal is enabled",
+                "reason": "allow_root_terminal = true allows UID 0 interactive shell sessions over /ws/terminal. Disable it in /etc/linuxpilot/helper.toml if only typed web administration is needed.",
+                "level": "warning"
+            }),
+        );
+    }
     let audit_visible = a.permissions.iter().any(|p| p == "audit.read");
     let audit_integrity = if audit_visible {
         database::verify_audit_chain(&s.db).await.ok()
@@ -624,6 +679,8 @@ pub async fn security(State(s): State<AppState>, a: Auth) -> ApiResult<Json<Valu
         "uid_zero_accounts": accounts,
         "secure_cookies": s.config.secure_cookies,
         "public_origin": s.config.public_origin,
+        "allow_root_login": allow_root_login,
+        "allow_root_terminal": allow_root_terminal,
         "audit_visible": audit_visible,
         "audit_integrity": audit_integrity,
         "audit_sink": audit_sink,

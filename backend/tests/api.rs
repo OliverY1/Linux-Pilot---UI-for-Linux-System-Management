@@ -2933,7 +2933,40 @@ async fn openapi_spec_includes_new_routes_operations_and_version() {
         .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(doc["info"]["version"], "0.15.0");
+    assert_eq!(doc["info"]["version"], "0.16.0");
+
+    // Previewing a NetworkManager persistent profile succeeds offline and targets .nmconnection.
+    let (nm_st, nm_prev) = f
+        .call(
+            "POST",
+            "/network/profiles/preview",
+            Some(&viewer),
+            json!({
+                "backend": "network_manager",
+                "delete": false,
+                "profile": {
+                    "interface": "eth0",
+                    "dhcp4": true,
+                    "dhcp6": false,
+                    "addresses": [],
+                    "nameservers": [],
+                    "search_domains": []
+                }
+            }),
+        )
+        .await;
+    assert_eq!(nm_st, StatusCode::OK);
+    assert_eq!(nm_prev["backend"], "network_manager");
+    assert_eq!(
+        nm_prev["file_path"],
+        "/etc/NetworkManager/system-connections/99-linuxpilot-eth0.nmconnection"
+    );
+    assert!(
+        nm_prev["rendered"]
+            .as_str()
+            .unwrap()
+            .contains("interface-name=eth0")
+    );
 
     let paths = doc["paths"].as_object().unwrap();
     for required in [

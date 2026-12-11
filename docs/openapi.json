@@ -1,0 +1,3888 @@
+{
+  "components": {
+    "responses": {
+      "Error": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorEnvelope"
+            }
+          }
+        },
+        "description": "Structured API error envelope"
+      }
+    },
+    "schemas": {
+      "AclEntry": {
+        "properties": {
+          "execute": {
+            "type": "boolean"
+          },
+          "read": {
+            "type": "boolean"
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject_type": {
+            "$ref": "#/components/schemas/AclSubjectType"
+          },
+          "write": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "subject_type",
+          "read",
+          "write",
+          "execute"
+        ],
+        "type": "object"
+      },
+      "AclSubjectType": {
+        "enum": [
+          "user",
+          "group",
+          "mask",
+          "other"
+        ],
+        "type": "string"
+      },
+      "AuditSinkStatus": {
+        "properties": {
+          "errors": {
+            "type": "integer"
+          },
+          "file_configured": {
+            "type": "boolean"
+          },
+          "file_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "syslog_enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "file_configured",
+          "file_path",
+          "syslog_enabled",
+          "errors",
+          "last_error"
+        ],
+        "type": "object"
+      },
+      "AuditVerification": {
+        "properties": {
+          "broken_at_id": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "chained_entries": {
+            "type": "integer"
+          },
+          "head_hash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "legacy_entries": {
+            "type": "integer"
+          },
+          "pruned_anchor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sink": {
+            "$ref": "#/components/schemas/AuditSinkStatus"
+          },
+          "total_entries": {
+            "type": "integer"
+          },
+          "valid": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "valid",
+          "total_entries",
+          "chained_entries",
+          "legacy_entries",
+          "head_hash",
+          "pruned_anchor",
+          "broken_at_id",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "Auth": {
+        "properties": {
+          "administrator": {
+            "type": "boolean"
+          },
+          "can_administer": {
+            "type": "boolean"
+          },
+          "csrf": {
+            "type": "string"
+          },
+          "permissions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "uid": {
+            "type": "integer"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "uid",
+          "can_administer",
+          "administrator",
+          "permissions",
+          "csrf"
+        ],
+        "type": "object"
+      },
+      "AuthStatus": {
+        "properties": {
+          "authentication": {
+            "const": "linux"
+          },
+          "helper_available": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "authentication",
+          "helper_available"
+        ],
+        "type": "object"
+      },
+      "BackupBundle": {
+        "properties": {
+          "authentication": {
+            "type": "string"
+          },
+          "configuration": {
+            "type": "object"
+          },
+          "exported_at": {
+            "type": "integer"
+          },
+          "helper_policy": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "note": {
+            "type": "string"
+          },
+          "preferences": {
+            "$ref": "#/components/schemas/SettingsPreferences"
+          },
+          "schema_version": {
+            "enum": [
+              1,
+              2
+            ],
+            "type": "integer"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "BackupValidationResult": {
+        "properties": {
+          "changes": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "restorable_keys": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "valid": {
+            "type": "boolean"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "valid",
+          "changes",
+          "warnings",
+          "restorable_keys"
+        ],
+        "type": "object"
+      },
+      "DockerAction": {
+        "enum": [
+          "start",
+          "stop",
+          "restart",
+          "pause",
+          "unpause",
+          "remove"
+        ],
+        "type": "string"
+      },
+      "ErrorEnvelope": {
+        "properties": {
+          "error": {
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "FileRevisionDetail": {
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "string"
+          },
+          "content": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "integer"
+          },
+          "id": {
+            "type": "integer"
+          },
+          "is_utf8": {
+            "type": "boolean"
+          },
+          "path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "path",
+          "sha256",
+          "size",
+          "actor",
+          "action",
+          "created_at",
+          "is_utf8"
+        ],
+        "type": "object"
+      },
+      "FileRevisionMeta": {
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "integer"
+          },
+          "id": {
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "path",
+          "sha256",
+          "size",
+          "actor",
+          "action",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "FileRevisionsResponse": {
+        "properties": {
+          "dir": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revisions": {
+            "items": {
+              "$ref": "#/components/schemas/FileRevisionMeta"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "revisions"
+        ],
+        "type": "object"
+      },
+      "FirewallChange": {
+        "oneOf": [
+          {
+            "properties": {
+              "action": {
+                "const": "enable"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "action": {
+                "const": "disable"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "action": {
+                "const": "set_defaults"
+              },
+              "incoming": {
+                "$ref": "#/components/schemas/FirewallDefaultPolicy"
+              },
+              "outgoing": {
+                "$ref": "#/components/schemas/FirewallDefaultPolicy"
+              }
+            },
+            "required": [
+              "action",
+              "incoming",
+              "outgoing"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "action": {
+                "const": "set_logging"
+              },
+              "level": {
+                "$ref": "#/components/schemas/FirewallLogging"
+              }
+            },
+            "required": [
+              "action",
+              "level"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "action": {
+                "const": "add_rule"
+              },
+              "comment": {
+                "type": "string"
+              },
+              "direction": {
+                "$ref": "#/components/schemas/FirewallDirection"
+              },
+              "from": {
+                "type": "string"
+              },
+              "port": {
+                "type": "string"
+              },
+              "protocol": {
+                "$ref": "#/components/schemas/FirewallProtocol"
+              },
+              "rule_action": {
+                "$ref": "#/components/schemas/FirewallRuleAction"
+              }
+            },
+            "required": [
+              "action",
+              "rule_action",
+              "direction",
+              "port",
+              "protocol"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "action": {
+                "const": "delete_rule"
+              },
+              "number": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "action",
+              "number"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "FirewallDefaultPolicy": {
+        "enum": [
+          "allow",
+          "deny",
+          "reject"
+        ],
+        "type": "string"
+      },
+      "FirewallDirection": {
+        "enum": [
+          "in",
+          "out"
+        ],
+        "type": "string"
+      },
+      "FirewallLogging": {
+        "enum": [
+          "off",
+          "low",
+          "medium",
+          "high",
+          "full"
+        ],
+        "type": "string"
+      },
+      "FirewallProtocol": {
+        "enum": [
+          "any",
+          "tcp",
+          "udp"
+        ],
+        "type": "string"
+      },
+      "FirewallRuleAction": {
+        "enum": [
+          "allow",
+          "deny",
+          "reject",
+          "limit"
+        ],
+        "type": "string"
+      },
+      "HealthzResponse": {
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "version"
+        ],
+        "type": "object"
+      },
+      "ManagedNetworkProfile": {
+        "properties": {
+          "backend": {
+            "$ref": "#/components/schemas/PersistentNetworkBackend"
+          },
+          "content": {
+            "type": "string"
+          },
+          "file_path": {
+            "type": "string"
+          },
+          "interface": {
+            "type": "string"
+          },
+          "spec": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NetworkProfileSpec"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "interface",
+          "backend",
+          "file_path",
+          "content"
+        ],
+        "type": "object"
+      },
+      "NetworkChange": {
+        "oneOf": [
+          {
+            "properties": {
+              "action": {
+                "const": "set_link_state"
+              },
+              "interface": {
+                "type": "string"
+              },
+              "up": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "action",
+              "interface",
+              "up"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "action": {
+                "const": "set_mtu"
+              },
+              "interface": {
+                "type": "string"
+              },
+              "mtu": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "action",
+              "interface",
+              "mtu"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "action": {
+                "const": "add_address"
+              },
+              "cidr": {
+                "type": "string"
+              },
+              "interface": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "action",
+              "interface",
+              "cidr"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "action": {
+                "const": "delete_address"
+              },
+              "cidr": {
+                "type": "string"
+              },
+              "interface": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "action",
+              "interface",
+              "cidr"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "action": {
+                "const": "add_route"
+              },
+              "destination": {
+                "type": "string"
+              },
+              "gateway": {
+                "type": "string"
+              },
+              "interface": {
+                "type": "string"
+              },
+              "metric": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "action",
+              "destination",
+              "interface"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "action": {
+                "const": "delete_route"
+              },
+              "destination": {
+                "type": "string"
+              },
+              "gateway": {
+                "type": "string"
+              },
+              "interface": {
+                "type": "string"
+              },
+              "metric": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "action",
+              "destination",
+              "interface"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "NetworkProfilePreview": {
+        "properties": {
+          "backend": {
+            "$ref": "#/components/schemas/PersistentNetworkBackend"
+          },
+          "changed": {
+            "type": "boolean"
+          },
+          "file_path": {
+            "type": "string"
+          },
+          "helper_available": {
+            "type": "boolean"
+          },
+          "previous": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rendered": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "backend",
+          "file_path",
+          "changed",
+          "warnings"
+        ],
+        "type": "object"
+      },
+      "NetworkProfileSpec": {
+        "properties": {
+          "addresses": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "dhcp4": {
+            "type": "boolean"
+          },
+          "dhcp6": {
+            "type": "boolean"
+          },
+          "gateway4": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "gateway6": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "interface": {
+            "type": "string"
+          },
+          "mtu": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "nameservers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "search_domains": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "interface",
+          "dhcp4",
+          "dhcp6",
+          "addresses",
+          "nameservers",
+          "search_domains"
+        ],
+        "type": "object"
+      },
+      "NetworkProfilesResponse": {
+        "properties": {
+          "backend": {
+            "$ref": "#/components/schemas/PersistentNetworkBackend"
+          },
+          "helper_available": {
+            "type": "boolean"
+          },
+          "managed_dir": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "management": {
+            "type": "boolean"
+          },
+          "pending_rollback": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PendingRollback"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "profiles": {
+            "items": {
+              "$ref": "#/components/schemas/ManagedNetworkProfile"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unsupported_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "writable_persistence": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "backend",
+          "writable_persistence",
+          "profiles",
+          "management",
+          "pending_rollback"
+        ],
+        "type": "object"
+      },
+      "Operation": {
+        "discriminator": {
+          "propertyName": "operation"
+        },
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "operation": {
+                "const": "create_user"
+              },
+              "username": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation",
+              "username"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "locked": {
+                "type": "boolean"
+              },
+              "operation": {
+                "const": "lock_user"
+              },
+              "username": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation",
+              "username",
+              "locked"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "comment": {
+                "type": "string"
+              },
+              "operation": {
+                "const": "modify_user"
+              },
+              "shell": {
+                "type": "string"
+              },
+              "username": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation",
+              "username"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "expire_date": {
+                "type": "string"
+              },
+              "operation": {
+                "const": "set_user_expiry"
+              },
+              "username": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation",
+              "username"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "operation": {
+                "const": "delete_user"
+              },
+              "remove_home": {
+                "type": "boolean"
+              },
+              "username": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation",
+              "username",
+              "remove_home"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "operation": {
+                "const": "set_password"
+              },
+              "password": {
+                "type": "string"
+              },
+              "username": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation",
+              "username",
+              "password"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "operation": {
+                "const": "list_ssh_keys"
+              },
+              "username": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation",
+              "username"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "operation": {
+                "const": "add_ssh_key"
+              },
+              "public_key": {
+                "type": "string"
+              },
+              "username": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation",
+              "username",
+              "public_key"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "operation": {
+                "const": "remove_ssh_key"
+              },
+              "public_key": {
+                "type": "string"
+              },
+              "username": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation",
+              "username",
+              "public_key"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "operation": {
+                "const": "set_administrator"
+              },
+              "username": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation",
+              "username",
+              "enabled"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "operation": {
+                "const": "create_group"
+              }
+            },
+            "required": [
+              "operation",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "new_name": {
+                "type": "string"
+              },
+              "operation": {
+                "const": "rename_group"
+              }
+            },
+            "required": [
+              "operation",
+              "name",
+              "new_name"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "operation": {
+                "const": "delete_group"
+              }
+            },
+            "required": [
+              "operation",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "add": {
+                "type": "boolean"
+              },
+              "group": {
+                "type": "string"
+              },
+              "operation": {
+                "const": "group_member"
+              },
+              "username": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation",
+              "group",
+              "username",
+              "add"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/components/schemas/ServiceAction"
+              },
+              "name": {
+                "type": "string"
+              },
+              "operation": {
+                "const": "service"
+              }
+            },
+            "required": [
+              "operation",
+              "name",
+              "action"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "operation": {
+                "const": "signal"
+              },
+              "pid": {
+                "type": "integer"
+              },
+              "signal": {
+                "$ref": "#/components/schemas/ProcessSignal"
+              },
+              "start_time": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "operation",
+              "pid",
+              "start_time",
+              "signal"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "mode": {
+                "type": "integer"
+              },
+              "operation": {
+                "const": "chmod"
+              },
+              "path": {
+                "type": "string"
+              },
+              "recursive": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "operation",
+              "path",
+              "mode"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "gid": {
+                "type": "integer"
+              },
+              "operation": {
+                "const": "chown"
+              },
+              "path": {
+                "type": "string"
+              },
+              "recursive": {
+                "type": "boolean"
+              },
+              "uid": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "operation",
+              "path",
+              "uid",
+              "gid"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "entries": {
+                "items": {
+                  "$ref": "#/components/schemas/AclEntry"
+                },
+                "type": "array"
+              },
+              "operation": {
+                "const": "set_acl"
+              },
+              "path": {
+                "type": "string"
+              },
+              "recursive": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "operation",
+              "path",
+              "entries"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/components/schemas/PackageAction"
+              },
+              "allow_removals": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "operation": {
+                "const": "packages"
+              },
+              "packages": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "operation",
+              "action",
+              "packages",
+              "allow_removals"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "hold": {
+                "type": "boolean"
+              },
+              "operation": {
+                "const": "set_package_hold"
+              },
+              "package": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation",
+              "package",
+              "hold"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "config": {
+                "$ref": "#/components/schemas/UnattendedUpgradesConfig"
+              },
+              "operation": {
+                "const": "configure_unattended_upgrades"
+              }
+            },
+            "required": [
+              "operation",
+              "config"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "file": {
+                "type": "string"
+              },
+              "operation": {
+                "const": "set_apt_source"
+              }
+            },
+            "required": [
+              "operation",
+              "file",
+              "enabled"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/components/schemas/StorageMountAction"
+              },
+              "operation": {
+                "const": "storage_mount"
+              },
+              "target": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation",
+              "target",
+              "action"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "change": {
+                "$ref": "#/components/schemas/FirewallChange"
+              },
+              "operation": {
+                "const": "firewall"
+              },
+              "rollback_seconds": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "operation",
+              "change"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "operation": {
+                "const": "ssh_config"
+              },
+              "rollback_seconds": {
+                "type": "integer"
+              },
+              "settings": {
+                "$ref": "#/components/schemas/SshConfigUpdate"
+              }
+            },
+            "required": [
+              "operation",
+              "settings"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "change": {
+                "$ref": "#/components/schemas/NetworkChange"
+              },
+              "operation": {
+                "const": "network"
+              },
+              "rollback_seconds": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "operation",
+              "change"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "delete": {
+                "type": "boolean"
+              },
+              "operation": {
+                "const": "network_profile"
+              },
+              "profile": {
+                "$ref": "#/components/schemas/NetworkProfileSpec"
+              },
+              "rollback_seconds": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "operation",
+              "profile"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "domain": {
+                "$ref": "#/components/schemas/RollbackDomain"
+              },
+              "id": {
+                "type": "string"
+              },
+              "operation": {
+                "const": "confirm_rollback"
+              }
+            },
+            "required": [
+              "operation",
+              "domain",
+              "id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "domain": {
+                "$ref": "#/components/schemas/RollbackDomain"
+              },
+              "id": {
+                "type": "string"
+              },
+              "operation": {
+                "const": "revert_rollback"
+              }
+            },
+            "required": [
+              "operation",
+              "domain",
+              "id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/components/schemas/DockerAction"
+              },
+              "container": {
+                "type": "string"
+              },
+              "operation": {
+                "const": "docker_container"
+              }
+            },
+            "required": [
+              "operation",
+              "container",
+              "action"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "container": {
+                "type": "string"
+              },
+              "operation": {
+                "const": "docker_logs"
+              },
+              "tail": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "operation",
+              "container",
+              "tail"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "job": {
+                "$ref": "#/components/schemas/ScheduledJobSpec"
+              },
+              "operation": {
+                "const": "scheduler_upsert"
+              }
+            },
+            "required": [
+              "operation",
+              "job"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/components/schemas/SchedulerJobAction"
+              },
+              "name": {
+                "type": "string"
+              },
+              "operation": {
+                "const": "scheduler_action"
+              }
+            },
+            "required": [
+              "operation",
+              "name",
+              "action"
+            ],
+            "type": "object"
+          }
+        ],
+        "properties": {
+          "operation": {
+            "enum": [
+              "create_user",
+              "lock_user",
+              "modify_user",
+              "set_user_expiry",
+              "delete_user",
+              "set_password",
+              "list_ssh_keys",
+              "add_ssh_key",
+              "remove_ssh_key",
+              "set_administrator",
+              "create_group",
+              "rename_group",
+              "delete_group",
+              "group_member",
+              "service",
+              "signal",
+              "chmod",
+              "chown",
+              "set_acl",
+              "packages",
+              "set_package_hold",
+              "configure_unattended_upgrades",
+              "set_apt_source",
+              "storage_mount",
+              "firewall",
+              "ssh_config",
+              "network",
+              "network_profile",
+              "confirm_rollback",
+              "revert_rollback",
+              "docker_container",
+              "docker_logs",
+              "scheduler_upsert",
+              "scheduler_action"
+            ],
+            "type": "string"
+          },
+          "recursive": {
+            "description": "Applies confined chmod, chown, or set_acl operations recursively to contained files and subdirectories.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "operation"
+        ],
+        "type": "object"
+      },
+      "OperationJob": {
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "integer"
+          },
+          "finished_at": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "operation": {
+            "type": "string"
+          },
+          "output": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "permission": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "transaction": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "actor",
+          "permission",
+          "operation",
+          "target",
+          "status",
+          "code",
+          "message",
+          "created_at",
+          "finished_at"
+        ],
+        "type": "object"
+      },
+      "OperationRequest": {
+        "properties": {
+          "confirmed": {
+            "type": "boolean"
+          },
+          "operation": {
+            "$ref": "#/components/schemas/Operation"
+          }
+        },
+        "required": [
+          "operation",
+          "confirmed"
+        ],
+        "type": "object"
+      },
+      "PackageAction": {
+        "enum": [
+          "refresh",
+          "upgrade",
+          "install",
+          "remove",
+          "purge",
+          "repair"
+        ],
+        "type": "string"
+      },
+      "PackageHoldsResponse": {
+        "properties": {
+          "holds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "installed": {
+            "type": "boolean"
+          },
+          "management": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "holds",
+          "installed",
+          "management"
+        ],
+        "type": "object"
+      },
+      "PendingRollback": {
+        "properties": {
+          "created_at": {
+            "type": "integer"
+          },
+          "deadline": {
+            "type": "integer"
+          },
+          "domain": {
+            "$ref": "#/components/schemas/RollbackDomain"
+          },
+          "id": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "domain",
+          "summary",
+          "created_at",
+          "deadline",
+          "timeout_seconds"
+        ],
+        "type": "object"
+      },
+      "PermitRootLogin": {
+        "enum": [
+          "yes",
+          "no",
+          "prohibit_password",
+          "forced_commands_only"
+        ],
+        "type": "string"
+      },
+      "PersistentNetworkBackend": {
+        "enum": [
+          "netplan",
+          "systemd_networkd",
+          "ifupdown",
+          "network_manager",
+          "unknown"
+        ],
+        "type": "string"
+      },
+      "ProcessSignal": {
+        "enum": [
+          "terminate",
+          "kill",
+          "hangup"
+        ],
+        "type": "string"
+      },
+      "RestoreRequest": {
+        "properties": {
+          "backup": {
+            "$ref": "#/components/schemas/BackupBundle"
+          },
+          "confirmed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "backup",
+          "confirmed"
+        ],
+        "type": "object"
+      },
+      "RollbackDomain": {
+        "enum": [
+          "firewall",
+          "ssh",
+          "network",
+          "network_profile"
+        ],
+        "type": "string"
+      },
+      "ScheduledJobSpec": {
+        "properties": {
+          "args": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "command": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "on_calendar": {
+            "type": "string"
+          },
+          "persistent": {
+            "type": "boolean"
+          },
+          "user": {
+            "type": "string"
+          },
+          "working_dir": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "user",
+          "on_calendar",
+          "command",
+          "args",
+          "persistent",
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "SchedulerJobAction": {
+        "enum": [
+          "enable",
+          "disable",
+          "run_now",
+          "delete"
+        ],
+        "type": "string"
+      },
+      "ServiceAction": {
+        "enum": [
+          "start",
+          "stop",
+          "restart",
+          "reload",
+          "enable",
+          "disable"
+        ],
+        "type": "string"
+      },
+      "Settings": {
+        "properties": {
+          "audit_sink": {
+            "$ref": "#/components/schemas/AuditSinkStatus"
+          },
+          "bind": {
+            "type": "string"
+          },
+          "file_root": {
+            "type": "string"
+          },
+          "log_format": {
+            "enum": [
+              "text",
+              "json"
+            ],
+            "type": "string"
+          },
+          "public_origin": {
+            "type": "string"
+          },
+          "retention_days": {
+            "type": "integer"
+          },
+          "sample_seconds": {
+            "type": "integer"
+          },
+          "secure_cookies": {
+            "type": "boolean"
+          },
+          "trusted_proxies": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sample_seconds",
+          "retention_days",
+          "version",
+          "bind",
+          "public_origin",
+          "file_root",
+          "secure_cookies"
+        ],
+        "type": "object"
+      },
+      "SettingsPreferences": {
+        "properties": {
+          "retention_days": {
+            "maximum": 30,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "sample_seconds": {
+            "maximum": 60,
+            "minimum": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sample_seconds",
+          "retention_days"
+        ],
+        "type": "object"
+      },
+      "SshConfigUpdate": {
+        "properties": {
+          "allow_groups": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "allow_users": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "login_grace_time": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_auth_tries": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "password_authentication": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "permit_empty_passwords": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "permit_root_login": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PermitRootLogin"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "port": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pubkey_authentication": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "x11_forwarding": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "StorageMountAction": {
+        "enum": [
+          "mount",
+          "unmount",
+          "remount_ro",
+          "fstrim"
+        ],
+        "type": "string"
+      },
+      "TerminalStatus": {
+        "properties": {
+          "allow_root_terminal": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "helper_available": {
+            "type": "boolean"
+          },
+          "idle_seconds": {
+            "type": "integer"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "enabled",
+          "idle_seconds",
+          "helper_available"
+        ],
+        "type": "object"
+      },
+      "UnattendedOriginsMode": {
+        "enum": [
+          "security_only",
+          "all_updates"
+        ],
+        "type": "string"
+      },
+      "UnattendedUpgradesConfig": {
+        "properties": {
+          "auto_reboot": {
+            "type": "boolean"
+          },
+          "auto_reboot_time": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "autoclean_interval_days": {
+            "type": "integer"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "origins_mode": {
+            "$ref": "#/components/schemas/UnattendedOriginsMode"
+          },
+          "remove_unused_dependencies": {
+            "type": "boolean"
+          },
+          "remove_unused_kernel_packages": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled",
+          "origins_mode",
+          "auto_reboot",
+          "remove_unused_dependencies",
+          "remove_unused_kernel_packages",
+          "autoclean_interval_days"
+        ],
+        "type": "object"
+      },
+      "UnattendedUpgradesStatus": {
+        "properties": {
+          "config": {
+            "$ref": "#/components/schemas/UnattendedUpgradesConfig"
+          },
+          "effective_summary": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "installed": {
+            "type": "boolean"
+          },
+          "managed_exists": {
+            "type": "boolean"
+          },
+          "managed_file": {
+            "type": "string"
+          },
+          "management": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timer_active": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "installed",
+          "enabled",
+          "managed_file",
+          "managed_exists",
+          "config",
+          "timer_active",
+          "management"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "csrfHeader": {
+        "in": "header",
+        "name": "X-CSRF-Token",
+        "type": "apiKey"
+      },
+      "sessionCookie": {
+        "in": "cookie",
+        "name": "linuxpilot_session",
+        "type": "apiKey"
+      }
+    }
+  },
+  "info": {
+    "description": "Single-host Linux server administration API backed by an unprivileged Axum service and a root privileged helper.",
+    "license": {
+      "name": "MIT"
+    },
+    "title": "LinuxPilot API",
+    "version": "0.16.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/audit": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Latest 200 hash-chained application audit log events",
+        "x-required-permission": "audit.read"
+      }
+    },
+    "/audit/export": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Download up to 10,000 chronological hash-chained audit events as JSON Lines",
+        "x-required-permission": "audit.read"
+      }
+    },
+    "/audit/verify": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Verify SHA-256 audit hash-chain integrity and external sink status",
+        "x-required-permission": "audit.read"
+      }
+    },
+    "/auth/2fa": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Two-factor authentication (TOTP) enrollment status and remaining recovery codes"
+      }
+    },
+    "/auth/2fa/confirm": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Verify initial TOTP code to enable 2FA and issue 8 recovery codes"
+      }
+    },
+    "/auth/2fa/disable": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Disable TOTP 2FA after verifying Linux password and TOTP/recovery code"
+      }
+    },
+    "/auth/2fa/recovery-codes": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Regenerate 8 single-use recovery codes using a live TOTP code"
+      }
+    },
+    "/auth/2fa/setup": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Generate a pending TOTP secret and otpauth provisioning URI"
+      }
+    },
+    "/auth/administrative": {
+      "delete": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Drop administrative access and return to limited mode"
+      },
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Enable administrative access by re-authenticating via PAM"
+      }
+    },
+    "/auth/login": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Sign in with a Linux account via PAM"
+      }
+    },
+    "/auth/logout": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "End current session and revoke administrative token"
+      }
+    },
+    "/auth/me": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Current session identity, permissions, and CSRF token"
+      }
+    },
+    "/auth/status": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Authentication mode and helper socket availability"
+      }
+    },
+    "/capabilities": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Session permissions and capability availability"
+      }
+    },
+    "/docker": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Helper-backed Docker engine inventory",
+        "x-required-permission": "docker.read"
+      }
+    },
+    "/docker/containers/{id}/logs": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Bounded container stdout/stderr logs",
+        "x-required-permission": "docker.read"
+      }
+    },
+    "/files": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "List entries in managed root or user home scope",
+        "x-required-permission": "files.read"
+      }
+    },
+    "/files/acl": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Inspect POSIX ACL entries on a managed file or directory",
+        "x-required-permission": "files.read"
+      }
+    },
+    "/files/content": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Read regular UTF-8 file contents and SHA-256 digest",
+        "x-required-permission": "files.read"
+      },
+      "put": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Write regular UTF-8 file with optimistic SHA-256 check",
+        "x-required-permission": "files.write"
+      }
+    },
+    "/files/copy": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Copy a regular file within the confined scope",
+        "x-required-permission": "files.write"
+      }
+    },
+    "/files/delete": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Delete a file, symlink, or empty directory",
+        "x-required-permission": "files.write"
+      }
+    },
+    "/files/directory": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Create a directory inside the confined scope",
+        "x-required-permission": "files.write"
+      }
+    },
+    "/files/download": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Download a confined regular file",
+        "x-required-permission": "files.read"
+      }
+    },
+    "/files/rename": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Rename or move an entry within the confined scope",
+        "x-required-permission": "files.write"
+      }
+    },
+    "/files/revisions": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "List confined managed-directory file revisions for a file or folder",
+        "x-required-permission": "files.read"
+      }
+    },
+    "/files/revisions/{id}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Inspect metadata and UTF-8 content for a stored file revision",
+        "x-required-permission": "files.read"
+      }
+    },
+    "/files/revisions/{id}/restore": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Restore a stored file revision into the confined managed directory",
+        "x-required-permission": "files.write"
+      }
+    },
+    "/files/upload": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Upload a confined regular file",
+        "x-required-permission": "files.write"
+      }
+    },
+    "/firewall": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "UFW firewall rules, defaults, and pending rollback state",
+        "x-required-permission": "security.read"
+      }
+    },
+    "/groups": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Local Linux group inventory",
+        "x-required-permission": "groups.read"
+      }
+    },
+    "/healthz": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Unauthenticated readiness probe returning status and LinuxPilot version"
+      },
+      "servers": [
+        {
+          "description": "Root-level unauthenticated readiness probe",
+          "url": "/"
+        }
+      ]
+    },
+    "/jobs": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Latest 100 durable privileged operation jobs",
+        "x-required-permission": "audit.read"
+      }
+    },
+    "/jobs/{id}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Detailed status and output for one operation job"
+      }
+    },
+    "/logs": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Cursor-paginated systemd journal query",
+        "x-required-permission": "logs.read"
+      }
+    },
+    "/metrics": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Latest host metrics sample",
+        "x-required-permission": "system.read"
+      }
+    },
+    "/metrics/history": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Latest persisted historical metric samples",
+        "x-required-permission": "system.read"
+      }
+    },
+    "/network": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Network interfaces, routes, DNS, listeners, persistent backend, and pending rollback state",
+        "x-required-permission": "network.read"
+      }
+    },
+    "/network/profiles": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "LinuxPilot-managed persistent network profile drop-ins and pending rollback state",
+        "x-required-permission": "network.read"
+      }
+    },
+    "/network/profiles/preview": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Render and preview a persistent network profile drop-in",
+        "x-required-permission": "network.read"
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "OpenAPI 3.1.0 specification for LinuxPilot API v1",
+        "x-required-permission": "system.read"
+      }
+    },
+    "/operations": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OperationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Execute a typed privileged helper operation synchronously"
+      }
+    },
+    "/operations/async": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OperationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Enqueue a typed privileged helper operation into the background worker"
+      }
+    },
+    "/packages": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Installed dpkg package inventory",
+        "x-required-permission": "packages.read"
+      }
+    },
+    "/packages/holds": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Held Debian packages reported by apt-mark showhold",
+        "x-required-permission": "packages.read"
+      }
+    },
+    "/packages/preview": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Simulate an APT package transaction",
+        "x-required-permission": "packages.read"
+      }
+    },
+    "/packages/sources": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Configured APT repositories and source diagnostics",
+        "x-required-permission": "packages.read"
+      }
+    },
+    "/packages/unattended-upgrades": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Automatic unattended-upgrades configuration and timer state",
+        "x-required-permission": "packages.read"
+      }
+    },
+    "/packages/updates": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Simulated APT upgrades, security classification, and reboot state",
+        "x-required-permission": "packages.read"
+      }
+    },
+    "/packages/{name}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Detailed dpkg metadata for a package",
+        "x-required-permission": "packages.read"
+      }
+    },
+    "/processes": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Snapshot of running OS processes",
+        "x-required-permission": "processes.read"
+      }
+    },
+    "/scheduler": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Systemd timers and LinuxPilot-managed scheduled jobs",
+        "x-required-permission": "scheduler.read"
+      }
+    },
+    "/security/overview": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Deterministic security findings and UID 0 inventory",
+        "x-required-permission": "security.read"
+      }
+    },
+    "/services": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Loaded systemd service and timer units",
+        "x-required-permission": "services.read"
+      }
+    },
+    "/services/{name}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Dependencies and unit file state for a systemd unit",
+        "x-required-permission": "services.read"
+      }
+    },
+    "/sessions": {
+      "delete": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Revoke all active sessions and administrative tokens for the signed-in account"
+      },
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "List active sessions for the signed-in Linux account"
+      }
+    },
+    "/settings": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Effective monitoring preferences and server configuration",
+        "x-required-permission": "system.read"
+      },
+      "put": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SettingsPreferences"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Update monitoring sampling and retention preferences",
+        "x-required-permission": "settings.manage"
+      }
+    },
+    "/settings/export": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Export sanitized configuration backup JSON bundle",
+        "x-required-permission": "settings.manage"
+      }
+    },
+    "/settings/restore": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Restore validated monitoring preferences from a configuration backup",
+        "x-required-permission": "settings.manage"
+      }
+    },
+    "/settings/validate": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackupBundle"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Validate an exported configuration backup and compute preference diff",
+        "x-required-permission": "settings.manage"
+      }
+    },
+    "/ssh": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Effective OpenSSH daemon configuration and managed drop-in overrides",
+        "x-required-permission": "ssh.read"
+      }
+    },
+    "/storage": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Block devices, SMART health telemetry, fstab, mounts, swaps, and RAID status",
+        "x-required-permission": "storage.read"
+      }
+    },
+    "/system": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Latest host metrics snapshot plus LinuxPilot version",
+        "x-required-permission": "system.read"
+      }
+    },
+    "/terminal/status": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Browser PTY terminal policy status and helper availability",
+        "x-required-permission": "system.read"
+      }
+    },
+    "/users": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Local Linux account inventory",
+        "x-required-permission": "users.read"
+      }
+    },
+    "/users/{username}/ssh-keys": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Authorized SSH public keys for a regular user",
+        "x-required-permission": "users.modify"
+      }
+    },
+    "/ws/jobs": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "WebSocket stream of live privileged operation job updates and package transaction output"
+      }
+    },
+    "/ws/logs": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "WebSocket stream of filtered journalctl entries",
+        "x-required-permission": "logs.read"
+      }
+    },
+    "/ws/metrics": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "WebSocket stream of live Metrics snapshots",
+        "x-required-permission": "system.read"
+      }
+    },
+    "/ws/terminal": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ],
+        "summary": "WebSocket bridge to a restricted non-root helper POSIX PTY session",
+        "x-required-permission": "terminal.access"
+      }
+    }
+  },
+  "servers": [
+    {
+      "url": "/api/v1"
+    }
+  ]
+}

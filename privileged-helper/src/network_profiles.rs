@@ -1,4 +1,4 @@
-//! Persistent network profile authoring (`netplan`, `systemd-networkd`, `ifupdown`).
+//! Persistent network profile authoring (`netplan`, `systemd-networkd`, `ifupdown`, `NetworkManager`).
 //!
 //! Manages only LinuxPilot-owned drop-in files (`99-linuxpilot-<iface>.*`)
 //! using `O_NOFOLLOW` atomic writes, validates/applies live changes through
@@ -12,8 +12,8 @@ use crate::{
 use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt, Permissions, PermissionsExt};
 use linuxpilot_shared::{
     ManagedNetworkProfile, NetworkProfileSpec, PendingRollback, PersistentNetworkBackend,
-    RollbackDomain, expected_dropin_path, network_profile_path, parse_managed_network_profile,
-    render_network_profile, valid_network_interface,
+    RollbackDomain, expected_dropin_path, network_profile_path, nm_connection_uuid,
+    parse_managed_network_profile, render_network_profile, valid_network_interface,
 };
 use serde_json::{Value, json};
 use std::{
@@ -36,6 +36,7 @@ pub struct BackendRoots {
     pub networkd_dir: PathBuf,
     pub ifupdown_dir: PathBuf,
     pub ifupdown_interfaces_file: PathBuf,
+    pub nm_dir: PathBuf,
 }
 
 impl BackendRoots {
@@ -45,6 +46,7 @@ impl BackendRoots {
             networkd_dir: PathBuf::from("/etc/systemd/network"),
             ifupdown_dir: PathBuf::from("/etc/network/interfaces.d"),
             ifupdown_interfaces_file: PathBuf::from("/etc/network/interfaces"),
+            nm_dir: PathBuf::from("/etc/NetworkManager/system-connections"),
         }
     }
 
@@ -53,16 +55,17 @@ impl BackendRoots {
             PersistentNetworkBackend::Netplan => Some(&self.netplan_dir),
             PersistentNetworkBackend::SystemdNetworkd => Some(&self.networkd_dir),
             PersistentNetworkBackend::Ifupdown => Some(&self.ifupdown_dir),
-            PersistentNetworkBackend::NetworkManager | PersistentNetworkBackend::Unknown => None,
+            PersistentNetworkBackend::NetworkManager => Some(&self.nm_dir),
+            PersistentNetworkBackend::Unknown => None,
         }
     }
 }
 
 pub fn default_mode_for_backend(backend: PersistentNetworkBackend) -> u32 {
     match backend {
-        PersistentNetworkBackend::Netplan => 0o600,
+        PersistentNetworkBackend::Netplan | PersistentNetworkBackend::NetworkManager => 0o600,
         PersistentNetworkBackend::SystemdNetworkd | PersistentNetworkBackend::Ifupdown => 0o644,
-        PersistentNetworkBackend::NetworkManager | PersistentNetworkBackend::Unknown => 0o600,
+        PersistentNetworkBackend::Unknown => 0o600,
     }
 }
 
@@ -70,12 +73,10 @@ fn unsupported_reason_for(backend: PersistentNetworkBackend) -> Option<&'static 
     match backend {
         PersistentNetworkBackend::Netplan
         | PersistentNetworkBackend::SystemdNetworkd
-        | PersistentNetworkBackend::Ifupdown => None,
-        PersistentNetworkBackend::NetworkManager => Some(
-            "Persistent drop-in authoring currently supports netplan, systemd-networkd, and ifupdown; NetworkManager hosts are read-only for persistent profiles.",
-        ),
+        | PersistentNetworkBackend::Ifupdown
+        | PersistentNetworkBackend::NetworkManager => None,
         PersistentNetworkBackend::Unknown => Some(
-            "No supported persistent network backend (netplan, systemd-networkd, or ifupdown) was detected on this host.",
+            "No supported persistent network backend (netplan, systemd-networkd, ifupdown, or NetworkManager) was detected on this host.",
         ),
     }
 }
@@ -91,14 +92,35 @@ fn match_managed_filename(backend: PersistentNetworkBackend, name: &str) -> Opti
             }
             rest
         }
-        PersistentNetworkBackend::NetworkManager | PersistentNetworkBackend::Unknown => {
-            return None;
-        }
+        PersistentNetworkBackend::NetworkManager => rest.strip_suffix(".nmconnection")?,
+        PersistentNetworkBackend::Unknown => return None,
     };
     if !valid_network_interface(iface) {
         return None;
     }
     Some(iface.to_string())
+}
+
+pub fn nm_file_targets_iface(content: &str, interface: &str) -> bool {
+    let mut in_connection = false;
+    for raw in content.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_connection = line[1..line.len() - 1].trim() == "connection";
+            continue;
+        }
+        if in_connection
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim() == "interface-name"
+            && v.trim() == interface
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn interfaces_file_defines_iface(content: &str, interface: &str) -> bool {
@@ -367,6 +389,31 @@ pub fn preview_profile(
         }
     }
 
+    if backend == PersistentNetworkBackend::NetworkManager
+        && let Ok(entries) = std::fs::read_dir(&roots.nm_dir)
+    {
+        let mut conflicts = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == filename || !name.ends_with(".nmconnection") {
+                continue;
+            }
+            if let Ok(Some((text, _))) = read_dropin_in_dir(&roots.nm_dir, &name)
+                && nm_file_targets_iface(&text, &profile.interface)
+            {
+                conflicts.push(name);
+            }
+        }
+        conflicts.sort();
+        if !conflicts.is_empty() {
+            warnings.push(format!(
+                "Other NetworkManager profile(s) also bind interface '{}': {}. LinuxPilot uses autoconnect-priority=99 so this drop-in takes precedence unless another profile has a higher priority.",
+                profile.interface,
+                conflicts.join(", ")
+            ));
+        }
+    }
+
     let previous = read_dropin_in_dir(dir_path, &filename)?.map(|(content, _)| content);
     let rendered = if delete {
         None
@@ -497,6 +544,10 @@ fn ifup_bin() -> Option<&'static str> {
     network::find_bin(&["/usr/sbin/ifup", "/sbin/ifup", "/usr/bin/ifup"])
 }
 
+fn nmcli_bin() -> Option<&'static str> {
+    network::find_bin(&["/usr/bin/nmcli", "/bin/nmcli"])
+}
+
 async fn validate_backend_live(backend: PersistentNetworkBackend) -> anyhow::Result<()> {
     match backend {
         PersistentNetworkBackend::Netplan => {
@@ -571,7 +622,45 @@ async fn apply_backend_live(
                 anyhow::bail!("Neither ifreload nor ifup/ifdown is installed on this server");
             }
         }
-        PersistentNetworkBackend::NetworkManager | PersistentNetworkBackend::Unknown => {
+        PersistentNetworkBackend::NetworkManager => {
+            let bin = nmcli_bin().ok_or_else(|| {
+                anyhow::anyhow!("nmcli CLI is not installed on this NetworkManager host")
+            })?;
+            let uuid = nm_connection_uuid(interface);
+            if removing {
+                let _ = run_transient(
+                    bin,
+                    &["connection", "down", "uuid", &uuid],
+                    Duration::from_secs(15),
+                )
+                .await;
+                run_transient_checked(
+                    bin,
+                    &["connection", "reload"],
+                    Duration::from_secs(15),
+                    "nmcli connection reload",
+                )
+                .await
+            } else {
+                let file_path = expected_dropin_path(backend, interface)
+                    .ok_or_else(|| anyhow::anyhow!("Invalid NetworkManager drop-in path"))?;
+                run_transient_checked(
+                    bin,
+                    &["connection", "load", &file_path],
+                    Duration::from_secs(15),
+                    "nmcli connection load",
+                )
+                .await?;
+                run_transient_checked(
+                    bin,
+                    &["connection", "up", "uuid", &uuid],
+                    Duration::from_secs(20),
+                    "nmcli connection up",
+                )
+                .await
+            }
+        }
+        PersistentNetworkBackend::Unknown => {
             anyhow::bail!("Persistent network profile authoring is not supported for this backend");
         }
     }
@@ -639,7 +728,10 @@ pub async fn apply(
     let write_mode = default_mode_for_backend(backend);
     let (previous_content, restore_mode) = match existing {
         Some((content, existing_mode)) => {
-            let safe_mode = if backend == PersistentNetworkBackend::Netplan {
+            let safe_mode = if matches!(
+                backend,
+                PersistentNetworkBackend::Netplan | PersistentNetworkBackend::NetworkManager
+            ) {
                 0o600
             } else {
                 (existing_mode & 0o644) | 0o600
@@ -777,14 +869,17 @@ mod tests {
         let netplan_dir = base.join("netplan");
         let networkd_dir = base.join("networkd");
         let ifupdown_dir = base.join("interfaces.d");
+        let nm_dir = base.join("nm-connections");
         std::fs::create_dir_all(&netplan_dir).unwrap();
         std::fs::create_dir_all(&networkd_dir).unwrap();
         std::fs::create_dir_all(&ifupdown_dir).unwrap();
+        std::fs::create_dir_all(&nm_dir).unwrap();
         BackendRoots {
             netplan_dir,
             networkd_dir,
             ifupdown_dir,
             ifupdown_interfaces_file: base.join("interfaces"),
+            nm_dir,
         }
     }
 
@@ -879,22 +974,71 @@ mod tests {
         assert_eq!(if_listed["profiles"].as_array().unwrap().len(), 1);
         assert_eq!(if_listed["profiles"][0]["interface"], "eth1");
 
-        // NetworkManager and Unknown are read-only with clear unsupported_reason
-        for (backend, expected_str) in [
-            (PersistentNetworkBackend::NetworkManager, "network_manager"),
-            (PersistentNetworkBackend::Unknown, "unknown"),
-        ] {
-            let res = list_profiles_in_roots_with_pending(backend, &roots, &policy, None).unwrap();
-            assert_eq!(res["backend"], expected_str);
-            assert_eq!(res["writable_persistence"], false);
-            assert!(
-                res["unsupported_reason"]
-                    .as_str()
-                    .is_some_and(|s| !s.is_empty())
-            );
-            assert!(res["managed_dir"].is_null());
-            assert_eq!(res["profiles"].as_array().unwrap().len(), 0);
-        }
+        // NetworkManager: includes 99-linuxpilot-<iface>.nmconnection, ignores unmanaged profiles
+        let nm_rendered = render_network_profile(
+            PersistentNetworkBackend::NetworkManager,
+            &sample_spec("eth0"),
+        )
+        .unwrap();
+        std::fs::write(
+            roots.nm_dir.join("99-linuxpilot-eth0.nmconnection"),
+            &nm_rendered,
+        )
+        .unwrap();
+        std::fs::write(
+            roots.nm_dir.join("Wired connection 1.nmconnection"),
+            "[connection]\nid=Wired connection 1\ninterface-name=eth0\n",
+        )
+        .unwrap();
+        let nm_listed = list_profiles_in_roots_with_pending(
+            PersistentNetworkBackend::NetworkManager,
+            &roots,
+            &policy,
+            None,
+        )
+        .unwrap();
+        assert_eq!(nm_listed["backend"], "network_manager");
+        assert_eq!(nm_listed["writable_persistence"], true);
+        assert!(nm_listed["unsupported_reason"].is_null());
+        assert_eq!(nm_listed["profiles"].as_array().unwrap().len(), 1);
+        assert_eq!(nm_listed["profiles"][0]["interface"], "eth0");
+        assert_eq!(
+            nm_listed["profiles"][0]["file_path"],
+            "/etc/NetworkManager/system-connections/99-linuxpilot-eth0.nmconnection"
+        );
+
+        // Preview on NetworkManager warns when sibling unmanaged profile targets the same interface
+        let nm_preview = preview_profile(
+            &sample_spec("eth0"),
+            false,
+            PersistentNetworkBackend::NetworkManager,
+            &roots,
+        )
+        .unwrap();
+        assert_eq!(nm_preview["backend"], "network_manager");
+        assert!(nm_preview["warnings"].as_array().unwrap().iter().any(|w| {
+            w.as_str()
+                .unwrap_or("")
+                .contains("Wired connection 1.nmconnection")
+        }));
+
+        // Unknown backend remains read-only with clear unsupported_reason
+        let unknown = list_profiles_in_roots_with_pending(
+            PersistentNetworkBackend::Unknown,
+            &roots,
+            &policy,
+            None,
+        )
+        .unwrap();
+        assert_eq!(unknown["backend"], "unknown");
+        assert_eq!(unknown["writable_persistence"], false);
+        assert!(
+            unknown["unsupported_reason"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(unknown["managed_dir"].is_null());
+        assert_eq!(unknown["profiles"].as_array().unwrap().len(), 0);
     }
 
     #[test]
@@ -1070,6 +1214,15 @@ mod tests {
             .await
             .is_err()
         );
+
+        let (nm_dir, nm_file) = validate_restore_target(
+            PersistentNetworkBackend::NetworkManager,
+            "eth0",
+            "/etc/NetworkManager/system-connections/99-linuxpilot-eth0.nmconnection",
+        )
+        .unwrap();
+        assert_eq!(nm_dir, "/etc/NetworkManager/system-connections");
+        assert_eq!(nm_file, "99-linuxpilot-eth0.nmconnection");
 
         let (dir, file) = validate_restore_target(
             PersistentNetworkBackend::Netplan,

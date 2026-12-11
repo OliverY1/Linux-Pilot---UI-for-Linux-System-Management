@@ -49,12 +49,14 @@ mode 0600), read again for every request:
 | file_root | (required) | Area for privileged mode, owner and ACL changes |
 | services | [] | Exact systemd units administrators may control |
 | admin_groups | ["sudo"] | Groups whose members may turn on administrative access; the first one is used by the Users page |
-| disallowed_users | ["root"] | Accounts that may never sign in; root and UIDs below 1000 are always refused |
+| disallowed_users | ["root"] | Accounts that may never sign in, in addition to non-root system accounts (UID below 1000) which are always refused |
+| allow_root_login | false | Opt-in direct `root` (UID 0) sign-in via PAM with administrative access for root-only hosts (overrides `disallowed_users` for `root` only; non-root system accounts remain refused). Security page displays a warning when enabled |
+| allow_root_terminal | false | Independent opt-in permitting `root` to open `/ws/terminal` browser PTY sessions when both `allow_root_login` and `terminal_enabled` are `true` |
 | socket | /run/linuxpilot/helper.sock | Must match the API's `helper_socket` |
 | package_management | true | Whether administrators may refresh, upgrade, install and remove APT packages, manage `apt-mark` package holds, toggle third-party APT sources, and configure `/etc/apt/apt.conf.d/99linuxpilot-unattended-upgrades` |
 | firewall_management | true | Whether administrators may change UFW firewall rules, defaults, logging and state |
 | ssh_management | true | Whether administrators may change managed OpenSSH overrides in `/etc/ssh/sshd_config.d/00-linuxpilot.conf` |
-| network_management | true | Whether administrators may apply rollback-guarded runtime `iproute2` interface, MTU, address, and route changes and author persistent `netplan`/`systemd-networkd`/`ifupdown` `99-linuxpilot-*` drop-ins on the Network page |
+| network_management | true | Whether administrators may apply rollback-guarded runtime `iproute2` interface, MTU, address, and route changes and author persistent `netplan`/`systemd-networkd`/`ifupdown`/`NetworkManager` `99-linuxpilot-*` drop-ins on the Network page |
 | docker_management | false | Opt-in Docker container lifecycle control (`start`, `stop`, `restart`, `pause`, `unpause`, non-forced `rm`). Off by default because Docker access is root-equivalent |
 | scheduler_management | true | Whether administrators may create, edit, enable, disable, trigger or delete LinuxPilot-managed systemd timers (`linuxpilot-job-*`) |
 | storage_management | true | Whether administrators may mount, unmount, remount read-only, or TRIM non-protected filesystems |

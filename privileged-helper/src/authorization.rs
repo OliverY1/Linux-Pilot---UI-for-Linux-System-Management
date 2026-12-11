@@ -37,9 +37,18 @@ pub struct Policy {
     /// The first group is the one the "server administrator" switch manages.
     #[serde(default = "default_admin_groups")]
     pub admin_groups: Vec<String>,
-    /// Accounts that may never sign in, in addition to root and system accounts.
+    /// Accounts that may never sign in, in addition to system accounts
+    /// (UID below 1000). `root` is refused unless `allow_root_login = true`.
     #[serde(default = "default_disallowed_users")]
     pub disallowed_users: Vec<String>,
+    /// Allow the `root` account (UID 0) to sign in via PAM and use administrative
+    /// operations without requiring a regular `sudo` user. Disabled by default.
+    #[serde(default)]
+    pub allow_root_login: bool,
+    /// Allow `root` to open an interactive browser PTY terminal when both
+    /// `allow_root_login` and `terminal_enabled` are true. Disabled by default.
+    #[serde(default)]
+    pub allow_root_terminal: bool,
     #[serde(default = "default_socket")]
     pub socket: PathBuf,
     /// Whether administrators may refresh, upgrade, install and remove APT
@@ -165,9 +174,14 @@ impl Policy {
         );
         Ok(())
     }
-    /// Root and the configured accounts can never sign in, whatever PAM says.
+    /// Accounts that can never sign in, whatever PAM says.
+    /// `root` is refused unless `allow_root_login = true` is explicitly set in
+    /// `/etc/linuxpilot/helper.toml`.
     pub fn login_disallowed(&self, username: &str) -> bool {
-        username == "root" || self.disallowed_users.iter().any(|u| u == username)
+        if username == "root" {
+            return !self.allow_root_login;
+        }
+        self.disallowed_users.iter().any(|u| u == username)
     }
     pub fn is_admin_group(&self, group: &str) -> bool {
         self.admin_groups.iter().any(|g| g == group)
@@ -181,6 +195,8 @@ pub fn test_policy(api_uid: u32, file_root: PathBuf) -> Policy {
         services: vec!["nginx.service".into()],
         admin_groups: default_admin_groups(),
         disallowed_users: default_disallowed_users(),
+        allow_root_login: false,
+        allow_root_terminal: false,
         socket: default_socket(),
         package_management: true,
         firewall_management: true,
@@ -203,7 +219,14 @@ mod tests {
         let p: Policy = toml::from_str("api_uid = 991\nfile_root = '/srv/files'\n").unwrap();
         assert_eq!(p.admin_groups, ["sudo"]);
         assert!(p.login_disallowed("root"));
+        assert!(!p.allow_root_login && !p.allow_root_terminal);
         assert!(!p.login_disallowed("alice"));
+        let root_ok: Policy =
+            toml::from_str("api_uid = 991\nfile_root = '/srv/files'\nallow_root_login = true\n")
+                .unwrap();
+        assert!(root_ok.allow_root_login && !root_ok.allow_root_terminal);
+        assert!(!root_ok.login_disallowed("root"));
+        root_ok.validate().unwrap();
         assert!(p.is_admin_group("sudo") && !p.is_admin_group("adm"));
         assert_eq!(p.socket, Path::new(DEFAULT_SOCKET));
         assert!(

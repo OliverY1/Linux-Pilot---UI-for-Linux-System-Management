@@ -1,7 +1,18 @@
 # Implementation status
 
-LinuxPilot 0.15.0 is an **incomplete, security-sensitive development release**.
+LinuxPilot 0.16.0 is an **incomplete, security-sensitive development release**.
 It does not yet satisfy the full product definition of done. Updated 2026-12-11.
+
+> **0.16.0 adds Persistent NetworkManager Profiles, Generated OpenAPI/TypeScript Contracts & Opt-In Root Sign-In**
+> across `shared/src/lib.rs`, `privileged-helper/src/{network_profiles,authorization,nss,terminal,main}.rs`,
+> `backend/src/modules/openapi.rs`, `scripts/generate-contracts.py`, `docs/openapi.json`,
+> and `frontend/src/types/generated.ts`: adds rollback-guarded NetworkManager
+> `99-linuxpilot-<iface>.nmconnection` (`0600`, deterministic UUIDv5, `nmcli` via
+> `systemd-run`), generates and CI-verifies `docs/openapi.json` and
+> `frontend/src/types/generated.ts` from Rust schemas, and adds opt-in
+> `allow_root_login = false` and independent `allow_root_terminal = false`
+> helper policy flags (default off, Security-page warning when enabled, `managed`
+> file scope default for root).
 
 > **0.15.0 adds Production Runtime Hardening, Graceful `SIGTERM` Lifecycle, `sd_notify`, Volatile Secret Zeroization & Reverse-Proxy Readiness**
 > across `shared/src/{secret,notify}.rs`, `backend/src/{config,main,app}.rs`,
@@ -407,15 +418,9 @@ and purge.
   recursive `chmod`/`chown`/`set_acl` are implemented in 0.14.0).
 - Remote signed/immutable WORM audit collectors beyond local JSONL/syslog forwarding
   (0.11.0 adds SHA-256 hash-chained SQLite audit verification, JSONL file sink, and `/dev/log` syslog sink).
-- Persistent NetworkManager connection profile authoring (0.10.0 provides
-  rollback-guarded runtime `iproute2` interface/address/MTU/route management, and
-  0.13.0 adds rollback-guarded persistent `netplan`, `systemd-networkd`, and
-  `ifupdown` drop-in authoring; NetworkManager hosts remain read-only for
-  persistent profiles).
 - Package rollback (Debian archives rarely keep older versions).
 - LVM/RAID creation or modification; Docker image pulls/compose/exec.
 - Automated backup/restore scheduling; signed releases/automatic updater.
-- Generated OpenAPI/TypeScript contracts; current contracts are hand maintained.
 - Fresh Debian/Ubuntu and ARM64/Raspberry Pi OS installation/integration matrix.
 
 ## Tests and checks performed (0.1.1)

@@ -261,6 +261,8 @@ async fn dispatch(policy: &Policy, state: &State, request: HelperRequest) -> Hel
         },
         HelperRequest::Status => completed(Some(serde_json::json!({
             "admin_groups": policy.admin_groups,
+            "allow_root_login": policy.allow_root_login,
+            "allow_root_terminal": policy.allow_root_terminal,
             "package_management": policy.package_management,
             "firewall_management": policy.firewall_management,
             "ssh_management": policy.ssh_management,
@@ -777,6 +779,8 @@ mod tests {
         let data = status.data.unwrap();
         assert_eq!(data["terminal_enabled"], true);
         assert_eq!(data["terminal_idle_seconds"], 900);
+        assert_eq!(data["allow_root_login"], false);
+        assert_eq!(data["allow_root_terminal"], false);
     }
 
     #[tokio::test]

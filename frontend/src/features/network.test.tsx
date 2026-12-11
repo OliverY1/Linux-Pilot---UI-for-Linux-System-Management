@@ -290,10 +290,10 @@ describe("network", () => {
   it("renders persistent profiles card and unsupported read-only backend state", async () => {
     setup({
       profiles: {
-        backend: "network_manager",
+        backend: "unknown",
         writable_persistence: false,
         unsupported_reason:
-          "Persistent drop-in authoring currently supports netplan, systemd-networkd, and ifupdown; NetworkManager hosts are read-only for persistent profiles.",
+          "No supported persistent network backend (netplan, systemd-networkd, ifupdown, or NetworkManager) was detected on this host.",
         managed_dir: null,
         profiles: [],
         management: true,
@@ -302,16 +302,59 @@ describe("network", () => {
       },
     });
     expect(await screen.findByText("Persistent profiles")).toBeInTheDocument();
-    expect(
-      await screen.findByText(/Backend: NetworkManager/),
-    ).toBeInTheDocument();
     expect(screen.getByText("Read-only")).toBeInTheDocument();
     expect(
-      screen.getByText(/NetworkManager hosts are read-only/),
+      screen.getByText(/No supported persistent network backend/),
     ).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: /Author persistent profile/ }),
     ).toBeDisabled();
+  });
+
+  it("supports writable persistent profiles on NetworkManager hosts", async () => {
+    setup({
+      profiles: {
+        backend: "network_manager",
+        writable_persistence: true,
+        unsupported_reason: null,
+        managed_dir: "/etc/NetworkManager/system-connections",
+        profiles: [
+          {
+            interface: "eth0",
+            backend: "network_manager",
+            file_path:
+              "/etc/NetworkManager/system-connections/99-linuxpilot-eth0.nmconnection",
+            content:
+              "[connection]\nid=99-linuxpilot-eth0\ntype=ethernet\ninterface-name=eth0\n",
+            spec: {
+              interface: "eth0",
+              dhcp4: true,
+              dhcp6: false,
+              addresses: [],
+              gateway4: null,
+              gateway6: null,
+              nameservers: [],
+              search_domains: [],
+              mtu: null,
+            },
+          },
+        ],
+        management: true,
+        helper_available: true,
+        pending_rollback: null,
+      },
+    });
+    expect(
+      await screen.findByText(/Backend: NetworkManager/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "/etc/NetworkManager/system-connections/99-linuxpilot-eth0.nmconnection",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /Author persistent profile/ }),
+    ).not.toBeDisabled();
   });
 
   it("previews and applies a persistent network profile with rollback", async () => {
