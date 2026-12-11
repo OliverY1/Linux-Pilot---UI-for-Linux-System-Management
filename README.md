@@ -17,7 +17,7 @@ distribution integration tests. This is
 not a complete production release. See [implementation status](IMPLEMENTATION_STATUS.md)
 and the [checkable plan](IMPLEMENTATION_PLAN.md) before installation.
 
-![LinuxPilot 0.7.0 Overview with administrative access, captured by Playwright on a real Linux Mint 22.3 host](docs/screenshots/overview.png)
+![LinuxPilot 0.7.1 Overview with administrative access, captured by Playwright on a real Linux Mint 22.3 host](docs/screenshots/overview.png)
 
 ## Implemented capabilities
 
@@ -127,7 +127,7 @@ that configuration is not evidence of a completed ARM64 release.
 Review the package and status before installing:
 
 ```sh
-sudo scripts/install.sh target/packages/linuxpilot_0.7.0_amd64.deb
+sudo scripts/install.sh target/packages/linuxpilot_0.7.1_amd64.deb
 ```
 
 The API binds to loopback and runs as `linuxpilot`; the helper runs as root and

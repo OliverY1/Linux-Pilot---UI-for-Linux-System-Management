@@ -73,6 +73,34 @@ fn passwd_uid_map() -> HashMap<u32, String> {
     }
     map
 }
+fn filter_disks(mut disks: Vec<Disk>) -> Vec<Disk> {
+    disks.retain(|d| {
+        d.total > 0
+            && d.filesystem != "overlay"
+            && !d.mount.starts_with("/var/lib/docker/")
+            && !d.mount.starts_with("/snap/")
+            && !matches!(
+                d.mount.as_str(),
+                "/tmp" | "/var/tmp" | "/var/lib/linuxpilot" | "/srv/linuxpilot/files"
+            )
+    });
+    // Sort shorter mount paths first so `/` wins over bind mounts of the same block device.
+    disks.sort_by(|a, b| {
+        a.mount
+            .len()
+            .cmp(&b.mount.len())
+            .then(a.mount.cmp(&b.mount))
+    });
+    let mut seen_devices = std::collections::HashSet::new();
+    disks.retain(|d| {
+        if d.name.is_empty() || matches!(d.filesystem.as_str(), "btrfs" | "zfs") {
+            true
+        } else {
+            seen_devices.insert(d.name.clone())
+        }
+    });
+    disks
+}
 struct Collector {
     system: System,
     networks: Networks,
@@ -119,17 +147,18 @@ impl Collector {
             uptime: System::uptime(),
             load: [load.one, load.five, load.fifteen],
             process_count: self.system.processes().len(),
-            disks: self
-                .disks
-                .iter()
-                .map(|d| Disk {
-                    name: d.name().to_string_lossy().into(),
-                    mount: d.mount_point().display().to_string(),
-                    filesystem: d.file_system().to_string_lossy().into(),
-                    total: d.total_space(),
-                    available: d.available_space(),
-                })
-                .collect(),
+            disks: filter_disks(
+                self.disks
+                    .iter()
+                    .map(|d| Disk {
+                        name: d.name().to_string_lossy().into(),
+                        mount: d.mount_point().display().to_string(),
+                        filesystem: d.file_system().to_string_lossy().into(),
+                        total: d.total_space(),
+                        available: d.available_space(),
+                    })
+                    .collect(),
+            ),
             networks: self
                 .networks
                 .iter()
@@ -239,4 +268,42 @@ pub fn start(s: AppState) {
             .await;
         }
     });
+}
+#[cfg(test)]
+mod tests {
+    use super::{Disk, filter_disks};
+
+    fn disk(name: &str, mount: &str, filesystem: &str, total: u64) -> Disk {
+        Disk {
+            name: name.into(),
+            mount: mount.into(),
+            filesystem: filesystem.into(),
+            total,
+            available: total / 2,
+        }
+    }
+
+    #[test]
+    fn filters_zero_byte_overlay_snap_and_bind_mounts() {
+        let kept = filter_disks(vec![
+            disk("/dev/sda2", "/srv/linuxpilot/files", "ext4", 100_000),
+            disk("/dev/sda2", "/tmp", "ext4", 100_000),
+            disk("/dev/sda2", "/var/lib/linuxpilot", "ext4", 100_000),
+            disk("/dev/sda2", "/custom/bind", "ext4", 100_000),
+            disk("/dev/sda2", "/", "ext4", 100_000),
+            disk("/dev/sda1", "/boot/efi", "vfat", 50_000),
+            disk("/dev/sda3", "/empty", "ext4", 0),
+            disk(
+                "overlay",
+                "/var/lib/docker/rootfs/overlayfs/abc",
+                "overlay",
+                100_000,
+            ),
+            disk("/dev/loop0", "/snap/core22/123", "squashfs", 100_000),
+            disk("/dev/sdb1", "/data", "btrfs", 200_000),
+            disk("/dev/sdb1", "/home", "btrfs", 200_000),
+        ]);
+        let mounts: Vec<&str> = kept.iter().map(|d| d.mount.as_str()).collect();
+        assert_eq!(mounts, vec!["/", "/data", "/home", "/boot/efi"]);
+    }
 }

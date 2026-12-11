@@ -81,7 +81,10 @@ for (const [role, { username, password }] of Object.entries(accounts)) {
   if (role === "admin") sudo(["gpasswd", "--add", username, "sudo"]);
 }
 const policy = `api_uid = ${process.getuid()}\nfile_root = "${files}"\nsocket = "${system}/helper.sock"\n`;
-sudo(["install", "-m", "0600", "-o", "root", "-g", "root", "/dev/stdin", `${system}/helper.toml`], policy);
+const policyTmp = resolve(runtime, "helper.toml");
+await writeFile(policyTmp, policy, { mode: 0o600 });
+sudo(["install", "-m", "0600", "-o", "root", "-g", "root", policyTmp, `${system}/helper.toml`]);
+await rm(policyTmp, { force: true });
 
 const helper = spawn("sudo", ["-n", helperBin, `${system}/helper.toml`], {
   stdio: "inherit",

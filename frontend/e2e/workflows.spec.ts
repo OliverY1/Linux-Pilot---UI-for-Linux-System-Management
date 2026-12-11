@@ -88,6 +88,11 @@ test("Linux sign-in, limited and administrative access, and server administratio
   await expect(
     page.getByText("Turn on administrative access to do this"),
   ).toBeVisible();
+  await page
+    .getByRole("navigation", { name: "Main navigation" })
+    .getByRole("link", { name: "Terminal", exact: true })
+    .click();
+  await expect(page.getByText(/Turn on administrative access/)).toBeVisible();
   const forbidden = await page.evaluate(async () => {
     const me = await (await fetch("/api/v1/auth/me")).json();
     return (
@@ -231,16 +236,21 @@ test("Linux sign-in, limited and administrative access, and server administratio
   await page.getByRole("menuitem", { name: /Edit ACL/ }).click();
   await expect(page.getByRole("dialog")).toContainText("owner user");
   await page.getByRole("button", { name: "Close", exact: true }).click();
+  const nav = page.getByRole("navigation", { name: "Main navigation" });
   for (const [label, title] of [
     ["Groups", "Groups"],
     ["Services", "Services"],
     ["Logs", "Logs"],
     ["Network", "Network"],
+    ["Firewall", "Firewall"],
     ["Storage", "Storage"],
     ["Packages", "Packages"],
+    ["SSH", "SSH"],
+    ["Docker", "Docker"],
+    ["Scheduled Tasks", "Scheduled Tasks"],
     ["Security", "Security"],
   ] as const) {
-    await page.getByRole("link", { name: label, exact: true }).click();
+    await nav.getByRole("link", { name: label, exact: true }).click();
     await expect(
       page.getByRole("heading", { name: title, exact: true }),
     ).toBeVisible();
@@ -248,6 +258,41 @@ test("Linux sign-in, limited and administrative access, and server administratio
       timeout: 20000,
     });
   }
+  // Restricted non-root browser PTY terminal connects, executes a command as
+  // the signed-in Linux user (never root), and disconnects cleanly.
+  let termOutput = "";
+  const onTermWs = (ws: {
+    url: () => string;
+    on: (e: string, cb: (f: { payload: string | Buffer }) => void) => void;
+  }) => {
+    if (!ws.url().includes("/ws/terminal")) return;
+    ws.on("framereceived", (frame) => {
+      try {
+        const msg = JSON.parse(String(frame.payload));
+        if (msg.type === "output" && msg.data_b64) {
+          termOutput += Buffer.from(msg.data_b64, "base64").toString("utf8");
+        }
+      } catch {}
+    });
+  };
+  page.on("websocket", onTermWs);
+  await nav.getByRole("link", { name: "Terminal", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Terminal", exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText("Connected", { exact: true })).toBeVisible({
+    timeout: 15000,
+  });
+  await page.locator(".terminal-viewport").click();
+  await page.keyboard.type("echo LP_E2E_TERM && id -un && id -u\n");
+  await expect
+    .poll(() => termOutput, { timeout: 10000 })
+    .toContain("LP_E2E_TERM");
+  expect(termOutput).toContain(admin.username);
+  expect(termOutput).not.toMatch(/\buid=0\b/);
+  await page.getByRole("button", { name: /Disconnect/ }).click();
+  await expect(page.getByText("Disconnected.")).toBeVisible();
+  page.off("websocket", onTermWs);
   await page.getByRole("link", { name: "Packages", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "Packages", exact: true }),

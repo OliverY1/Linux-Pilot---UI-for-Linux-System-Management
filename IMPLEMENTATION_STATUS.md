@@ -1,7 +1,12 @@
 # Implementation status
 
-LinuxPilot 0.7.0 is an **incomplete, security-sensitive development release**.
-It does not yet satisfy the full product definition of done. Updated 2026-12-10.
+LinuxPilot 0.7.1 is an **incomplete, security-sensitive development release**.
+It does not yet satisfy the full product definition of done. Updated 2026-12-11.
+
+> **0.7.1 fixes CI E2E runner reliability, Overview filesystem filtering, and expands E2E coverage**
+> across Firewall, SSH, Docker, Scheduled Tasks, and live PTY Terminal sessions
+> (non-root execution, disconnect, and limited-access refusal). Overview now
+> filters out zero-byte, Docker `overlay`, and `/snap` loop mounts.
 
 > **0.7.0 adds a Restricted Browser PTY Terminal with OS Identity Mapping & Idle Timeouts**
 > implemented natively in Rust (`privileged-helper/src/terminal.rs` using POSIX

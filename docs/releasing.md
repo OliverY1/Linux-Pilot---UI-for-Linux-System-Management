@@ -47,6 +47,14 @@ versioned migrations during startup. A migration failure prevents startup.
 Running services are restarted by package hooks; inspect journal errors after
 upgrade and review the helper policy's `services` list.
 
+### Upgrading from 0.7.0 to 0.7.1
+
+0.7.1 is a maintenance and verification release:
+
+- No SQLite migration or helper policy changes are required.
+- Overview filters out zero-byte virtual mounts, Docker `overlay` mounts, and `/snap` loop mounts from the Filesystems panel.
+- Fixes `scripts/e2e-server.mjs` helper policy staging on Ubuntu 24.04 CI runners and expands Playwright E2E coverage to Firewall, SSH, Docker, Scheduled Tasks, and live non-root PTY Terminal sessions.
+
 ### Upgrading from 0.6 to 0.7
 
 0.7 adds a restricted browser PTY terminal with OS identity mapping and idle timeouts:

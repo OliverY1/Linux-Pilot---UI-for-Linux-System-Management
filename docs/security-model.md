@@ -217,6 +217,25 @@ and privileged disposable integration verification remain outstanding.
   writing unit files. Set `scheduler_management = false` in
   `/etc/linuxpilot/helper.toml` to disable job management.
 
+## Restricted browser terminal
+
+- Interactive browser terminal sessions (`/ws/terminal`) require administrative
+  access (`terminal.access`), exact browser `Origin`, and a live helper-issued
+  administrator token, and are controlled by `terminal_enabled` (default `true`)
+  and `terminal_idle_seconds` (60–3600 s, default `900`) in
+  `/etc/linuxpilot/helper.toml`.
+- The helper allocates a native POSIX PTY and permanently drops privileges
+  pre-exec (`setgroups` + `setgid` + `setuid` + `setsid` + `TIOCSCTTY`) strictly
+  to the signed-in regular Linux account (UID 1000–65533, valid `/etc/shells`
+  login shell, valid non-root home directory; never `root`).
+- Sessions inherit `linuxpilot-helper.service` sandboxing (`NoNewPrivileges=true`
+  prevents `sudo`/setuid escalation from the browser shell, and
+  `RestrictAddressFamilies=AF_UNIX AF_NETLINK` blocks outbound IP sockets unless
+  overridden via a systemd drop-in).
+- Concurrent sessions are capped at 4, sessions and administrative access are
+  revalidated every 5 seconds, and session open/close events are audited without
+  ever logging keystrokes or terminal output.
+
 No network interface/route mutations run without a connection rollback adapter.
 No root terminal or arbitrary Docker socket proxy exists.
 See IMPLEMENTATION_STATUS.md for the precise feature matrix.
