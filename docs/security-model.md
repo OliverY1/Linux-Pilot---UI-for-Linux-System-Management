@@ -202,7 +202,7 @@ and `create_only`), and moves/copies refuse to overwrite existing destinations.
 Deletes remove only files, symlinks, or empty directories. Managed roots must never
 include application state or executables.
 
-In `managed` scope (never `home` scope, which returns `400 Bad Request`), edits,
+In `managed` scope (never `home` or `root` scope, which return `400 Bad Request`), edits,
 overwrite uploads, deletes, and revision restores automatically capture
 pre-change snapshots of regular single-link files up to `1 MiB` (`O_NOFOLLOW |
 O_NONBLOCK`) into SQLite (`file_revisions`, migration `0007_file_revisions.sql`).

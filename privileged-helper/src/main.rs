@@ -326,6 +326,19 @@ async fn dispatch(policy: &Policy, state: &State, request: HelperRequest) -> Hel
             };
             userfs::execute(&username, uid, action).await
         }
+        HelperRequest::RootFs { token, action } => {
+            let (username, uid) = match administrator(policy, state, &token) {
+                Ok(v) => v,
+                Err(response) => return response,
+            };
+            if !policy.allow_root_login || uid != 0 || username != "root" {
+                return denied(
+                    codes::OPERATION_REJECTED,
+                    "System root filesystem access is only available when signed in as root",
+                );
+            }
+            userfs::execute_root(action).await
+        }
         HelperRequest::TerminalOpen { .. } => denied(
             codes::BAD_REQUEST,
             "Terminal must be opened on a dedicated stream",

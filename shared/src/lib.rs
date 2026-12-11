@@ -2687,6 +2687,9 @@ pub enum HelperRequest {
     /// User-scoped home-directory filesystem action executed by a privilege-dropped
     /// worker running as the signed-in user identified by `token`.
     UserFs { token: String, action: UserFsAction },
+    /// System-root (`/`) filesystem action strictly restricted to an
+    /// authenticated `root` (UID 0) session identified by `token`.
+    RootFs { token: String, action: UserFsAction },
     /// Open an interactive PTY session running strictly as the signed-in Linux
     /// user identified by `token` (never root). Upgrades the Unix socket stream
     /// into a framed JSON-line PTY bridge until exit or idle timeout.
@@ -2740,6 +2743,10 @@ impl std::fmt::Debug for HelperRequest {
                 .debug_struct("UserFs")
                 .field("action", &action.kind())
                 .finish_non_exhaustive(),
+            Self::RootFs { action, .. } => f
+                .debug_struct("RootFs")
+                .field("action", &action.kind())
+                .finish_non_exhaustive(),
             Self::TerminalOpen { cols, rows, .. } => f
                 .debug_struct("TerminalOpen")
                 .field("cols", cols)
@@ -2787,12 +2794,14 @@ pub enum FileScope {
     #[default]
     Managed,
     Home,
+    Root,
 }
 impl FileScope {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Managed => "managed",
             Self::Home => "home",
+            Self::Root => "root",
         }
     }
 }

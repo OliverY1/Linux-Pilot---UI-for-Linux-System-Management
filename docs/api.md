@@ -111,11 +111,11 @@ Permissions with limited access: `system.read`, `processes.read`, `users.read`,
 | /scheduler | scheduler.read | Systemd timer inventory (schedule, next/last run, target unit, enabled state) and LinuxPilot-managed job metadata |
 | /terminal/status | system.read | Whether interactive browser terminal sessions are enabled (`enabled`), idle timeout (`idle_seconds`), and `helper_available` |
 | /security/overview | security.read | Explained deterministic findings, UID 0 accounts |
-| /files?path=.&scope=managed | files.read | Up to 2000 entries with name, directory, symlink, size, mode, uid, gid and `modified` (Unix seconds). `scope` is `managed` (default, server `file_root`) or `home` (signed-in user's Linux home directory via privilege-dropped helper worker) |
+| /files?path=.&scope=managed | files.read | Up to 2000 entries with name, directory, symlink, size, mode, uid, gid and `modified` (Unix seconds). `scope` is `managed` (default, server `file_root`), `home` (signed-in regular user's Linux home directory via privilege-dropped helper worker), or `root` (system root `/` — strictly restricted to authenticated `root` UID 0 sessions) |
 | /files/content?path=relative&scope=managed | files.read | UTF-8 text up to 1 MiB and SHA-256 digest |
 | /files/download?path=relative&scope=managed | files.read | Raw confined regular file download up to 4 MiB |
 | /files/acl?path=relative | files.read | Regular single-link file or confined directory POSIX ACL entries via getfacl (`scope=managed` only) |
-| /files/revisions?path=relative&dir=relative&scope=managed | files.read | List up to 50 stored `managed`-scope file revisions (`id`, `path`, `sha256`, `size`, `actor`, `action`, `created_at`) for a file (`path`) or folder (`dir`, including deleted files). Rejects `scope=home` |
+| /files/revisions?path=relative&dir=relative&scope=managed | files.read | List up to 50 stored `managed`-scope file revisions (`id`, `path`, `sha256`, `size`, `actor`, `action`, `created_at`) for a file (`path`) or folder (`dir`, including deleted files). Rejects `scope=home` and `scope=root` |
 | /files/revisions/{id} | files.read | Detailed metadata and content (`is_utf8`, `content` UTF-8 string or `null` for binary) for one stored file revision |
 | /settings | system.read | Configuration and effective monitoring preferences |
 | /settings/export | settings.manage + audit.read | Sanitized configuration backup JSON bundle (`schema_version: 2`, preferences, configuration, helper policy) |

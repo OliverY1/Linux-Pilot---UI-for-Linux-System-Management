@@ -137,7 +137,7 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
   const isRoot = auth.uid === 0;
   const [prefs, setPrefs] = usePreferences();
   const [scope, setScope] = useState<FileScope>(
-    permissions || isRoot ? "managed" : "home",
+    permissions ? "managed" : isRoot ? "root" : "home",
   );
   const [dir, setDir] = useState(ROOT),
     [back, setBack] = useState<string[]>([]),
@@ -290,9 +290,9 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
     [dir],
   );
   const switchScope = useCallback(
-    (next: FileScope) => {
+    (next: FileScope, targetDir: string = ROOT) => {
       if (next === scope) {
-        navigate(ROOT);
+        navigate(targetDir);
         return;
       }
       setMenu(null);
@@ -309,7 +309,7 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
       setSelected(new Set());
       setCursor(null);
       setAnchor(null);
-      setDir(ROOT);
+      setDir(targetDir);
       setScope(next);
     },
     [scope, navigate],
@@ -1197,9 +1197,11 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
                       <HardDrive size={14} aria-hidden="true" />
                     ))}
                   {i === 0
-                    ? scope === "home"
-                      ? `Home (${auth.username})`
-                      : rootName
+                    ? scope === "root"
+                      ? "/"
+                      : scope === "home"
+                        ? `Home (${auth.username})`
+                        : rootName
                     : basename(path)}
                 </button>
               </span>
@@ -1361,23 +1363,44 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
       <div className={`fm-body${prefs.showPreview ? " with-preview" : ""}`}>
         <nav className="fm-sidebar" aria-label="Places">
           <h3>Places</h3>
-          <button
-            type="button"
-            disabled={isRoot}
-            title={
-              isRoot
-                ? "Home folder browsing is restricted to regular non-root accounts; use Managed files when signed in as root."
-                : undefined
-            }
-            aria-current={
-              scope === "home" && dir === ROOT ? "location" : undefined
-            }
-            onClick={() => switchScope("home")}
-            {...(scope === "home" ? folderDrop(ROOT) : {})}
-          >
-            <Home size={15} />
-            <span>Home ({auth.username})</span>
-          </button>
+          {isRoot ? (
+            <>
+              <button
+                type="button"
+                aria-current={
+                  scope === "root" && dir === ROOT ? "location" : undefined
+                }
+                onClick={() => switchScope("root", ROOT)}
+                {...(scope === "root" ? folderDrop(ROOT) : {})}
+              >
+                <HardDrive size={15} />
+                <span>System root (/)</span>
+              </button>
+              <button
+                type="button"
+                aria-current={
+                  scope === "root" && dir === "root" ? "location" : undefined
+                }
+                onClick={() => switchScope("root", "root")}
+                {...(scope === "root" ? folderDrop("root") : {})}
+              >
+                <Home size={15} />
+                <span>Root home (/root)</span>
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              aria-current={
+                scope === "home" && dir === ROOT ? "location" : undefined
+              }
+              onClick={() => switchScope("home")}
+              {...(scope === "home" ? folderDrop(ROOT) : {})}
+            >
+              <Home size={15} />
+              <span>Home ({auth.username})</span>
+            </button>
+          )}
           <button
             type="button"
             aria-current={
@@ -1443,9 +1466,13 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
               <div className="row-actions">
                 <Button variant="outline" onClick={() => navigate(ROOT)}>
                   Go to{" "}
-                  {scope === "home" ? `Home (${auth.username})` : rootName}
+                  {scope === "root"
+                    ? "/"
+                    : scope === "home"
+                      ? `Home (${auth.username})`
+                      : rootName}
                 </Button>
-                {scope === "home" && (
+                {(scope === "home" || scope === "root") && (
                   <Button
                     variant="outline"
                     onClick={() => switchScope("managed")}
@@ -1545,7 +1572,11 @@ export function Files({ permissions = false }: { permissions?: boolean }) {
         {working > 0 && <span>Working…</span>}
         <span
           className="fm-status-root"
-          title="Every path is confined to this directory"
+          title={
+            scope === "root"
+              ? "System root filesystem (/)"
+              : "Every path is confined to this directory"
+          }
         >
           <code>{q.data?.root ?? ""}</code>
         </span>

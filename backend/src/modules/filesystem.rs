@@ -391,6 +391,35 @@ async fn call_userfs(s: &AppState, a: &Auth, action: UserFsAction) -> ApiResult<
     }
     Ok(result?.data.unwrap_or_else(|| json!({})))
 }
+async fn call_rootfs(s: &AppState, a: &Auth, action: UserFsAction) -> ApiResult<Value> {
+    if a.uid != 0 || a.username != "root" {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "System root filesystem access is only available when signed in as root".into(),
+        ));
+    }
+    let token = a.admin_token()?;
+    let result = helper::call(s, HelperRequest::RootFs { token, action }).await;
+    if matches!(&result, Err(e) if e.1 == "admin_session_invalid") {
+        auth::forget_admin(s, &a.session_hash);
+    }
+    Ok(result?.data.unwrap_or_else(|| json!({})))
+}
+async fn call_scoped_helper(
+    s: &AppState,
+    a: &Auth,
+    scope: FileScope,
+    action: UserFsAction,
+) -> ApiResult<Value> {
+    match scope {
+        FileScope::Home => call_userfs(s, a, action).await,
+        FileScope::Root => call_rootfs(s, a, action).await,
+        FileScope::Managed => Err(ApiError::bad(
+            "Unexpected helper dispatch for managed scope",
+        )),
+    }
+}
 pub async fn list(
     State(s): State<AppState>,
     a: Auth,
@@ -398,9 +427,9 @@ pub async fn list(
 ) -> ApiResult<Json<Value>> {
     a.require("files.read")?;
     validate(&q.path)?;
-    if q.scope == FileScope::Home {
+    if matches!(q.scope, FileScope::Home | FileScope::Root) {
         return Ok(Json(
-            call_userfs(&s, &a, UserFsAction::List { path: q.path }).await?,
+            call_scoped_helper(&s, &a, q.scope, UserFsAction::List { path: q.path }).await?,
         ));
     }
     let dir = s.files.open_dir(&q.path)?;
@@ -433,10 +462,10 @@ pub async fn read(
     ApiQuery(q): ApiQuery<PathQuery>,
 ) -> ApiResult<Json<Value>> {
     a.require("files.read")?;
-    if q.scope == FileScope::Home {
+    if matches!(q.scope, FileScope::Home | FileScope::Root) {
         validate(&q.path)?;
         return Ok(Json(
-            call_userfs(&s, &a, UserFsAction::Read { path: q.path }).await?,
+            call_scoped_helper(&s, &a, q.scope, UserFsAction::Read { path: q.path }).await?,
         ));
     }
     let (parent, name) = split_parent_and_name(&s, &q.path)?;
@@ -467,11 +496,12 @@ pub async fn write(
     if !body.confirmed || body.content.len() > MAX_TEXT_BYTES {
         return Err(ApiError::bad("Confirm the write; maximum size is 1 MiB"));
     }
-    if body.scope == FileScope::Home {
+    if matches!(body.scope, FileScope::Home | FileScope::Root) {
         validate(&body.path)?;
-        let res = call_userfs(
+        let res = call_scoped_helper(
             &s,
             &a,
+            body.scope,
             UserFsAction::Write {
                 path: body.path.clone(),
                 content: body.content,
@@ -483,7 +513,7 @@ pub async fn write(
         s.audit(
             Some(&a.username),
             "files.write",
-            &format!("home:{}", body.path),
+            &format!("{}:{}", body.scope.as_str(), body.path),
             "success",
         )
         .await?;
@@ -536,10 +566,11 @@ pub async fn mkdir(
 ) -> ApiResult<Json<Value>> {
     a.require("files.write")?;
     validate(&body.path)?;
-    if body.scope == FileScope::Home {
-        let res = call_userfs(
+    if matches!(body.scope, FileScope::Home | FileScope::Root) {
+        let res = call_scoped_helper(
             &s,
             &a,
+            body.scope,
             UserFsAction::Mkdir {
                 path: body.path.clone(),
             },
@@ -548,7 +579,7 @@ pub async fn mkdir(
         s.audit(
             Some(&a.username),
             "files.mkdir",
-            &format!("home:{}", body.path),
+            &format!("{}:{}", body.scope.as_str(), body.path),
             "success",
         )
         .await?;
@@ -579,12 +610,13 @@ pub async fn rename_entry(
             "Confirm the rename or move with distinct source and target paths",
         ));
     }
-    if body.scope == FileScope::Home {
+    if matches!(body.scope, FileScope::Home | FileScope::Root) {
         validate(&body.from)?;
         validate(&body.to)?;
-        let res = call_userfs(
+        let res = call_scoped_helper(
             &s,
             &a,
+            body.scope,
             UserFsAction::Rename {
                 from: body.from.clone(),
                 to: body.to.clone(),
@@ -594,7 +626,7 @@ pub async fn rename_entry(
         s.audit(
             Some(&a.username),
             "files.rename",
-            &format!("home:{} -> {}", body.from, body.to),
+            &format!("{}:{} -> {}", body.scope.as_str(), body.from, body.to),
             "success",
         )
         .await?;
@@ -630,12 +662,13 @@ pub async fn copy_entry(
             "Confirm the copy with distinct source and target paths",
         ));
     }
-    if body.scope == FileScope::Home {
+    if matches!(body.scope, FileScope::Home | FileScope::Root) {
         validate(&body.from)?;
         validate(&body.to)?;
-        let res = call_userfs(
+        let res = call_scoped_helper(
             &s,
             &a,
+            body.scope,
             UserFsAction::Copy {
                 from: body.from.clone(),
                 to: body.to.clone(),
@@ -645,7 +678,7 @@ pub async fn copy_entry(
         s.audit(
             Some(&a.username),
             "files.copy",
-            &format!("home:{} -> {}", body.from, body.to),
+            &format!("{}:{} -> {}", body.scope.as_str(), body.from, body.to),
             "success",
         )
         .await?;
@@ -687,11 +720,12 @@ pub async fn delete_entry(
     if !body.confirmed {
         return Err(ApiError::bad("Explicit confirmation is required"));
     }
-    if body.scope == FileScope::Home {
+    if matches!(body.scope, FileScope::Home | FileScope::Root) {
         validate(&body.path)?;
-        let res = call_userfs(
+        let res = call_scoped_helper(
             &s,
             &a,
+            body.scope,
             UserFsAction::Delete {
                 path: body.path.clone(),
             },
@@ -700,7 +734,7 @@ pub async fn delete_entry(
         s.audit(
             Some(&a.username),
             "files.delete",
-            &format!("home:{}", body.path),
+            &format!("{}:{}", body.scope.as_str(), body.path),
             "success",
         )
         .await?;
@@ -728,9 +762,10 @@ pub async fn download(
     ApiQuery(q): ApiQuery<PathQuery>,
 ) -> ApiResult<Response> {
     a.require("files.read")?;
-    let (raw_name, data) = if q.scope == FileScope::Home {
+    let (raw_name, data) = if matches!(q.scope, FileScope::Home | FileScope::Root) {
         validate(&q.path)?;
-        let res = call_userfs(&s, &a, UserFsAction::Download { path: q.path }).await?;
+        let res =
+            call_scoped_helper(&s, &a, q.scope, UserFsAction::Download { path: q.path }).await?;
         let name = res["name"].as_str().unwrap_or("download").to_string();
         let bytes = res["data_b64"]
             .as_str()
@@ -791,11 +826,12 @@ pub async fn upload(
     if !q.confirmed || body.len() > MAX_TEXT_BYTES {
         return Err(ApiError::bad("Confirm the upload; maximum size is 1 MiB"));
     }
-    if q.scope == FileScope::Home {
+    if matches!(q.scope, FileScope::Home | FileScope::Root) {
         validate(&q.path)?;
-        let res = call_userfs(
+        let res = call_scoped_helper(
             &s,
             &a,
+            q.scope,
             UserFsAction::Upload {
                 path: q.path.clone(),
                 data_b64: base64_encode(&body),
@@ -806,7 +842,7 @@ pub async fn upload(
         s.audit(
             Some(&a.username),
             "files.upload",
-            &format!("home:{}", q.path),
+            &format!("{}:{}", q.scope.as_str(), q.path),
             "success",
         )
         .await?;
@@ -887,7 +923,7 @@ pub async fn revisions(
     ApiQuery(q): ApiQuery<RevisionsQuery>,
 ) -> ApiResult<Json<Value>> {
     a.require("files.read")?;
-    if q.scope == FileScope::Home {
+    if q.scope != FileScope::Managed {
         return Err(ApiError::bad(
             "File revision history is only available in the managed server directory",
         ));
@@ -1074,7 +1110,7 @@ pub async fn acl(
     ApiQuery(q): ApiQuery<PathQuery>,
 ) -> ApiResult<Json<Value>> {
     a.require("files.read")?;
-    if q.scope == FileScope::Home {
+    if q.scope != FileScope::Managed {
         return Err(ApiError::bad(
             "POSIX ACL inspection is only available in the managed server directory",
         ));
@@ -1702,5 +1738,36 @@ mod tests {
             .unwrap_err();
             assert_eq!(sym_err.0, StatusCode::BAD_REQUEST);
         }
+    }
+
+    #[tokio::test]
+    async fn root_scope_rejects_non_root_and_revisions() {
+        let (_tmp, state, auth) = test_state().await;
+
+        let err = list(
+            State(state.clone()),
+            auth.clone(),
+            ApiQuery(PathQuery {
+                path: ".".into(),
+                scope: FileScope::Root,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        assert_eq!(err.1, "forbidden");
+
+        let rev_err = revisions(
+            State(state),
+            auth,
+            ApiQuery(RevisionsQuery {
+                path: None,
+                dir: None,
+                scope: FileScope::Root,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(rev_err.0, StatusCode::BAD_REQUEST);
     }
 }

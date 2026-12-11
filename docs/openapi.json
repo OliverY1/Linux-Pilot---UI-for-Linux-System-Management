@@ -2573,7 +2573,7 @@
             "sessionCookie": []
           }
         ],
-        "summary": "List entries in managed root or user home scope",
+        "summary": "List entries in managed, user home, or root filesystem scope",
         "x-required-permission": "files.read"
       }
     },

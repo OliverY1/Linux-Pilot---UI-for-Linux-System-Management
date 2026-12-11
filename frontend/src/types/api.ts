@@ -90,7 +90,7 @@ export interface FileEntry {
   /** Last modification, Unix seconds. */
   modified?: number;
 }
-export type FileScope = "home" | "managed";
+export type FileScope = "home" | "managed" | "root";
 export interface FileList {
   path: string;
   root: string;

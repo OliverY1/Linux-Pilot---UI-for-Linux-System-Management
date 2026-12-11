@@ -1068,7 +1068,7 @@ pub fn document() -> Value {
     );
     paths.insert(
         "/files".into(),
-        json!({ "get": op("List entries in managed root or user home scope", Some("files.read"), true) }),
+        json!({ "get": op("List entries in managed, user home, or root filesystem scope", Some("files.read"), true) }),
     );
     paths.insert(
         "/files/content".into(),

@@ -41,7 +41,11 @@ const ADMIN = [
   "groups.read",
 ];
 
-function setup(permissions = ADMIN, props: { permissions?: boolean } = {}) {
+function setup(
+  permissions = ADMIN,
+  props: { permissions?: boolean } = {},
+  user: { username: string; uid: number } = { username: "alice", uid: 1000 },
+) {
   const listed: string[] = [];
   const scopes: string[] = [];
   vi.spyOn(apiClient, "api").mockImplementation(async (path: string) => {
@@ -53,8 +57,13 @@ function setup(permissions = ADMIN, props: { permissions?: boolean } = {}) {
       scopes.push(scope);
       return {
         path: dir,
-        root: scope === "home" ? "/home/alice" : "/srv/linuxpilot/files",
-        scope: scope as "home" | "managed",
+        root:
+          scope === "root"
+            ? "/"
+            : scope === "home"
+              ? `/home/${user.username}`
+              : "/srv/linuxpilot/files",
+        scope: scope as "home" | "managed" | "root",
         entries: TREE[dir] ?? [],
         truncated: false,
       } satisfies FileList as never;
@@ -160,8 +169,8 @@ function setup(permissions = ADMIN, props: { permissions?: boolean } = {}) {
   });
   const mutate = vi.spyOn(apiClient, "mutate").mockResolvedValue({});
   const auth: Auth = {
-    username: "alice",
-    uid: 1000,
+    username: user.username,
+    uid: user.uid,
     can_administer: true,
     administrator: true,
     permissions,
@@ -550,5 +559,24 @@ describe("file manager", () => {
         confirmed: true,
       }),
     );
+  });
+
+  it("defaults to system root (/) for root sessions with /root and Managed files shortcuts", async () => {
+    const { listed, scopes } = setup(ADMIN, {}, { username: "root", uid: 0 });
+    await waitFor(() => expect(names()).toHaveLength(3));
+    expect(scopes[0]).toBe("root");
+    expect(listed[0]).toBe(".");
+    expect(
+      screen.getByRole("button", { name: "System root (/)" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Root home (/root)" }),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Root home (/root)" }));
+    await waitFor(() => expect(listed).toContain("root"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Managed files" }));
+    await waitFor(() => expect(scopes).toContain("managed"));
   });
 });

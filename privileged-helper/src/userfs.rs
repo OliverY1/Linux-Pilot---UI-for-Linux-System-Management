@@ -628,6 +628,435 @@ fn run_worker(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+const PROTECTED_TOP_LEVEL: &[&str] = &[
+    "bin", "boot", "dev", "etc", "home", "lib", "lib32", "lib64", "libx32", "media", "mnt", "opt",
+    "proc", "root", "run", "sbin", "srv", "sys", "tmp", "usr", "var",
+];
+
+fn resolve_root_path(base: &Path, rel: &str) -> Result<(PathBuf, Vec<String>), HelperResponse> {
+    validate_rel(rel)?;
+    let parts: Vec<String> = Path::new(rel)
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+            Component::CurDir => None,
+            _ => None,
+        })
+        .collect();
+    let mut full = base.to_path_buf();
+    for part in &parts {
+        full.push(part);
+    }
+    Ok((full, parts))
+}
+
+fn is_virtual_fs(parts: &[String]) -> bool {
+    matches!(
+        parts.first().map(String::as_str),
+        Some("proc" | "sys" | "dev")
+    )
+}
+
+fn is_protected_top_level(parts: &[String]) -> bool {
+    parts.is_empty() || (parts.len() == 1 && PROTECTED_TOP_LEVEL.contains(&parts[0].as_str()))
+}
+
+fn open_root_regular_bytes(
+    target: &Path,
+    max_bytes: usize,
+    nofollow: bool,
+) -> Result<Vec<u8>, HelperResponse> {
+    use std::os::unix::fs::OpenOptionsExt as UnixOpenOptionsExt;
+    let mut flags = libc::O_NONBLOCK;
+    if nofollow {
+        flags |= libc::O_NOFOLLOW;
+    }
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(target)
+        .map_err(map_io_error)?;
+    let meta = f.metadata().map_err(map_io_error)?;
+    if !meta.is_file() {
+        return Err(err_resp(
+            codes::BAD_REQUEST,
+            "Only regular files are supported",
+        ));
+    }
+    let mut data = Vec::new();
+    f.take(max_bytes as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(map_io_error)?;
+    if data.len() > max_bytes {
+        return Err(err_resp(
+            codes::BAD_REQUEST,
+            format!("File exceeds the {} MiB limit", max_bytes / (1024 * 1024)),
+        ));
+    }
+    Ok(data)
+}
+
+fn atomic_write_root_bytes(target: &Path, data: &[u8]) -> Result<(), HelperResponse> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{
+        MetadataExt as UnixMetadataExt, OpenOptionsExt as UnixOpenOptionsExt,
+        PermissionsExt as UnixPermissionsExt,
+    };
+    let parent = target
+        .parent()
+        .ok_or_else(|| err_resp(codes::BAD_REQUEST, "A file path is required"))?;
+    let existing = match std::fs::symlink_metadata(target) {
+        Ok(m) if m.is_dir() => {
+            return Err(err_resp(codes::BAD_REQUEST, "Cannot overwrite a directory"));
+        }
+        Ok(m) if m.is_file() => Some((m.mode() & 0o777, m.uid(), m.gid())),
+        _ => None,
+    };
+    let mode = existing.map(|(m, _, _)| m).unwrap_or(0o644);
+    let suffix = crate::sessions::random_token()
+        .map(|t| t[..16].to_string())
+        .unwrap_or_else(|_| format!("{:016x}", std::process::id()));
+    let temp = parent.join(format!(".linuxpilot-{suffix}.tmp"));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&temp)
+        .map_err(map_io_error)?;
+    let res = (|| -> std::io::Result<()> {
+        file.write_all(data)?;
+        if let Some((_, uid, gid)) = existing
+            && unsafe { libc::geteuid() } == 0
+        {
+            // SAFETY: `file` is a valid open file descriptor owned by this process.
+            if unsafe { libc::fchown(file.as_raw_fd(), uid, gid) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        file.sync_all()?;
+        std::fs::rename(&temp, target)?;
+        Ok(())
+    })();
+    if let Err(err) = res {
+        let _ = std::fs::remove_file(&temp);
+        return Err(map_io_error(err));
+    }
+    Ok(())
+}
+
+/// Execute a `UserFsAction` rooted at `base` (in production: `/`) for an
+/// authenticated `root` (UID 0) session.
+pub fn run_root_action_in_base(base: &Path, action: UserFsAction) -> HelperResponse {
+    match action {
+        UserFsAction::List { path } => {
+            let (dir_path, _) = match resolve_root_path(base, &path) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let entries = match std::fs::read_dir(&dir_path) {
+                Ok(e) => e,
+                Err(e) => return map_io_error(e),
+            };
+            let mut items = Vec::new();
+            for entry in entries.take(2001) {
+                let Ok(e) = entry else {
+                    continue;
+                };
+                // `DirEntry::metadata()` uses lstat on Unix so symlinks are not followed.
+                let Ok(m) = e.metadata() else {
+                    continue;
+                };
+                use std::os::unix::fs::MetadataExt as UnixMetadataExt;
+                items.push(json!({
+                    "name": e.file_name().to_string_lossy(),
+                    "directory": m.is_dir(),
+                    "symlink": m.is_symlink(),
+                    "size": m.len(),
+                    "mode": format!("{:04o}", m.mode() & 0o7777),
+                    "uid": m.uid(),
+                    "gid": m.gid(),
+                    "modified": m.mtime(),
+                }));
+            }
+            let truncated = items.len() > 2000;
+            items.truncate(2000);
+            items.sort_by_key(|v| {
+                (
+                    v["directory"] != true,
+                    v["name"].as_str().unwrap_or("").to_lowercase(),
+                )
+            });
+            ok_resp(json!({
+                "path": path,
+                "root": base,
+                "scope": "root",
+                "entries": items,
+                "truncated": truncated,
+            }))
+        }
+        UserFsAction::Read { path } => {
+            let (target, parts) = match resolve_root_path(base, &path) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            if parts.is_empty() {
+                return err_resp(codes::BAD_REQUEST, "A file path is required");
+            }
+            let data = match open_root_regular_bytes(&target, MAX_TEXT_BYTES, false) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let sha256 = sha256_hex(&data);
+            let text = match String::from_utf8(data) {
+                Ok(t) => t,
+                Err(_) => return err_resp(codes::BAD_REQUEST, "This file is not UTF-8 text"),
+            };
+            ok_resp(json!({"path": path, "content": text, "sha256": sha256}))
+        }
+        UserFsAction::Write {
+            path,
+            content,
+            expected_sha256,
+            create_only,
+        } => {
+            if content.len() > MAX_TEXT_BYTES {
+                return err_resp(codes::BAD_REQUEST, "Maximum file size is 1 MiB");
+            }
+            let (target, parts) = match resolve_root_path(base, &path) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            if parts.is_empty() {
+                return err_resp(codes::BAD_REQUEST, "A file path is required");
+            }
+            if is_virtual_fs(&parts) {
+                return err_resp(
+                    codes::BAD_REQUEST,
+                    "Modifying /proc, /sys, or /dev from the file manager is not permitted",
+                );
+            }
+            if create_only && std::fs::symlink_metadata(&target).is_ok() {
+                return err_resp(
+                    codes::FILE_EXISTS,
+                    "A file or directory already exists at this path",
+                );
+            }
+            if let Some(expected) = expected_sha256 {
+                let current = match open_root_regular_bytes(&target, MAX_TEXT_BYTES, false) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return err_resp(
+                            codes::EDIT_CONFLICT,
+                            "The target changed or was removed on disk. Reload before saving.",
+                        );
+                    }
+                };
+                if sha256_hex(&current) != expected {
+                    return err_resp(
+                        codes::EDIT_CONFLICT,
+                        "The file was modified on disk since you opened it. Reload before saving.",
+                    );
+                }
+            }
+            if let Err(e) = atomic_write_root_bytes(&target, content.as_bytes()) {
+                return e;
+            }
+            ok_resp(json!({"ok": true, "sha256": sha256_hex(content.as_bytes())}))
+        }
+        UserFsAction::Mkdir { path } => {
+            let (target, parts) = match resolve_root_path(base, &path) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            if parts.is_empty() {
+                return err_resp(codes::BAD_REQUEST, "A directory path is required");
+            }
+            if is_virtual_fs(&parts) {
+                return err_resp(
+                    codes::BAD_REQUEST,
+                    "Modifying /proc, /sys, or /dev from the file manager is not permitted",
+                );
+            }
+            if let Err(e) = std::fs::create_dir(&target) {
+                return map_io_error(e);
+            }
+            ok_resp(json!({"ok": true}))
+        }
+        UserFsAction::Rename { from, to } => {
+            if from == to {
+                return err_resp(
+                    codes::BAD_REQUEST,
+                    "Source and destination paths must be distinct",
+                );
+            }
+            let (from_path, from_parts) = match resolve_root_path(base, &from) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let (to_path, to_parts) = match resolve_root_path(base, &to) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            if is_protected_top_level(&from_parts) {
+                return err_resp(
+                    codes::OPERATION_REJECTED,
+                    "Renaming top-level system directories is not permitted",
+                );
+            }
+            if to_parts.is_empty() || is_virtual_fs(&from_parts) || is_virtual_fs(&to_parts) {
+                return err_resp(
+                    codes::BAD_REQUEST,
+                    "Modifying /proc, /sys, or /dev from the file manager is not permitted",
+                );
+            }
+            if let Err(e) = std::fs::symlink_metadata(&from_path) {
+                return map_io_error(e);
+            }
+            if std::fs::symlink_metadata(&to_path).is_ok() {
+                return err_resp(codes::FILE_EXISTS, "Destination already exists");
+            }
+            if let Err(e) = std::fs::rename(&from_path, &to_path) {
+                return map_io_error(e);
+            }
+            ok_resp(json!({"ok": true}))
+        }
+        UserFsAction::Copy { from, to } => {
+            if from == to {
+                return err_resp(
+                    codes::BAD_REQUEST,
+                    "Source and destination paths must be distinct",
+                );
+            }
+            let (from_path, from_parts) = match resolve_root_path(base, &from) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let (to_path, to_parts) = match resolve_root_path(base, &to) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            if from_parts.is_empty() || to_parts.is_empty() {
+                return err_resp(
+                    codes::BAD_REQUEST,
+                    "Source and destination paths are required",
+                );
+            }
+            if is_virtual_fs(&to_parts) {
+                return err_resp(
+                    codes::BAD_REQUEST,
+                    "Modifying /proc, /sys, or /dev from the file manager is not permitted",
+                );
+            }
+            if std::fs::symlink_metadata(&to_path).is_ok() {
+                return err_resp(codes::FILE_EXISTS, "Destination already exists");
+            }
+            let data = match open_root_regular_bytes(&from_path, MAX_BINARY_BYTES, true) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            if let Err(e) = atomic_write_root_bytes(&to_path, &data) {
+                return e;
+            }
+            ok_resp(json!({"ok": true}))
+        }
+        UserFsAction::Delete { path } => {
+            let (target, parts) = match resolve_root_path(base, &path) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            if is_protected_top_level(&parts) {
+                return err_resp(
+                    codes::OPERATION_REJECTED,
+                    "Deleting top-level system directories is not permitted",
+                );
+            }
+            if is_virtual_fs(&parts) {
+                return err_resp(
+                    codes::BAD_REQUEST,
+                    "Modifying /proc, /sys, or /dev from the file manager is not permitted",
+                );
+            }
+            let meta = match std::fs::symlink_metadata(&target) {
+                Ok(m) => m,
+                Err(e) => return map_io_error(e),
+            };
+            let res = if meta.is_dir() {
+                std::fs::remove_dir(&target)
+            } else {
+                std::fs::remove_file(&target)
+            };
+            if let Err(e) = res {
+                return map_io_error(e);
+            }
+            ok_resp(json!({"ok": true}))
+        }
+        UserFsAction::Download { path } => {
+            let (target, parts) = match resolve_root_path(base, &path) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let Some(name) = parts.last() else {
+                return err_resp(codes::BAD_REQUEST, "A file path is required");
+            };
+            let data = match open_root_regular_bytes(&target, MAX_BINARY_BYTES, true) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            ok_resp(json!({
+                "name": name,
+                "data_b64": base64_encode(&data),
+            }))
+        }
+        UserFsAction::Upload {
+            path,
+            data_b64,
+            overwrite,
+        } => {
+            let Some(data) = base64_decode(&data_b64) else {
+                return err_resp(codes::BAD_REQUEST, "Invalid upload payload");
+            };
+            if data.len() > MAX_TEXT_BYTES {
+                return err_resp(codes::BAD_REQUEST, "Maximum upload size is 1 MiB");
+            }
+            let (target, parts) = match resolve_root_path(base, &path) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            if parts.is_empty() {
+                return err_resp(codes::BAD_REQUEST, "A file path is required");
+            }
+            if is_virtual_fs(&parts) {
+                return err_resp(
+                    codes::BAD_REQUEST,
+                    "Modifying /proc, /sys, or /dev from the file manager is not permitted",
+                );
+            }
+            if !overwrite && std::fs::symlink_metadata(&target).is_ok() {
+                return err_resp(
+                    codes::FILE_EXISTS,
+                    "Destination already exists; confirm overwrite to replace it",
+                );
+            }
+            if let Err(e) = atomic_write_root_bytes(&target, &data) {
+                return e;
+            }
+            ok_resp(json!({
+                "ok": true,
+                "size": data.len(),
+                "sha256": sha256_hex(&data),
+            }))
+        }
+    }
+}
+
+/// Run a system-root (`/`) filesystem action on a blocking worker thread.
+pub async fn execute_root(action: UserFsAction) -> HelperResponse {
+    tokio::task::spawn_blocking(move || run_root_action_in_base(Path::new("/"), action))
+        .await
+        .unwrap_or_else(|_| err_resp(codes::OPERATION_REJECTED, "Root filesystem worker failed"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -731,6 +1160,86 @@ mod tests {
             tmp.path(),
             UserFsAction::Read {
                 path: "../etc/passwd".into(),
+            },
+        );
+        assert!(!esc.ok && esc.code == codes::BAD_REQUEST);
+    }
+
+    #[test]
+    fn root_fs_lifecycle_and_safety_guards_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+
+        let mk = run_root_action_in_base(base, UserFsAction::Mkdir { path: "etc".into() });
+        assert!(mk.ok);
+
+        let w = run_root_action_in_base(
+            base,
+            UserFsAction::Write {
+                path: "etc/test.conf".into(),
+                content: "key=value\n".into(),
+                expected_sha256: None,
+                create_only: true,
+            },
+        );
+        assert!(w.ok);
+        let sha = w.data.unwrap()["sha256"].as_str().unwrap().to_string();
+
+        let listed = run_root_action_in_base(base, UserFsAction::List { path: ".".into() });
+        assert!(listed.ok);
+        let data = listed.data.unwrap();
+        assert_eq!(data["scope"], "root");
+        assert_eq!(data["entries"][0]["name"], "etc");
+
+        let read = run_root_action_in_base(
+            base,
+            UserFsAction::Read {
+                path: "etc/test.conf".into(),
+            },
+        );
+        assert!(read.ok);
+        assert_eq!(read.data.as_ref().unwrap()["content"], "key=value\n");
+        assert_eq!(read.data.as_ref().unwrap()["sha256"], sha);
+
+        // Protected top-level FHS directories cannot be deleted or renamed.
+        let del_etc = run_root_action_in_base(base, UserFsAction::Delete { path: "etc".into() });
+        assert!(!del_etc.ok && del_etc.code == codes::OPERATION_REJECTED);
+
+        let ren_etc = run_root_action_in_base(
+            base,
+            UserFsAction::Rename {
+                from: "etc".into(),
+                to: "etc.bak".into(),
+            },
+        );
+        assert!(!ren_etc.ok && ren_etc.code == codes::OPERATION_REJECTED);
+
+        // Virtual kernel filesystems (/proc, /sys, /dev) refuse mutations.
+        let proc_write = run_root_action_in_base(
+            base,
+            UserFsAction::Write {
+                path: "proc/sysrq-trigger".into(),
+                content: "b".into(),
+                expected_sha256: None,
+                create_only: false,
+            },
+        );
+        assert!(!proc_write.ok && proc_write.code == codes::BAD_REQUEST);
+
+        // Deleting a regular file inside etc succeeds.
+        let del_file = run_root_action_in_base(
+            base,
+            UserFsAction::Delete {
+                path: "etc/test.conf".into(),
+            },
+        );
+        assert!(del_file.ok);
+
+        // Parent traversal is rejected.
+        let esc = run_root_action_in_base(
+            base,
+            UserFsAction::Read {
+                path: "../secret".into(),
             },
         );
         assert!(!esc.ok && esc.code == codes::BAD_REQUEST);
